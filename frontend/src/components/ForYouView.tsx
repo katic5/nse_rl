@@ -667,6 +667,7 @@ export function ForYouView({
                         indicators={item.mini_indicators}
                         theme={theme}
                         onOpenChart={() => onOpenAndFindSimilar(item)}
+                        onDoubleTapLike={() => handleMobileFeedback(item, 'like', idx)}
                       />
                     ) : (
                       <div className="mobile-tv-stage is-placeholder" data-theme={theme}>

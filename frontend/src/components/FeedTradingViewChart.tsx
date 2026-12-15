@@ -10,11 +10,13 @@ import {
   type BaselineData,
   type CandlestickData,
   type IChartApi,
+  type ISeriesApi,
   type LineData,
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import { Maximize2 } from 'lucide-react';
+import { Maximize2, ThumbsUp } from 'lucide-react';
+import { api } from '../api/client';
 import type { AssetType, CandleBar, MiniIndicatorSeries, Timeframe } from '../types/api';
 import type { ResolvedTheme } from '../lib/theme';
 import { formatPct, formatPrice } from '../lib/format';
@@ -31,6 +33,7 @@ export interface FeedTradingViewChartProps {
   indicators: MiniIndicatorSeries[];
   theme: ResolvedTheme;
   onOpenChart?: () => void;
+  onDoubleTapLike?: () => void;
 }
 
 const FEED_TV_PALETTE = {
@@ -69,6 +72,10 @@ const FEED_TV_PALETTE = {
     rsiMidGuide: 'rgba(92, 106, 125, 0.18)',
   },
 } as const;
+
+const MOBILE_HISTORY_BARS = 180;
+const DEFAULT_VISIBLE_BARS = 65;
+const mobileHistoryCache = new Map<string, CandleBar[]>();
 
 function toChartTime(t: number | string): Time {
   if (typeof t === 'number') return t as UTCTimestamp;
@@ -147,6 +154,76 @@ function computeWilderRsi(candles: CandleBar[], period = 14): LineData<Time>[] {
   return out;
 }
 
+function buildOverlayLines(
+  bars: CandleBar[],
+  indicators: MiniIndicatorSeries[],
+  palette: (typeof FEED_TV_PALETTE)[ResolvedTheme],
+): Array<{ color: string; data: LineData<Time>[] }> {
+  const overlayLines: Array<{ color: string; data: LineData<Time>[] }> = [];
+  for (const ind of indicators) {
+    if (ind.type !== 'sma' && ind.type !== 'ema') continue;
+    const vals = ind.values;
+    if (!vals || vals.length === 0) continue;
+    const offset = Math.max(0, bars.length - vals.length);
+    const pts: LineData<Time>[] = [];
+    for (let i = 0; i < vals.length; i += 1) {
+      const v = vals[i];
+      const bar = bars[offset + i];
+      if (v !== null && v !== undefined && Number.isFinite(v) && bar) {
+        pts.push({ time: toChartTime(bar.time), value: v });
+      }
+    }
+    if (pts.length >= 2) {
+      overlayLines.push({
+        color:
+          overlayLines.length === 0
+            ? palette.fastMa
+            : overlayLines.length === 1
+              ? palette.slowMa
+              : (ind.color ?? palette.fastMa),
+        data: pts,
+      });
+    }
+  }
+
+  if (overlayLines.length < 2) {
+    overlayLines.length = 0;
+    overlayLines.push(
+      { color: palette.fastMa, data: computeSmoothEma(bars, 20, 3) },
+      { color: palette.slowMa, data: computeSmoothEma(bars, 50, 12) },
+    );
+  }
+  return overlayLines.slice(0, 3);
+}
+
+function buildRsiData(
+  bars: CandleBar[],
+  indicators: MiniIndicatorSeries[],
+  alwaysCompute: boolean,
+): LineData<Time>[] {
+  const rsiInd = indicators.find((ind) => ind.type === 'rsi');
+  if (rsiInd && rsiInd.values.length > 0 && bars.length <= rsiInd.values.length + 2) {
+    const out: LineData<Time>[] = [];
+    const offset = Math.max(0, bars.length - rsiInd.values.length);
+    for (let i = 0; i < rsiInd.values.length; i += 1) {
+      const v = rsiInd.values[i];
+      const bar = bars[offset + i];
+      if (v !== null && v !== undefined && Number.isFinite(v) && bar) {
+        out.push({ time: toChartTime(bar.time), value: v });
+      }
+    }
+    if (out.length >= 2) return out;
+  }
+  return alwaysCompute ? computeWilderRsi(bars, 14) : [];
+}
+
+function frameLatestWindow(chart: IChartApi, totalBars: number, isMobile: boolean): void {
+  const visibleCount = Math.min(DEFAULT_VISIBLE_BARS, totalBars);
+  const from = Math.max(0, totalBars - visibleCount) - 0.5;
+  const to = totalBars + (isMobile ? 2.5 : 1.2);
+  chart.timeScale().setVisibleLogicalRange({ from, to });
+}
+
 export function FeedTradingViewChart({
   variant,
   symbol,
@@ -159,11 +236,27 @@ export function FeedTradingViewChart({
   indicators,
   theme,
   onOpenChart,
+  onDoubleTapLike,
 }: FeedTradingViewChartProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
+  const onDoubleTapLikeRef = useRef(onDoubleTapLike);
+  const pulseTimerRef = useRef<number | null>(null);
+  const [likePulseVisible, setLikePulseVisible] = useState(false);
   const palette = FEED_TV_PALETTE[theme];
   const isMobileVariant = variant === 'mobile';
+
+  useEffect(() => {
+    onDoubleTapLikeRef.current = onDoubleTapLike;
+  }, [onDoubleTapLike]);
+
+  useEffect(() => {
+    return () => {
+      if (pulseTimerRef.current !== null) {
+        window.clearTimeout(pulseTimerRef.current);
+      }
+    };
+  }, []);
 
   const sortedCandles = useMemo(() => sortAndDedupeCandles(candles), [candles]);
 
@@ -181,6 +274,11 @@ export function FeedTradingViewChart({
   useEffect(() => {
     const host = hostRef.current;
     if (!host || sortedCandles.length < 2) return;
+
+    const cacheKey = `${symbol}:${timeframe}`;
+    const cachedHistory = isMobileVariant ? mobileHistoryCache.get(cacheKey) : undefined;
+    let activeBars =
+      cachedHistory && cachedHistory.length >= sortedCandles.length ? cachedHistory : sortedCandles;
 
     const width = Math.floor(host.clientWidth) || (isMobileVariant ? 390 : 380);
     const height = Math.floor(host.clientHeight) || (isMobileVariant ? 520 : 224);
@@ -203,23 +301,17 @@ export function FeedTradingViewChart({
         vertLines: { color: palette.grid },
         horzLines: { color: palette.grid },
       },
-      crosshair: isMobileVariant
-        ? {
-            mode: CrosshairMode.Hidden,
-            vertLine: { visible: false },
-            horzLine: { visible: false },
-          }
-        : {
-            mode: CrosshairMode.Normal,
-            vertLine: {
-              color: palette.crosshairLine,
-              labelBackgroundColor: palette.crosshairLabel,
-            },
-            horzLine: {
-              color: palette.crosshairLine,
-              labelBackgroundColor: palette.crosshairLabel,
-            },
-          },
+      crosshair: {
+        mode: CrosshairMode.Normal,
+        vertLine: {
+          color: palette.crosshairLine,
+          labelBackgroundColor: palette.crosshairLabel,
+        },
+        horzLine: {
+          color: palette.crosshairLine,
+          labelBackgroundColor: palette.crosshairLabel,
+        },
+      },
       rightPriceScale: {
         borderVisible: true,
         borderColor: palette.border,
@@ -234,32 +326,29 @@ export function FeedTradingViewChart({
         borderColor: palette.border,
         timeVisible: timeframe === '1H',
         secondsVisible: false,
-        rightOffset: 2,
-        fixLeftEdge: true,
+        rightOffset: isMobileVariant ? 4 : 2,
+        minBarSpacing: 0.5,
+        fixLeftEdge: false,
         fixRightEdge: false,
       },
-      handleScroll: isMobileVariant
-        ? false
-        : {
-            mouseWheel: false,
-            pressedMouseMove: true,
-            horzTouchDrag: false,
-            vertTouchDrag: false,
-          },
-      handleScale: isMobileVariant
-        ? false
-        : {
-            mouseWheel: false,
-            pinch: false,
-            axisPressedMouseMove: {
-              time: true,
-              price: true,
-            },
-            axisDoubleClickReset: {
-              time: true,
-              price: true,
-            },
-          },
+      handleScroll: {
+        mouseWheel: false,
+        pressedMouseMove: true,
+        horzTouchDrag: isMobileVariant,
+        vertTouchDrag: false,
+      },
+      handleScale: {
+        mouseWheel: false,
+        pinch: isMobileVariant,
+        axisPressedMouseMove: {
+          time: true,
+          price: true,
+        },
+        axisDoubleClickReset: {
+          time: true,
+          price: true,
+        },
+      },
     });
 
     chartRef.current = chart;
@@ -281,52 +370,22 @@ export function FeedTradingViewChart({
       0,
     );
 
-    const tvCandles: CandlestickData<Time>[] = sortedCandles.map((bar) => ({
-      time: toChartTime(bar.time),
-      open: bar.open,
-      high: bar.high,
-      low: bar.low,
-      close: bar.close,
-    }));
-    candleSeries.setData(tvCandles);
+    const setCandleSeriesData = (bars: CandleBar[]) => {
+      const tvCandles: CandlestickData<Time>[] = bars.map((bar) => ({
+        time: toChartTime(bar.time),
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+      }));
+      candleSeries.setData(tvCandles);
+    };
+    setCandleSeriesData(activeBars);
 
-    // Pane 0: Moving Average Overlays (from indicators if >= 2, else smooth EMA20 + EMA50)
-    const overlayLines: Array<{ color: string; data: LineData<Time>[] }> = [];
-    for (const ind of indicators) {
-      if (ind.type !== 'sma' && ind.type !== 'ema') continue;
-      const vals = ind.values;
-      if (!vals || vals.length === 0) continue;
-      const offset = Math.max(0, sortedCandles.length - vals.length);
-      const pts: LineData<Time>[] = [];
-      for (let i = 0; i < vals.length; i += 1) {
-        const v = vals[i];
-        const bar = sortedCandles[offset + i];
-        if (v !== null && v !== undefined && Number.isFinite(v) && bar) {
-          pts.push({ time: toChartTime(bar.time), value: v });
-        }
-      }
-      if (pts.length >= 2) {
-        overlayLines.push({
-          color:
-            overlayLines.length === 0
-              ? palette.fastMa
-              : overlayLines.length === 1
-                ? palette.slowMa
-                : (ind.color ?? palette.fastMa),
-          data: pts,
-        });
-      }
-    }
-
-    if (overlayLines.length < 2) {
-      overlayLines.length = 0;
-      overlayLines.push(
-        { color: palette.fastMa, data: computeSmoothEma(sortedCandles, 20, 3) },
-        { color: palette.slowMa, data: computeSmoothEma(sortedCandles, 50, 12) },
-      );
-    }
-
-    for (const overlay of overlayLines.slice(0, 3)) {
+    // Pane 0: Moving Average Overlays
+    const initialOverlays = buildOverlayLines(activeBars, indicators, palette);
+    const maSeriesList: Array<ISeriesApi<'Line'>> = [];
+    for (const overlay of initialOverlays) {
       const series = chart.addSeries(
         LineSeries,
         {
@@ -334,36 +393,25 @@ export function FeedTradingViewChart({
           lineWidth: isMobileVariant ? 2 : 1,
           priceLineVisible: false,
           lastValueVisible: isMobileVariant,
-          crosshairMarkerVisible: !isMobileVariant,
+          crosshairMarkerVisible: true,
         },
         0,
       );
       series.setData(overlay.data);
+      maSeriesList.push(series);
     }
 
-    // Pane 1: Synced RSI(14) — always on Mobile TradingView view; on Desktop only when RSI is in indicators
-    const rsiInd = indicators.find((ind) => ind.type === 'rsi');
-    let rsiData: LineData<Time>[] = [];
-    if (rsiInd && rsiInd.values.length > 0) {
-      const offset = Math.max(0, sortedCandles.length - rsiInd.values.length);
-      for (let i = 0; i < rsiInd.values.length; i += 1) {
-        const v = rsiInd.values[i];
-        const bar = sortedCandles[offset + i];
-        if (v !== null && v !== undefined && Number.isFinite(v) && bar) {
-          rsiData.push({ time: toChartTime(bar.time), value: v });
-        }
-      }
-    }
-    if (isMobileVariant && rsiData.length < 2) {
-      rsiData = computeWilderRsi(sortedCandles, 14);
-    }
+    // Pane 1: Synced RSI(14) — always on Mobile; on Desktop when indicators include RSI
+    const initialRsi = buildRsiData(activeBars, indicators, isMobileVariant);
+    let rsiBandSeries: ISeriesApi<'Baseline'> | null = null;
+    let rsiLineSeries: ISeriesApi<'Line'> | null = null;
 
-    if (rsiData.length >= 2) {
-      const bandData: BaselineData<Time>[] = sortedCandles.map((bar) => ({
+    if (initialRsi.length >= 2) {
+      const bandData: BaselineData<Time>[] = activeBars.map((bar) => ({
         time: toChartTime(bar.time),
         value: 70,
       }));
-      const rsiBand = chart.addSeries(
+      rsiBandSeries = chart.addSeries(
         BaselineSeries,
         {
           baseValue: { type: 'price', price: 30 },
@@ -384,25 +432,25 @@ export function FeedTradingViewChart({
         },
         1,
       );
-      rsiBand.setData(bandData);
+      rsiBandSeries.setData(bandData);
 
-      const rsiSeries = chart.addSeries(
+      rsiLineSeries = chart.addSeries(
         LineSeries,
         {
           color: palette.rsiLine,
           lineWidth: 2,
           priceLineVisible: false,
           lastValueVisible: true,
-          crosshairMarkerVisible: !isMobileVariant,
+          crosshairMarkerVisible: true,
           autoscaleInfoProvider: () => ({
             priceRange: { minValue: 16, maxValue: 86 },
           }),
         },
         1,
       );
-      rsiSeries.setData(rsiData);
+      rsiLineSeries.setData(initialRsi);
 
-      rsiSeries.createPriceLine({
+      rsiLineSeries.createPriceLine({
         price: 50,
         color: palette.rsiMidGuide,
         lineWidth: 1,
@@ -410,7 +458,7 @@ export function FeedTradingViewChart({
         axisLabelVisible: false,
         title: '',
       });
-      rsiSeries.createPriceLine({
+      rsiLineSeries.createPriceLine({
         price: 30,
         color: palette.rsiGuide,
         lineWidth: 1,
@@ -432,13 +480,241 @@ export function FeedTradingViewChart({
       panes[1].setStretchFactor(0.25);
     }
 
-    const fitRange = () => {
-      chart.timeScale().setVisibleLogicalRange({
-        from: -0.5,
-        to: sortedCandles.length + 1.2,
-      });
+    let currentBarCount = activeBars.length;
+    host.dataset.barCount = String(currentBarCount);
+    frameLatestWindow(chart, currentBarCount, isMobileVariant);
+
+    // Expose lightweight debug telemetry on DOM host for QA checks without altering UI
+    const updateRangeAttrs = () => {
+      const range = chart.timeScale().getVisibleLogicalRange();
+      if (range) {
+        host.dataset.rangeFrom = range.from.toFixed(2);
+        host.dataset.rangeTo = range.to.toFixed(2);
+      }
+      const pRange = chart.priceScale('right', 0).getVisibleRange();
+      if (pRange && pRange.to > pRange.from) {
+        host.dataset.priceSpan = (pRange.to - pRange.from).toFixed(2);
+      }
     };
-    fitRange();
+    updateRangeAttrs();
+    chart.timeScale().subscribeVisibleLogicalRangeChange(updateRangeAttrs);
+
+    const isInsidePlotArea = (clientX: number, clientY: number): boolean => {
+      const hostRect = host.getBoundingClientRect();
+      const rightAxisW = Math.max(chart.priceScale('right', 0).width(), 56);
+      const timeAxisH = Math.max(chart.timeScale().height(), 24);
+      return (
+        clientX >= hostRect.left &&
+        clientX < hostRect.right - rightAxisW &&
+        clientY >= hostRect.top &&
+        clientY < hostRect.bottom - timeAxisH
+      );
+    };
+
+    const triggerLikePulse = () => {
+      setLikePulseVisible(true);
+      if (pulseTimerRef.current !== null) {
+        window.clearTimeout(pulseTimerRef.current);
+      }
+      pulseTimerRef.current = window.setTimeout(() => {
+        pulseTimerRef.current = null;
+        setLikePulseVisible(false);
+      }, 380);
+    };
+
+    // Double-tap on mobile plot area triggers Like + auto-scroll (guarded against pans, swipes, pinches, and axis taps)
+    const activePointers = new Set<number>();
+    let activeTap: { pointerId: number; startX: number; startY: number; moved: boolean } | null =
+      null;
+    let lastTap: { time: number; x: number; y: number } | null = null;
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (!isMobileVariant) return;
+      activePointers.add(e.pointerId);
+      if (activePointers.size > 1 || !e.isPrimary) {
+        activeTap = null;
+        lastTap = null;
+        return;
+      }
+      if (isInsidePlotArea(e.clientX, e.clientY)) {
+        activeTap = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          moved: false,
+        };
+      } else {
+        activeTap = null;
+        lastTap = null;
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!activeTap || e.pointerId !== activeTap.pointerId) return;
+      if (Math.hypot(e.clientX - activeTap.startX, e.clientY - activeTap.startY) >= 12) {
+        activeTap.moved = true;
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      activePointers.delete(e.pointerId);
+      if (!isMobileVariant || !activeTap || e.pointerId !== activeTap.pointerId) return;
+      const tap = activeTap;
+      activeTap = null;
+
+      const distFromDown = Math.hypot(e.clientX - tap.startX, e.clientY - tap.startY);
+      if (tap.moved || distFromDown >= 12 || !isInsidePlotArea(e.clientX, e.clientY)) {
+        lastTap = null;
+        return;
+      }
+
+      const now = performance.now();
+      if (
+        lastTap &&
+        now - lastTap.time <= 320 &&
+        Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) <= 36
+      ) {
+        lastTap = null;
+        triggerLikePulse();
+        onDoubleTapLikeRef.current?.();
+      } else {
+        lastTap = { time: now, x: e.clientX, y: e.clientY };
+      }
+    };
+
+    const onPointerCancel = (e: PointerEvent) => {
+      activePointers.delete(e.pointerId);
+      if (activeTap && e.pointerId === activeTap.pointerId) {
+        activeTap = null;
+      }
+    };
+
+    // Right price-axis vertical touch drag scaler for mobile touch screens
+    interface AxisTouchState {
+      touchId: number;
+      startY: number;
+      startFrom: number;
+      startTo: number;
+    }
+    let axisTouch: AxisTouchState | null = null;
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (!isMobileVariant || e.touches.length !== 1) {
+        axisTouch = null;
+        return;
+      }
+      const touch = e.touches[0];
+      const hostRect = host.getBoundingClientRect();
+      const rightAxisW = Math.max(chart.priceScale('right', 0).width(), 56);
+      const onRightAxis = touch.clientX >= hostRect.right - rightAxisW;
+
+      if (onRightAxis) {
+        const range = chart.priceScale('right', 0).getVisibleRange();
+        if (range && range.to > range.from) {
+          axisTouch = {
+            touchId: touch.identifier,
+            startY: touch.clientY,
+            startFrom: range.from,
+            startTo: range.to,
+          };
+        }
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (!axisTouch) return;
+      const touch = Array.from(e.touches).find((t) => t.identifier === axisTouch?.touchId);
+      if (!touch) return;
+      const dy = touch.clientY - axisTouch.startY;
+      if (Math.abs(dy) < 3) return;
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+
+      const mid = (axisTouch.startFrom + axisTouch.startTo) / 2;
+      const half = (axisTouch.startTo - axisTouch.startFrom) / 2;
+      const factor = Math.exp(dy * 0.007);
+      const nextHalf = Math.max(half * factor, 1e-4);
+      const priceScale = chart.priceScale('right', 0);
+      priceScale.setAutoScale(false);
+      priceScale.setVisibleRange({
+        from: mid - nextHalf,
+        to: mid + nextHalf,
+      });
+      host.dataset.priceSpan = (2 * nextHalf).toFixed(2);
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (axisTouch) {
+        const ended = Array.from(e.changedTouches).some((t) => t.identifier === axisTouch?.touchId);
+        if (ended) axisTouch = null;
+      }
+    };
+
+    const onTouchCancel = () => {
+      axisTouch = null;
+    };
+
+    if (isMobileVariant) {
+      host.addEventListener('pointerdown', onPointerDown, { passive: true });
+      host.addEventListener('pointermove', onPointerMove, { passive: true });
+      host.addEventListener('pointerup', onPointerUp, { passive: true });
+      host.addEventListener('pointercancel', onPointerCancel, { passive: true });
+      host.addEventListener('touchstart', onTouchStart, { passive: true });
+      host.addEventListener('touchmove', onTouchMove, { passive: false });
+      host.addEventListener('touchend', onTouchEnd, { passive: true });
+      host.addEventListener('touchcancel', onTouchCancel, { passive: true });
+    }
+
+    // Seamlessly upgrade mobile chart to full 180-bar historical depth in place (zero flicker)
+    const historyController = new AbortController();
+    if (isMobileVariant && (!cachedHistory || cachedHistory.length < MOBILE_HISTORY_BARS)) {
+      void api
+        .getChart(symbol, timeframe, [], MOBILE_HISTORY_BARS, historyController.signal)
+        .then((res) => {
+          if (historyController.signal.aborted) return;
+          const extended = sortAndDedupeCandles(res.candles);
+          if (extended.length <= currentBarCount) {
+            mobileHistoryCache.set(cacheKey, activeBars);
+            return;
+          }
+          mobileHistoryCache.set(cacheKey, extended);
+          const prevRange = chart.timeScale().getVisibleLogicalRange();
+          const prevCount = currentBarCount;
+          const delta = extended.length - prevCount;
+
+          activeBars = extended;
+          currentBarCount = extended.length;
+          host.dataset.barCount = String(currentBarCount);
+
+          setCandleSeriesData(extended);
+          const nextOverlays = buildOverlayLines(extended, [], palette);
+          for (let i = 0; i < maSeriesList.length && i < nextOverlays.length; i += 1) {
+            maSeriesList[i].setData(nextOverlays[i].data);
+          }
+          if (rsiBandSeries && rsiLineSeries) {
+            const nextRsi = computeWilderRsi(extended, 14);
+            if (nextRsi.length >= 2) {
+              rsiBandSeries.setData(
+                extended.map((bar) => ({ time: toChartTime(bar.time), value: 70 })),
+              );
+              rsiLineSeries.setData(nextRsi);
+            }
+          }
+
+          if (prevRange) {
+            chart.timeScale().setVisibleLogicalRange({
+              from: prevRange.from + delta,
+              to: prevRange.to + delta,
+            });
+          } else {
+            frameLatestWindow(chart, currentBarCount, true);
+          }
+          updateRangeAttrs();
+        })
+        .catch(() => {
+          // keep initial 65-bar chart seamlessly on transient error
+        });
+    }
 
     const observer = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
@@ -447,18 +723,27 @@ export function FeedTradingViewChart({
         width: Math.floor(rect.width),
         height: Math.floor(rect.height),
       });
-      if (isMobileVariant) {
-        fitRange();
-      }
     });
     observer.observe(host);
 
     return () => {
+      historyController.abort();
+      if (isMobileVariant) {
+        host.removeEventListener('pointerdown', onPointerDown);
+        host.removeEventListener('pointermove', onPointerMove);
+        host.removeEventListener('pointerup', onPointerUp);
+        host.removeEventListener('pointercancel', onPointerCancel);
+        host.removeEventListener('touchstart', onTouchStart);
+        host.removeEventListener('touchmove', onTouchMove);
+        host.removeEventListener('touchend', onTouchEnd);
+        host.removeEventListener('touchcancel', onTouchCancel);
+      }
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(updateRangeAttrs);
       observer.disconnect();
       chart.remove();
       chartRef.current = null;
     };
-  }, [sortedCandles, indicators, palette, timeframe, isMobileVariant]);
+  }, [sortedCandles, indicators, palette, symbol, timeframe, isMobileVariant]);
 
   if (!isMobileVariant) {
     return (
@@ -507,8 +792,14 @@ export function FeedTradingViewChart({
       <div
         ref={hostRef}
         className="mobile-tv-canvas-host"
-        aria-label={`${symbol} ${timeframe} candlestick chart`}
+        aria-label={`${symbol} ${timeframe} interactive candlestick chart`}
       />
+
+      {likePulseVisible && (
+        <div className="mobile-tv-like-pulse" aria-hidden="true">
+          <ThumbsUp size={34} />
+        </div>
+      )}
     </div>
   );
 }
