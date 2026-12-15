@@ -1,0 +1,1152 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Database,
+  Moon,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Sun,
+  ThumbsDown,
+  ThumbsUp,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { api } from './api/client';
+import type {
+  ChartLayout,
+  ChartResponse,
+  FeedbackAction,
+  FeedbackSnapshot,
+  ForYouItem,
+  ForYouMode,
+  ForYouResponse,
+  HealthResponse,
+  IndicatorConfig,
+  SimilarMatch,
+  SimilarResponse,
+  Timeframe,
+  UniverseItem,
+} from './types/api';
+import {
+  QUICK_INDICES,
+  getCanonicalIndicatorId,
+  getIndicatorColor,
+  getIndicatorLabel,
+  normalizeIndicator,
+} from './lib/indicators';
+import {
+  formatDateShort,
+  formatPct,
+  formatPrice,
+} from './lib/format';
+import { useColorScheme } from './lib/theme';
+import {
+  TradingViewChart,
+  type TradingViewChartHandle,
+} from './components/TradingViewChart';
+import { SimilarSetupsPanel } from './components/SimilarSetupsPanel';
+import { SymbolSearchDialog } from './components/SymbolSearchDialog';
+import { IndicatorsPopover } from './components/IndicatorsPopover';
+import { LayoutsControl } from './components/LayoutsControl';
+import { ForYouView } from './components/ForYouView';
+import { SavedSnapshotsView } from './components/SavedSnapshotsView';
+import { AccountMenu } from './components/AccountMenu';
+import { AuthModal } from './components/AuthModal';
+import { useAuth } from './firebase/useAuth';
+import { isCloudSessionActive, updateCloudUserPrefs } from './firebase/firestoreStore';
+
+type ActiveTab = 'chart' | 'for-you' | 'snapshots';
+
+interface ToastMessage {
+  id: number;
+  text: string;
+  tone: 'info' | 'success' | 'error';
+}
+
+const DEFAULT_SYMBOL = 'NIFTY 50';
+const DEFAULT_TIMEFRAME: Timeframe = '1D';
+const GUIDE_STORAGE_KEY = 'niftypulse-guide-dismissed';
+
+function readGuideDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(GUIDE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function App() {
+  const { resolvedTheme, toggleTheme, applyThemePreference } = useColorScheme();
+  const { syncState, cloudProfile, authRevision, lastNotice } = useAuth();
+
+  // Navigation state
+  const [activeTab, setActiveTab] = useState<ActiveTab>('chart');
+  const tabRefs = useRef<Record<ActiveTab, HTMLButtonElement | null>>({
+    chart: null,
+    'for-you': null,
+    snapshots: null,
+  });
+
+  // First-time quick guide state
+  const [guideDismissed, setGuideDismissed] = useState<boolean>(() => readGuideDismissed());
+
+  // Chart workspace state (Defaults to NIFTY 50, 1D, standard candlesticks with 0 indicators)
+  const [symbol, setSymbol] = useState<string>(DEFAULT_SYMBOL);
+  const [timeframe, setTimeframe] = useState<Timeframe>(DEFAULT_TIMEFRAME);
+  const [activeIndicators, setActiveIndicators] = useState<IndicatorConfig[]>([]);
+  const [activeLayoutId, setActiveLayoutId] = useState<string | null>(null);
+
+  // Market & metadata state
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [universe, setUniverse] = useState<UniverseItem[]>([]);
+  const [layouts, setLayouts] = useState<ChartLayout[]>([]);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [syncingBhavcopy, setSyncingBhavcopy] = useState(false);
+
+  // Main chart & Similar Setups data
+  const [chartData, setChartData] = useState<ChartResponse | null>(null);
+  const [chartLoading, setChartLoading] = useState(true);
+  const [chartError, setChartError] = useState<string | null>(null);
+  const [chartRefreshNonce, setChartRefreshNonce] = useState(0);
+
+  const [similarData, setSimilarData] = useState<SimilarResponse | null>(null);
+  const [similarLoading, setSimilarLoading] = useState(true);
+  const [similarError, setSimilarError] = useState<string | null>(null);
+  const [similarRefreshNonce, setSimilarRefreshNonce] = useState(0);
+
+  // For You state
+  const [forYouTimeframe, setForYouTimeframe] = useState<Timeframe>('1D');
+  const [forYouMode, setForYouMode] = useState<ForYouMode>('all');
+  const [forYouData, setForYouData] = useState<ForYouResponse | null>(null);
+  const [forYouLoading, setForYouLoading] = useState(false);
+  const [forYouError, setForYouError] = useState<string | null>(null);
+  const [forYouRefreshNonce, setForYouRefreshNonce] = useState(0);
+
+  // Saved Snapshots state
+  const [snapshots, setSnapshots] = useState<FeedbackSnapshot[]>([]);
+  const [snapshotsLoading, setSnapshotsLoading] = useState(false);
+
+  // Feedback mutation lock + toasts
+  const [pendingFeedbackKey, setPendingFeedbackKey] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const toastIdRef = useRef(1);
+  const handledNoticeIdRef = useRef<number>(0);
+  const similarAnchorRef = useRef<HTMLDivElement | null>(null);
+  const chartHandleRef = useRef<TradingViewChartHandle | null>(null);
+
+  const pushToast = useCallback((text: string, tone: ToastMessage['tone'] = 'info') => {
+    const id = toastIdRef.current;
+    toastIdRef.current += 1;
+    setToasts((prev) => [...prev.slice(-2), { id, text, tone }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 3400);
+  }, []);
+
+  useEffect(() => {
+    if (!lastNotice || lastNotice.id === handledNoticeIdRef.current) return;
+    handledNoticeIdRef.current = lastNotice.id;
+    pushToast(lastNotice.text, lastNotice.tone);
+  }, [lastNotice, pushToast]);
+
+  // Apply cloud UI preferences when user profile finishes hydrating
+  useEffect(() => {
+    if (syncState !== 'synced' || !cloudProfile) return;
+    applyThemePreference(cloudProfile.theme);
+    setGuideDismissed(cloudProfile.quickStartDismissed);
+    try {
+      if (cloudProfile.quickStartDismissed) {
+        window.localStorage.setItem(GUIDE_STORAGE_KEY, '1');
+      } else {
+        window.localStorage.removeItem(GUIDE_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage failure
+    }
+  }, [syncState, cloudProfile, applyThemePreference]);
+
+  const handleToggleTheme = useCallback(() => {
+    const nextPref = toggleTheme();
+    if (isCloudSessionActive()) {
+      void updateCloudUserPrefs({ theme: nextPref }).catch(() => {
+        // local toggle already succeeded
+      });
+    }
+  }, [toggleTheme]);
+
+  const dismissGuide = useCallback(() => {
+    setGuideDismissed(true);
+    try {
+      window.localStorage.setItem(GUIDE_STORAGE_KEY, '1');
+    } catch {
+      // ignore storage failure
+    }
+    if (isCloudSessionActive()) {
+      void updateCloudUserPrefs({ quickStartDismissed: true }).catch(() => {
+        // local dismissal already succeeded
+      });
+    }
+  }, []);
+
+  // Update document title for accessibility (SPA title management)
+  useEffect(() => {
+    if (activeTab === 'chart') {
+      document.title = `${symbol} (${timeframe}) | NiftyPulse`;
+    } else if (activeTab === 'for-you') {
+      document.title = 'For You | NiftyPulse';
+    } else {
+      document.title = 'Saved Snapshots | NiftyPulse';
+    }
+  }, [activeTab, symbol, timeframe]);
+
+  // Global keyboard shortcut: "/" opens Symbol Search
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setSearchOpen(true);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Initial load: health, universe, layouts, saved snapshots
+  const loadInitialMetadata = useCallback(async () => {
+    try {
+      const [h, u, l, fb] = await Promise.all([
+        api.getHealth(),
+        api.getUniverse({ limit: 600 }),
+        api.listLayouts(),
+        api.listFeedback(),
+      ]);
+      setHealth(h);
+      setUniverse(u.items);
+      setLayouts(l.items);
+      setSnapshots(fb.items);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to reach market API';
+      pushToast(msg, 'error');
+    }
+  }, [pushToast]);
+
+  useEffect(() => {
+    void loadInitialMetadata();
+  }, [loadInitialMetadata]);
+
+  // Refresh user-scoped layouts, snapshots, and recommendations whenever auth state changes
+  useEffect(() => {
+    if (authRevision === 0) return;
+    let cancelled = false;
+    void Promise.all([api.listLayouts(), api.listFeedback()])
+      .then(([l, fb]) => {
+        if (cancelled) return;
+        setLayouts(l.items);
+        setSnapshots(fb.items);
+        setActiveLayoutId(null);
+        setChartRefreshNonce((n) => n + 1);
+        setSimilarRefreshNonce((n) => n + 1);
+        setForYouRefreshNonce((n) => n + 1);
+      })
+      .catch(() => {
+        // notice already handled by AuthContext if sync errored
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authRevision]);
+
+  // Fetch main chart whenever symbol, timeframe, or activeIndicators change
+  useEffect(() => {
+    const controller = new AbortController();
+    setChartLoading(true);
+    setChartError(null);
+
+    api
+      .getChart(symbol, timeframe, activeIndicators, 180, controller.signal)
+      .then((res) => {
+        setChartData(res);
+        setChartLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setChartError(err instanceof Error ? err.message : 'Failed to load chart data');
+        setChartLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [symbol, timeframe, activeIndicators, chartRefreshNonce]);
+
+  // Fetch Similar Setups whenever symbol, timeframe, activeIndicators, or manual refresh changes
+  useEffect(() => {
+    const controller = new AbortController();
+    setSimilarLoading(true);
+    setSimilarError(null);
+
+    api
+      .findSimilar(
+        {
+          symbol,
+          timeframe,
+          active_indicators: activeIndicators,
+          limit: 12,
+        },
+        controller.signal,
+      )
+      .then((res) => {
+        setSimilarData(res);
+        setSimilarLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setSimilarError(err instanceof Error ? err.message : 'Failed to load similar setups');
+        setSimilarLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [symbol, timeframe, activeIndicators, similarRefreshNonce]);
+
+  // Fetch For You recommendations whenever filters or feedback change
+  useEffect(() => {
+    const controller = new AbortController();
+    setForYouLoading(true);
+    setForYouError(null);
+
+    api
+      .getForYou(forYouTimeframe, forYouMode, 18, controller.signal)
+      .then((res) => {
+        setForYouData(res);
+        setForYouLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setForYouError(err instanceof Error ? err.message : 'Failed to load For You feed');
+        setForYouLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [forYouTimeframe, forYouMode, forYouRefreshNonce]);
+
+  const refreshSnapshots = useCallback(async () => {
+    setSnapshotsLoading(true);
+    try {
+      const res = await api.listFeedback();
+      setSnapshots(res.items);
+    } catch {
+      // keep existing list on transient error
+    } finally {
+      setSnapshotsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'snapshots') {
+      void refreshSnapshots();
+    }
+  }, [activeTab, refreshSnapshots]);
+
+  const universeBySymbol = useMemo(() => {
+    const map = new Map<string, UniverseItem>();
+    for (const item of universe) {
+      map.set(item.symbol, item);
+    }
+    return map;
+  }, [universe]);
+
+  const handleToggleIndicatorPreset = useCallback((preset: IndicatorConfig) => {
+    setActiveLayoutId(null);
+    setActiveIndicators((prev) => {
+      const presetId = getCanonicalIndicatorId(preset);
+      const exists = prev.some((i) => getCanonicalIndicatorId(i) === presetId);
+      if (exists) {
+        return prev.filter((i) => getCanonicalIndicatorId(i) !== presetId);
+      }
+      return [...prev, normalizeIndicator(preset, prev.length)];
+    });
+  }, []);
+
+  const handleAddCustomIndicator = useCallback(
+    (indicator: IndicatorConfig) => {
+      setActiveLayoutId(null);
+      const id = getCanonicalIndicatorId(indicator);
+      setActiveIndicators((prev) => {
+        if (prev.some((i) => getCanonicalIndicatorId(i) === id)) {
+          pushToast(`${getIndicatorLabel(indicator)} is already active`, 'info');
+          return prev;
+        }
+        return [...prev, normalizeIndicator(indicator, prev.length)];
+      });
+    },
+    [pushToast],
+  );
+
+  const handleRemoveIndicator = useCallback((id: string) => {
+    setActiveLayoutId(null);
+    setActiveIndicators((prev) => prev.filter((i) => getCanonicalIndicatorId(i) !== id));
+  }, []);
+
+  const handleClearIndicators = useCallback(() => {
+    setActiveLayoutId(null);
+    setActiveIndicators([]);
+  }, []);
+
+  const handleApplyLayout = useCallback(
+    (layout: ChartLayout) => {
+      setTimeframe(layout.timeframe);
+      setActiveIndicators(layout.indicators.map((ind, idx) => normalizeIndicator(ind, idx)));
+      setActiveLayoutId(layout.id);
+      pushToast(`Applied layout "${layout.name}"`, 'success');
+    },
+    [pushToast],
+  );
+
+  const handleSaveLayout = useCallback(
+    async (name: string) => {
+      try {
+        const created = await api.createLayout({
+          name,
+          timeframe,
+          indicators: activeIndicators,
+          chart_options: {},
+        });
+        setLayouts((prev) => [created, ...prev]);
+        setActiveLayoutId(created.id);
+        pushToast(`Saved layout "${created.name}"`, 'success');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not save layout';
+        pushToast(msg, 'error');
+      }
+    },
+    [timeframe, activeIndicators, pushToast],
+  );
+
+  const handleDeleteLayout = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteLayout(id);
+        setLayouts((prev) => prev.filter((l) => l.id !== id));
+        if (activeLayoutId === id) setActiveLayoutId(null);
+        pushToast('Deleted layout', 'info');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not delete layout';
+        pushToast(msg, 'error');
+      }
+    },
+    [activeLayoutId, pushToast],
+  );
+
+  const submitFeedback = useCallback(
+    async (
+      targetSymbol: string,
+      targetTimeframe: Timeframe,
+      action: FeedbackAction,
+      indicatorsForSnapshot: IndicatorConfig[],
+      windowEnd?: string | null,
+    ) => {
+      const key = `${targetSymbol}:${targetTimeframe}`;
+      setPendingFeedbackKey(key);
+      try {
+        const res = await api.createFeedback({
+          symbol: targetSymbol,
+          timeframe: targetTimeframe,
+          action,
+          active_indicators: indicatorsForSnapshot,
+          window_end: windowEnd ?? undefined,
+        });
+
+        const cf = {
+          id: res.snapshot.id,
+          action: res.snapshot.action,
+          created_at: res.snapshot.created_at,
+        };
+
+        setChartData((prev) =>
+          prev && prev.symbol === targetSymbol && prev.timeframe === targetTimeframe
+            ? { ...prev, current_feedback: cf }
+            : prev,
+        );
+        setSimilarData((prev) =>
+          prev
+            ? {
+                ...prev,
+                matches: prev.matches.map((m) =>
+                  m.symbol === targetSymbol && m.timeframe === targetTimeframe
+                    ? { ...m, current_feedback: cf }
+                    : m,
+                ),
+              }
+            : prev,
+        );
+        setForYouData((prev) =>
+          prev
+            ? {
+                ...prev,
+                taste_profile: res.taste_profile,
+                items: prev.items.map((item) =>
+                  item.symbol === targetSymbol && item.timeframe === targetTimeframe
+                    ? { ...item, current_feedback: cf }
+                    : item,
+                ),
+              }
+            : prev,
+        );
+
+        setSnapshots((prev) => [res.snapshot, ...prev.filter((s) => s.id !== res.snapshot.id)]);
+        setForYouRefreshNonce((n) => n + 1);
+
+        pushToast(
+          action === 'like'
+            ? `Saved ${targetSymbol} snapshot to taste engine`
+            : `Recorded dislike snapshot for ${targetSymbol}`,
+          'success',
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to save feedback snapshot';
+        pushToast(msg, 'error');
+      } finally {
+        setPendingFeedbackKey(null);
+      }
+    },
+    [pushToast],
+  );
+
+  const handleMainFeedback = useCallback(
+    (action: FeedbackAction) => {
+      void submitFeedback(
+        symbol,
+        timeframe,
+        action,
+        activeIndicators,
+        chartData?.window_end ?? null,
+      );
+    },
+    [submitFeedback, symbol, timeframe, activeIndicators, chartData?.window_end],
+  );
+
+  const handleSimilarFeedback = useCallback(
+    (match: SimilarMatch, action: FeedbackAction) => {
+      void submitFeedback(
+        match.symbol,
+        match.timeframe,
+        action,
+        activeIndicators,
+        match.window_end,
+      );
+    },
+    [submitFeedback, activeIndicators],
+  );
+
+  const handleForYouFeedback = useCallback(
+    (item: ForYouItem, action: FeedbackAction) => {
+      void submitFeedback(item.symbol, item.timeframe, action, [], item.window_end);
+    },
+    [submitFeedback],
+  );
+
+  const handleDeleteSnapshot = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.deleteFeedback(id);
+        setSnapshots((prev) => prev.filter((s) => s.id !== id));
+        setChartData((prev) =>
+          prev && prev.current_feedback?.id === id ? { ...prev, current_feedback: null } : prev,
+        );
+        setSimilarData((prev) =>
+          prev
+            ? {
+                ...prev,
+                matches: prev.matches.map((m) =>
+                  m.current_feedback?.id === id ? { ...m, current_feedback: null } : m,
+                ),
+              }
+            : prev,
+        );
+        setForYouData((prev) =>
+          prev ? { ...prev, taste_profile: res.taste_profile } : prev,
+        );
+        setForYouRefreshNonce((n) => n + 1);
+        pushToast('Deleted snapshot from taste engine', 'info');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not delete snapshot';
+        pushToast(msg, 'error');
+      }
+    },
+    [pushToast],
+  );
+
+  const handleOpenFromForYou = useCallback((item: ForYouItem) => {
+    setSymbol(item.symbol);
+    setTimeframe(item.timeframe);
+    setActiveTab('chart');
+  }, []);
+
+  const handleOpenFromSnapshot = useCallback((snap: FeedbackSnapshot) => {
+    setSymbol(snap.symbol);
+    setTimeframe(snap.timeframe);
+    setActiveIndicators(snap.active_indicators.map((ind, idx) => normalizeIndicator(ind, idx)));
+    setActiveLayoutId(null);
+    setActiveTab('chart');
+  }, []);
+
+  const handleSyncBhavcopy = useCallback(async () => {
+    setSyncingBhavcopy(true);
+    try {
+      const res = await api.refreshBhavcopy();
+      pushToast(res.message || `Synced ${res.updated_symbols} symbols`, 'success');
+      await loadInitialMetadata();
+      setChartRefreshNonce((n) => n + 1);
+      setSimilarRefreshNonce((n) => n + 1);
+      setForYouRefreshNonce((n) => n + 1);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Bhavcopy sync failed';
+      pushToast(msg, 'error');
+    } finally {
+      setSyncingBhavcopy(false);
+    }
+  }, [loadInitialMetadata, pushToast]);
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const order: ActiveTab[] = ['chart', 'for-you', 'snapshots'];
+    const currentIdx = order.indexOf(activeTab);
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowRight') nextIdx = (currentIdx + 1) % order.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + order.length) % order.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = order.length - 1;
+
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const nextTab = order[nextIdx];
+      setActiveTab(nextTab);
+      tabRefs.current[nextTab]?.focus();
+    }
+  };
+
+  const mainStats = chartData?.stats ?? null;
+  const mainIsUp = (mainStats?.change_pct ?? 0) >= 0;
+  const mainLiked = chartData?.current_feedback?.action === 'like';
+  const mainDisliked = chartData?.current_feedback?.action === 'dislike';
+  const mainFeedbackBusy = pendingFeedbackKey === `${symbol}:${timeframe}`;
+
+  const learnedCount =
+    (forYouData?.taste_profile.total_likes ?? 0) +
+    (forYouData?.taste_profile.total_dislikes ?? 0);
+
+  const showOnboarding = !guideDismissed && snapshots.length === 0;
+  const nextThemeLabel = resolvedTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+
+  return (
+    <div className="app-shell">
+      <a href="#workspace-main" className="skip-link visually-hidden">
+        Skip to workspace
+      </a>
+
+      <header className="app-header">
+        <div className="header-left">
+          <button
+            type="button"
+            className="brand"
+            onClick={() => setActiveTab('chart')}
+            aria-label="NiftyPulse chart workspace"
+            title="Return to main chart workspace"
+          >
+            <span className="brand-mark" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                <line x1="4" y1="2" x2="4" y2="14" stroke="var(--bear)" strokeWidth="1.5" />
+                <rect x="2.5" y="5" width="3" height="5" fill="var(--bear)" rx="0.6" />
+                <line x1="11.5" y1="1.5" x2="11.5" y2="13.5" stroke="var(--bull)" strokeWidth="1.5" />
+                <rect x="10" y="3.5" width="3" height="6.5" fill="var(--bull)" rx="0.6" />
+              </svg>
+            </span>
+            <span className="brand-name">NiftyPulse</span>
+          </button>
+
+          <nav aria-label="Workspace">
+            <div
+              className="workspace-tabs"
+              role="tablist"
+              aria-label="Workspace views"
+              onKeyDown={handleTabKeyDown}
+            >
+              <button
+                ref={(el) => {
+                  tabRefs.current.chart = el;
+                }}
+                id="tab-chart"
+                type="button"
+                role="tab"
+                className="workspace-tab"
+                aria-selected={activeTab === 'chart'}
+                tabIndex={activeTab === 'chart' ? 0 : -1}
+                onClick={() => setActiveTab('chart')}
+              >
+                Chart
+              </button>
+
+              <button
+                ref={(el) => {
+                  tabRefs.current['for-you'] = el;
+                }}
+                id="tab-for-you"
+                type="button"
+                role="tab"
+                className="workspace-tab"
+                aria-selected={activeTab === 'for-you'}
+                tabIndex={activeTab === 'for-you' ? 0 : -1}
+                onClick={() => setActiveTab('for-you')}
+              >
+                <span>For You</span>
+                {learnedCount > 0 && (
+                  <span className="tab-count" title="Saved feedback signals">
+                    {learnedCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                ref={(el) => {
+                  tabRefs.current.snapshots = el;
+                }}
+                id="tab-snapshots"
+                type="button"
+                role="tab"
+                className="workspace-tab"
+                aria-selected={activeTab === 'snapshots'}
+                tabIndex={activeTab === 'snapshots' ? 0 : -1}
+                onClick={() => setActiveTab('snapshots')}
+              >
+                <span>Saved snapshots</span>
+                {snapshots.length > 0 && <span className="tab-count">{snapshots.length}</span>}
+              </button>
+            </div>
+          </nav>
+        </div>
+
+        <div className="header-right">
+          <button
+            type="button"
+            className="search-trigger"
+            onClick={() => setSearchOpen(true)}
+            aria-label="Search NSE symbols and indices"
+            title="Search Nifty 500 stocks and indices (shortcut: /)"
+          >
+            <Search size={15} aria-hidden="true" />
+            <span className="search-trigger-label">Search NSE 500</span>
+            <kbd className="kbd-hint">/</kbd>
+          </button>
+
+          <button
+            type="button"
+            className="btn-subtle"
+            onClick={handleToggleTheme}
+            aria-label={nextThemeLabel}
+            title={nextThemeLabel}
+          >
+            {resolvedTheme === 'dark' ? (
+              <Sun size={15} aria-hidden="true" />
+            ) : (
+              <Moon size={15} aria-hidden="true" />
+            )}
+            <span className="theme-label">{resolvedTheme === 'dark' ? 'Light' : 'Dark'}</span>
+          </button>
+
+          <div className="market-status">
+            <div className="market-meta num">
+              <span>
+                {health ? `${health.universe_size} symbols` : 'NSE Universe'}
+              </span>
+              {health?.latest_date && (
+                <>
+                  <span className="meta-divider" aria-hidden="true">
+                    ·
+                  </span>
+                  <span>{formatDateShort(health.latest_date)}</span>
+                </>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className="btn-subtle"
+              onClick={() => void handleSyncBhavcopy()}
+              disabled={syncingBhavcopy}
+              aria-label="Sync Bhavcopy"
+              title="Refresh daily end-of-day prices from NSE Bhavcopy"
+            >
+              {syncingBhavcopy ? (
+                <RefreshCw size={14} aria-hidden="true" />
+              ) : (
+                <Database size={14} aria-hidden="true" />
+              )}
+              <span className="sync-label">{syncingBhavcopy ? 'Syncing' : 'Sync Bhavcopy'}</span>
+            </button>
+          </div>
+
+          <AccountMenu snapshotCount={snapshots.length} layoutCount={layouts.length} />
+        </div>
+      </header>
+
+      <main id="workspace-main" className="app-main" tabIndex={-1}>
+        {activeTab === 'chart' && (
+          <div className="home-shell" role="tabpanel" aria-labelledby="tab-chart">
+            {showOnboarding && (
+              <div className="onboarding-strip">
+                <p className="onboarding-copy">
+                  <strong>Quick start:</strong>
+                  <span>
+                    Inspect a chart, compare Similar setups on the right, then click Like or Dislike
+                    to train your personalized For You feed.
+                  </span>
+                </p>
+                <button
+                  type="button"
+                  className="pill-remove"
+                  aria-label="Dismiss quick start hint"
+                  title="Dismiss quick start hint"
+                  onClick={dismissGuide}
+                >
+                  <X size={15} aria-hidden="true" />
+                </button>
+              </div>
+            )}
+
+            <div className="desk-layout">
+              <section className="chart-column" aria-label="Interactive chart workspace">
+                {/* Quick Benchmark Index Strip */}
+                <div className="index-strip">
+                  <div className="index-chips" role="group" aria-label="Benchmark indices">
+                    {QUICK_INDICES.map((idx) => {
+                      const info = universeBySymbol.get(idx.symbol);
+                      const isSelected = symbol === idx.symbol;
+                      const up = (info?.change_pct ?? 0) >= 0;
+                      return (
+                        <button
+                          key={idx.symbol}
+                          type="button"
+                          className="index-chip"
+                          aria-current={isSelected ? 'true' : undefined}
+                          title={`Load ${idx.symbol} chart`}
+                          onClick={() => setSymbol(idx.symbol)}
+                        >
+                          <span>{idx.shortLabel}</span>
+                          {info && (
+                            <span className={`num ${up ? 'text-bull' : 'text-bear'}`}>
+                              {formatPct(info.change_pct)}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Chart Header + Actions */}
+                <div className="chart-header">
+                  <div className="chart-header-top">
+                    <div className="symbol-block">
+                      <h1 className="symbol-title">{chartData?.symbol ?? symbol}</h1>
+
+                      {mainStats && (
+                        <div className="price-readout">
+                          <span className="price-value">{formatPrice(mainStats.last_close)}</span>
+                          <span className={`price-change ${mainIsUp ? 'text-bull' : 'text-bear'}`}>
+                            {mainStats.change >= 0 ? '+' : ''}
+                            {mainStats.change.toFixed(2)} ({formatPct(mainStats.change_pct)})
+                          </span>
+                        </div>
+                      )}
+
+                      {chartData && (
+                        <span
+                          className="symbol-meta"
+                          title={`${chartData.name} · ${
+                            chartData.asset_type === 'index' ? 'Benchmark index' : chartData.sector
+                          }`}
+                        >
+                          {chartData.name} ·{' '}
+                          {chartData.asset_type === 'index' ? 'Benchmark index' : chartData.sector}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="chart-actions">
+                      <button
+                        type="button"
+                        className="feedback-btn like"
+                        aria-pressed={mainLiked}
+                        disabled={mainFeedbackBusy || !chartData}
+                        onClick={() => handleMainFeedback('like')}
+                        title="Save this chart pattern as a setup you like"
+                      >
+                        <ThumbsUp size={15} aria-hidden="true" />
+                        <span>{mainLiked ? 'Liked' : 'Like'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="feedback-btn dislike"
+                        aria-pressed={mainDisliked}
+                        disabled={mainFeedbackBusy || !chartData}
+                        onClick={() => handleMainFeedback('dislike')}
+                        title="Save this chart pattern as a setup to avoid"
+                      >
+                        <ThumbsDown size={15} aria-hidden="true" />
+                        <span>{mainDisliked ? 'Disliked' : 'Dislike'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        title="Scan Nifty 500 for charts resembling the current setup"
+                        onClick={() => {
+                          setSimilarRefreshNonce((n) => n + 1);
+                          similarAnchorRef.current?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'start',
+                          });
+                        }}
+                      >
+                        <Sparkles size={15} aria-hidden="true" />
+                        <span>Find similar</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Timeframe, Indicators, Layouts Toolbar */}
+                  <div className="chart-toolbar">
+                    <div className="toolbar-left">
+                      <div className="segmented" role="group" aria-label="Chart timeframe">
+                        {(['1H', '1D', '1W'] as const).map((tf) => (
+                          <button
+                            key={tf}
+                            type="button"
+                            className="segmented-item num"
+                            aria-pressed={timeframe === tf}
+                            title={`Switch chart and similar setups to ${tf} timeframe`}
+                            onClick={() => {
+                              setActiveLayoutId(null);
+                              setTimeframe(tf);
+                            }}
+                          >
+                            {tf}
+                          </button>
+                        ))}
+                      </div>
+
+                      <IndicatorsPopover
+                        activeIndicators={activeIndicators}
+                        onTogglePreset={handleToggleIndicatorPreset}
+                        onAddCustom={handleAddCustomIndicator}
+                      />
+
+                      <LayoutsControl
+                        layouts={layouts}
+                        activeLayoutId={activeLayoutId}
+                        currentTimeframe={timeframe}
+                        activeIndicators={activeIndicators}
+                        onApplyLayout={handleApplyLayout}
+                        onSaveLayout={handleSaveLayout}
+                        onDeleteLayout={handleDeleteLayout}
+                      />
+
+                      <div className="segmented chart-zoom-group" role="group" aria-label="Chart zoom and view">
+                        <button
+                          type="button"
+                          className="segmented-item chart-zoom-btn"
+                          aria-label="Zoom out chart"
+                          title="Zoom out chart (time and price)"
+                          disabled={!chartData}
+                          onClick={() => chartHandleRef.current?.zoomOut()}
+                        >
+                          <ZoomOut size={14} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="segmented-item chart-zoom-btn"
+                          aria-label="Zoom in chart"
+                          title="Zoom in chart (time and price)"
+                          disabled={!chartData}
+                          onClick={() => chartHandleRef.current?.zoomIn()}
+                        >
+                          <ZoomIn size={14} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="segmented-item chart-zoom-btn"
+                          aria-label="Reset chart view"
+                          title="Reset auto-fit view (or double-click chart)"
+                          disabled={!chartData}
+                          onClick={() => chartHandleRef.current?.resetView()}
+                        >
+                          <RotateCcw size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {mainStats && mainStats.rel_volume > 0 && (
+                      <div className="toolbar-stats">
+                        <span>
+                          Rel vol{' '}
+                          <span className="toolbar-stat-val">
+                            {mainStats.rel_volume.toFixed(2)}x
+                          </span>
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Active Indicators Legend Strip */}
+                {activeIndicators.length > 0 && (
+                  <div className="active-indicators-row" aria-label="Active indicators">
+                    {activeIndicators.map((ind, idx) => {
+                      const id = getCanonicalIndicatorId(ind);
+                      const label = getIndicatorLabel(ind);
+                      const color = getIndicatorColor(ind, idx);
+                      return (
+                        <span key={id} className="indicator-pill">
+                          <span
+                            className="indicator-swatch"
+                            style={{ backgroundColor: color }}
+                            aria-hidden="true"
+                          />
+                          <span className="num">{label}</span>
+                          <button
+                            type="button"
+                            className="pill-remove"
+                            aria-label={`Remove ${label}`}
+                            title={`Remove ${label}`}
+                            onClick={() => handleRemoveIndicator(id)}
+                          >
+                            <X size={13} aria-hidden="true" />
+                          </button>
+                        </span>
+                      );
+                    })}
+
+                    <button
+                      type="button"
+                      className="clear-indicators-btn"
+                      title="Remove all indicators and return to clean candlesticks"
+                      onClick={handleClearIndicators}
+                    >
+                      Clear all
+                    </button>
+                  </div>
+                )}
+
+                {chartError && (
+                  <div style={{ padding: '12px 20px' }}>
+                    <div className="error-banner" role="alert">
+                      <span>{chartError}</span>
+                      <button
+                        type="button"
+                        className="btn-subtle"
+                        onClick={() => setChartRefreshNonce((n) => n + 1)}
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Hero TradingView Candlestick Chart */}
+                <TradingViewChart
+                  ref={chartHandleRef}
+                  symbol={chartData?.symbol ?? symbol}
+                  timeframe={timeframe}
+                  candles={chartData?.candles ?? []}
+                  indicators={chartData?.indicators ?? []}
+                  theme={resolvedTheme}
+                  loading={chartLoading}
+                />
+              </section>
+
+              {/* Right Rail: Similar Setups */}
+              <div ref={similarAnchorRef} className="similar-rail-wrap">
+                <SimilarSetupsPanel
+                  querySymbol={symbol}
+                  data={similarData}
+                  loading={similarLoading}
+                  error={similarError}
+                  theme={resolvedTheme}
+                  onRefresh={() => setSimilarRefreshNonce((n) => n + 1)}
+                  onSelectSymbol={(nextSymbol) => setSymbol(nextSymbol)}
+                  onFeedback={handleSimilarFeedback}
+                  pendingFeedbackKey={pendingFeedbackKey}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'for-you' && (
+          <div role="tabpanel" aria-labelledby="tab-for-you">
+            <ForYouView
+              data={forYouData}
+              loading={forYouLoading}
+              error={forYouError}
+              timeframe={forYouTimeframe}
+              mode={forYouMode}
+              theme={resolvedTheme}
+              onChangeTimeframe={setForYouTimeframe}
+              onChangeMode={setForYouMode}
+              onRefresh={() => setForYouRefreshNonce((n) => n + 1)}
+              onOpenAndFindSimilar={handleOpenFromForYou}
+              onFeedback={handleForYouFeedback}
+              pendingFeedbackKey={pendingFeedbackKey}
+            />
+          </div>
+        )}
+
+        {activeTab === 'snapshots' && (
+          <div role="tabpanel" aria-labelledby="tab-snapshots">
+            <SavedSnapshotsView
+              snapshots={snapshots}
+              loading={snapshotsLoading}
+              theme={resolvedTheme}
+              onDeleteSnapshot={handleDeleteSnapshot}
+              onOpenLiveChart={handleOpenFromSnapshot}
+              onGoToChart={() => setActiveTab('chart')}
+            />
+          </div>
+        )}
+      </main>
+
+      <SymbolSearchDialog
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        universe={universe}
+        activeSymbol={symbol}
+        onSelectSymbol={(nextSymbol) => {
+          setSymbol(nextSymbol);
+          setActiveTab('chart');
+        }}
+      />
+
+      <AuthModal theme={resolvedTheme} />
+
+      {/* Centralized polite live region for feedback & layout toasts */}
+      <div className="toast-region" aria-live="polite" aria-atomic="true">
+        {toasts.map((toast) => (
+          <div key={toast.id} className={`toast-item ${toast.tone}`}>
+            <span>{toast.text}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export default App;

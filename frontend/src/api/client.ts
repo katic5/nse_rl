@@ -1,0 +1,272 @@
+import type {
+  ChartLayout,
+  ChartResponse,
+  FeedbackCreateRequest,
+  FeedbackCreateResponse,
+  FeedbackDeleteResponse,
+  FeedbackListResponse,
+  FeedbackSnapshot,
+  ForYouMode,
+  ForYouResponse,
+  HealthResponse,
+  IndicatorConfig,
+  LayoutCreateRequest,
+  LayoutDeleteResponse,
+  LayoutListResponse,
+  LayoutUpdateRequest,
+  RefreshBhavcopyResponse,
+  SimilarRequest,
+  SimilarResponse,
+  TasteProfile,
+  Timeframe,
+  UniverseResponse,
+} from '../types/api';
+import { staticApi } from '../staticEngine';
+import {
+  createCloudLayout,
+  deleteCloudLayout,
+  deleteCloudSnapshot,
+  getCachedCloudSnapshots,
+  isCloudSessionActive,
+  listCloudLayoutsFresh,
+  listCloudSnapshotsFresh,
+  lookupCloudFeedback,
+  saveCloudSnapshot,
+  updateCloudLayout,
+} from '../firebase/firestoreStore';
+
+const API_BASE = '/api';
+const IS_STATIC_MODE = import.meta.env.VITE_STATIC_MODE === 'true';
+
+export class ApiError extends Error {
+  status: number;
+  detail: string;
+
+  constructor(status: number, detail: string) {
+    super(detail);
+    this.name = 'ApiError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  if (!res.ok) {
+    let detail = `Request failed (${res.status})`;
+    try {
+      const payload = (await res.json()) as { detail?: string };
+      if (payload.detail) {
+        detail =
+          typeof payload.detail === 'string' ? payload.detail : JSON.stringify(payload.detail);
+      }
+    } catch {
+      // keep fallback detail
+    }
+    throw new ApiError(res.status, detail);
+  }
+
+  return (await res.json()) as T;
+}
+
+export const api = {
+  getHealth(signal?: AbortSignal): Promise<HealthResponse> {
+    if (IS_STATIC_MODE) return staticApi.getHealth();
+    return request<HealthResponse>('/health', { signal });
+  },
+
+  getUniverse(
+    params?: { q?: string; sector?: string; asset_type?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<UniverseResponse> {
+    if (IS_STATIC_MODE) return staticApi.getUniverse(params);
+    const query = new URLSearchParams();
+    if (params?.q) query.set('q', params.q);
+    if (params?.sector) query.set('sector', params.sector);
+    if (params?.asset_type) query.set('asset_type', params.asset_type);
+    if (params?.limit) query.set('limit', String(params.limit));
+    const qs = query.toString();
+    return request<UniverseResponse>(`/universe${qs ? `?${qs}` : ''}`, { signal });
+  },
+
+  async getChart(
+    symbol: string,
+    timeframe: Timeframe,
+    indicators: IndicatorConfig[],
+    bars = 180,
+    signal?: AbortSignal,
+  ): Promise<ChartResponse> {
+    if (IS_STATIC_MODE) return staticApi.getChart(symbol, timeframe, indicators, bars);
+    const query = new URLSearchParams();
+    query.set('timeframe', timeframe);
+    query.set('bars', String(bars));
+    if (indicators.length > 0) {
+      query.set('indicators', JSON.stringify(indicators));
+    }
+    const chart = await request<ChartResponse>(
+      `/chart/${encodeURIComponent(symbol)}?${query.toString()}`,
+      { signal },
+    );
+    if (isCloudSessionActive()) {
+      return {
+        ...chart,
+        current_feedback: lookupCloudFeedback(chart.symbol, chart.timeframe, chart.window_end),
+      };
+    }
+    return chart;
+  },
+
+  async findSimilar(payload: SimilarRequest, signal?: AbortSignal): Promise<SimilarResponse> {
+    if (IS_STATIC_MODE) return staticApi.findSimilar(payload);
+    const res = await request<SimilarResponse>('/similar', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (isCloudSessionActive()) {
+      return {
+        ...res,
+        matches: res.matches.map((m) => ({
+          ...m,
+          current_feedback: lookupCloudFeedback(m.symbol, m.timeframe, m.window_end),
+        })),
+      };
+    }
+    return res;
+  },
+
+  async createFeedback(payload: FeedbackCreateRequest): Promise<FeedbackCreateResponse> {
+    if (IS_STATIC_MODE) return staticApi.createFeedback(payload);
+    if (isCloudSessionActive()) {
+      const preview = await request<FeedbackSnapshot>('/snapshot-preview', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const saved = await saveCloudSnapshot(preview);
+      const taste_profile = await request<TasteProfile>('/taste-profile', {
+        method: 'POST',
+        body: JSON.stringify({ feedback_snapshots: getCachedCloudSnapshots() }),
+      });
+      return { snapshot: saved, taste_profile };
+    }
+    return request<FeedbackCreateResponse>('/feedback', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listFeedback(signal?: AbortSignal): Promise<FeedbackListResponse> {
+    if (IS_STATIC_MODE) return staticApi.listFeedback();
+    if (isCloudSessionActive()) {
+      const items = await listCloudSnapshotsFresh();
+      const likes = items.filter((i) => i.action === 'like').length;
+      return {
+        items,
+        total: items.length,
+        likes,
+        dislikes: items.length - likes,
+      };
+    }
+    return request<FeedbackListResponse>('/feedback', { signal });
+  },
+
+  async deleteFeedback(id: string): Promise<FeedbackDeleteResponse> {
+    if (IS_STATIC_MODE) return staticApi.deleteFeedback(id);
+    if (isCloudSessionActive()) {
+      const deleted = await deleteCloudSnapshot(id);
+      const taste_profile = await request<TasteProfile>('/taste-profile', {
+        method: 'POST',
+        body: JSON.stringify({ feedback_snapshots: getCachedCloudSnapshots() }),
+      });
+      return { deleted, id, taste_profile };
+    }
+    return request<FeedbackDeleteResponse>(`/feedback/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async getForYou(
+    timeframe: Timeframe,
+    mode: ForYouMode = 'all',
+    limit = 18,
+    signal?: AbortSignal,
+  ): Promise<ForYouResponse> {
+    if (IS_STATIC_MODE) return staticApi.getForYou(timeframe, mode, limit);
+    if (isCloudSessionActive()) {
+      return request<ForYouResponse>('/for-you', {
+        method: 'POST',
+        body: JSON.stringify({
+          timeframe,
+          mode,
+          limit,
+          feedback_snapshots: getCachedCloudSnapshots(),
+        }),
+        signal,
+      });
+    }
+    const query = new URLSearchParams({
+      timeframe,
+      mode,
+      limit: String(limit),
+    });
+    return request<ForYouResponse>(`/for-you?${query.toString()}`, { signal });
+  },
+
+  async listLayouts(signal?: AbortSignal): Promise<LayoutListResponse> {
+    if (IS_STATIC_MODE) return staticApi.listLayouts();
+    if (isCloudSessionActive()) {
+      return { items: await listCloudLayoutsFresh() };
+    }
+    return request<LayoutListResponse>('/layouts', { signal });
+  },
+
+  async createLayout(payload: LayoutCreateRequest): Promise<ChartLayout> {
+    if (IS_STATIC_MODE) return staticApi.createLayout(payload);
+    if (isCloudSessionActive()) {
+      return createCloudLayout(payload);
+    }
+    return request<ChartLayout>('/layouts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateLayout(id: string, payload: LayoutUpdateRequest): Promise<ChartLayout> {
+    if (IS_STATIC_MODE) return staticApi.updateLayout(id, payload);
+    if (isCloudSessionActive()) {
+      const updated = await updateCloudLayout(id, payload);
+      if (!updated) {
+        throw new ApiError(404, `Layout '${id}' not found.`);
+      }
+      return updated;
+    }
+    return request<ChartLayout>(`/layouts/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteLayout(id: string): Promise<LayoutDeleteResponse> {
+    if (IS_STATIC_MODE) return staticApi.deleteLayout(id);
+    if (isCloudSessionActive()) {
+      return { deleted: await deleteCloudLayout(id), id };
+    }
+    return request<LayoutDeleteResponse>(`/layouts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  refreshBhavcopy(): Promise<RefreshBhavcopyResponse> {
+    if (IS_STATIC_MODE) return staticApi.refreshBhavcopy();
+    return request<RefreshBhavcopyResponse>('/data/refresh-bhavcopy', {
+      method: 'POST',
+    });
+  },
+};

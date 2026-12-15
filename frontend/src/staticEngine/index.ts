@@ -1,0 +1,278 @@
+import type {
+  ChartLayout,
+  ChartResponse,
+  FeedbackCreateRequest,
+  FeedbackCreateResponse,
+  FeedbackDeleteResponse,
+  FeedbackListResponse,
+  ForYouMode,
+  ForYouResponse,
+  HealthResponse,
+  IndicatorConfig,
+  LayoutCreateRequest,
+  LayoutDeleteResponse,
+  LayoutListResponse,
+  LayoutUpdateRequest,
+  RefreshBhavcopyResponse,
+  SimilarRequest,
+  SimilarResponse,
+  Timeframe,
+  UniverseResponse,
+} from '../types/api';
+import { normalizeIndicator } from '../lib/indicators';
+import {
+  extractCandleBars,
+  getMetaBySymbol,
+  loadMeta,
+  loadTimeframeBundle,
+  resolveSymbolName,
+} from './loader';
+import {
+  buildChartIndicators,
+  buildChartStats,
+  buildMiniIndicators,
+  roundDec,
+} from './indicators';
+import { runStaticSimilar } from './similarity';
+import { computeTasteProfile, runStaticForYou } from './recommender';
+import {
+  createStoredLayout,
+  deleteStoredFeedback,
+  deleteStoredLayout,
+  loadStoredFeedback,
+  loadStoredLayouts,
+  lookupCurrentFeedback,
+  updateStoredLayout,
+  upsertStoredFeedback,
+} from './storage';
+import {
+  createCloudLayout,
+  deleteCloudLayout,
+  deleteCloudSnapshot,
+  getCachedCloudSnapshots,
+  isCloudSessionActive,
+  listCloudLayoutsFresh,
+  listCloudSnapshotsFresh,
+  lookupCloudFeedback,
+  saveCloudSnapshot,
+  updateCloudLayout,
+} from '../firebase/firestoreStore';
+
+const SNAPSHOT_BARS = 60;
+
+export const staticApi = {
+  async getHealth(): Promise<HealthResponse> {
+    const meta = await loadMeta();
+    return meta.health;
+  },
+
+  async getUniverse(params?: {
+    q?: string;
+    sector?: string;
+    asset_type?: string;
+    limit?: number;
+  }): Promise<UniverseResponse> {
+    const meta = await loadMeta();
+    let items = meta.universe;
+
+    if (params?.asset_type) {
+      items = items.filter((i) => i.asset_type === params.asset_type);
+    }
+    if (params?.sector) {
+      const sec = params.sector.trim().toLowerCase();
+      items = items.filter((i) => i.sector.toLowerCase() === sec);
+    }
+    if (params?.q) {
+      const q = params.q.trim().toLowerCase();
+      items = items.filter(
+        (i) =>
+          i.symbol.toLowerCase().includes(q) ||
+          i.name.toLowerCase().includes(q) ||
+          i.sector.toLowerCase().includes(q),
+      );
+    }
+
+    const total = items.length;
+    if (params?.limit && params.limit > 0) {
+      items = items.slice(0, params.limit);
+    }
+    return { items, total, sectors: meta.sectors };
+  },
+
+  async getChart(
+    symbol: string,
+    timeframe: Timeframe,
+    indicators: IndicatorConfig[],
+    bars = 180,
+  ): Promise<ChartResponse> {
+    const canonical = resolveSymbolName(symbol);
+    const [bundle, metaMap] = await Promise.all([
+      loadTimeframeBundle(timeframe),
+      getMetaBySymbol(),
+    ]);
+    const idx = bundle.symbolToIdx.get(canonical);
+    if (idx === undefined) {
+      throw new Error(`No ${timeframe} candles available for '${symbol}'.`);
+    }
+    const entry = bundle.entries[idx];
+    const active = indicators
+      .filter((i) => i.visible !== false)
+      .map((i, k) => normalizeIndicator(i, k));
+
+    return {
+      symbol: entry.symbol,
+      name: entry.name,
+      sector: entry.sector,
+      industry: entry.industry,
+      asset_type: entry.assetType,
+      timeframe,
+      window_end: entry.windowEnd,
+      candles: extractCandleBars(entry, bars),
+      active_indicators: active,
+      indicators: buildChartIndicators(entry, active, bars),
+      stats: buildChartStats(entry, timeframe, metaMap.get(entry.symbol)),
+      current_feedback: isCloudSessionActive()
+        ? lookupCloudFeedback(entry.symbol, timeframe, entry.windowEnd)
+        : lookupCurrentFeedback(entry.symbol, timeframe, entry.windowEnd),
+    };
+  },
+
+  async findSimilar(payload: SimilarRequest): Promise<SimilarResponse> {
+    const canonical = resolveSymbolName(payload.symbol);
+    const bundle = await loadTimeframeBundle(payload.timeframe);
+    return runStaticSimilar(bundle, canonical, payload);
+  },
+
+  async createFeedback(payload: FeedbackCreateRequest): Promise<FeedbackCreateResponse> {
+    const canonical = resolveSymbolName(payload.symbol);
+    const bundle = await loadTimeframeBundle(payload.timeframe);
+    const idx = bundle.symbolToIdx.get(canonical);
+    if (idx === undefined) {
+      throw new Error(`Symbol '${payload.symbol}' not found on timeframe '${payload.timeframe}'.`);
+    }
+    const entry = bundle.entries[idx];
+    const active = payload.active_indicators
+      .filter((i) => i.visible !== false)
+      .map((i, k) => normalizeIndicator(i, k));
+
+    const snapshotBase = {
+      symbol: entry.symbol,
+      name: entry.name,
+      sector: entry.sector,
+      asset_type: entry.assetType,
+      timeframe: payload.timeframe,
+      action: payload.action,
+      window_end: entry.windowEnd,
+      last_close: roundDec(entry.lastClose, 4),
+      change_pct: roundDec(entry.changePct, 3),
+      active_indicators: active,
+      ohlcv_snapshot: extractCandleBars(entry, SNAPSHOT_BARS),
+      indicator_snapshot: buildMiniIndicators(entry, active, SNAPSHOT_BARS),
+      feature_vector: Array.from(entry.baseVector, (v) => roundDec(v, 6)),
+      factor_scores: { ...entry.factorScores },
+    };
+
+    if (isCloudSessionActive()) {
+      const saved = await saveCloudSnapshot({
+        ...snapshotBase,
+        id: '',
+        created_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      });
+      return {
+        snapshot: saved,
+        taste_profile: computeTasteProfile(getCachedCloudSnapshots()),
+      };
+    }
+
+    const saved = upsertStoredFeedback(snapshotBase);
+    const all = loadStoredFeedback();
+    return {
+      snapshot: saved,
+      taste_profile: computeTasteProfile(all),
+    };
+  },
+
+  async listFeedback(): Promise<FeedbackListResponse> {
+    const items = isCloudSessionActive() ? await listCloudSnapshotsFresh() : loadStoredFeedback();
+    const likes = items.filter((i) => i.action === 'like').length;
+    return {
+      items,
+      total: items.length,
+      likes,
+      dislikes: items.length - likes,
+    };
+  },
+
+  async deleteFeedback(id: string): Promise<FeedbackDeleteResponse> {
+    if (isCloudSessionActive()) {
+      const deleted = await deleteCloudSnapshot(id);
+      const remaining = getCachedCloudSnapshots();
+      return {
+        deleted,
+        id,
+        taste_profile: computeTasteProfile(remaining),
+      };
+    }
+    const deleted = deleteStoredFeedback(id);
+    const remaining = loadStoredFeedback();
+    return {
+      deleted,
+      id,
+      taste_profile: computeTasteProfile(remaining),
+    };
+  },
+
+  async getForYou(
+    timeframe: Timeframe,
+    mode: ForYouMode = 'all',
+    limit = 18,
+  ): Promise<ForYouResponse> {
+    const bundle = await loadTimeframeBundle(timeframe);
+    const snapshots = isCloudSessionActive() ? getCachedCloudSnapshots() : loadStoredFeedback();
+    return runStaticForYou(bundle, snapshots, mode, limit);
+  },
+
+  async listLayouts(): Promise<LayoutListResponse> {
+    if (isCloudSessionActive()) {
+      return { items: await listCloudLayoutsFresh() };
+    }
+    return { items: loadStoredLayouts() };
+  },
+
+  async createLayout(payload: LayoutCreateRequest): Promise<ChartLayout> {
+    if (isCloudSessionActive()) {
+      return createCloudLayout(payload);
+    }
+    return createStoredLayout(payload);
+  },
+
+  async updateLayout(id: string, payload: LayoutUpdateRequest): Promise<ChartLayout> {
+    const updated = isCloudSessionActive()
+      ? await updateCloudLayout(id, payload)
+      : updateStoredLayout(id, payload);
+    if (!updated) {
+      throw new Error(`Layout '${id}' not found.`);
+    }
+    return updated;
+  },
+
+  async deleteLayout(id: string): Promise<LayoutDeleteResponse> {
+    if (isCloudSessionActive()) {
+      return { deleted: await deleteCloudLayout(id), id };
+    }
+    return { deleted: deleteStoredLayout(id), id };
+  },
+
+  async refreshBhavcopy(): Promise<RefreshBhavcopyResponse> {
+    const meta = await loadMeta();
+    const latest = meta.health.latest_date;
+    const dateNote = latest ? ` Latest market date: ${latest}.` : '';
+    return {
+      status: 'ok',
+      updated_symbols: 0,
+      latest_date: latest,
+      message: `Static GitHub Pages builds refresh automatically every weekday via GitHub Actions.${dateNote}`,
+      synced_at: meta.health.bhavcopy_last_sync ?? meta.generated_at,
+    };
+  },
+};

@@ -1,0 +1,236 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import type { ChartLayout, FeedbackSnapshot } from '../types/api';
+import { readStoredThemePreference } from '../lib/theme';
+import { loadStoredFeedback, loadStoredLayouts } from '../staticEngine/storage';
+import { isFirebaseConfigured } from './app';
+import { signOutUser, subscribeAuthState, type User } from './auth';
+import {
+  clearCloudSession,
+  hydrateUserCloudState,
+  type CloudUserProfile,
+} from './firestoreStore';
+import {
+  AuthContext,
+  type AuthContextValue,
+  type AuthNotice,
+  type CloudSyncState,
+} from './useAuth';
+
+const IS_STATIC_MODE = import.meta.env.VITE_STATIC_MODE === 'true';
+const GUIDE_STORAGE_KEY = 'niftypulse-guide-dismissed';
+
+function readGuideDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(GUIDE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+async function gatherGuestData(): Promise<{
+  snapshots: FeedbackSnapshot[];
+  layouts: ChartLayout[];
+}> {
+  if (IS_STATIC_MODE) {
+    return {
+      snapshots: loadStoredFeedback(),
+      layouts: loadStoredLayouts(),
+    };
+  }
+
+  try {
+    const [fbRes, layRes] = await Promise.all([
+      fetch('/api/feedback'),
+      fetch('/api/layouts'),
+    ]);
+    const snapshots = fbRes.ok
+      ? (((await fbRes.json()) as { items?: FeedbackSnapshot[] }).items ?? [])
+      : [];
+    const layouts = layRes.ok
+      ? (((await layRes.json()) as { items?: ChartLayout[] }).items ?? [])
+      : [];
+    return { snapshots, layouts };
+  } catch {
+    return { snapshots: [], layouts: [] };
+  }
+}
+
+function formatFirestoreError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+
+  if (code === 'permission-denied') {
+    return 'Cloud Firestore permissions denied this request. Check your account or try again.';
+  }
+  if (code === 'unavailable' || code === 'failed-precondition') {
+    return 'Cloud Firestore is temporarily unavailable. Retry sync shortly.';
+  }
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  return 'Could not sync your account with Cloud Firestore.';
+}
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [syncState, setSyncState] = useState<CloudSyncState>('guest');
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [cloudProfile, setCloudProfile] = useState<CloudUserProfile | null>(null);
+  const [authRevision, setAuthRevision] = useState(0);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [lastNotice, setLastNotice] = useState<AuthNotice | null>(null);
+
+  const runCounterRef = useRef(0);
+  const noticeIdRef = useRef(1);
+  const prevUidRef = useRef<string | null>(null);
+
+  const emitNotice = useCallback((text: string, tone: AuthNotice['tone']) => {
+    const id = noticeIdRef.current;
+    noticeIdRef.current += 1;
+    setLastNotice({ id, text, tone });
+  }, []);
+
+  const hydrateForUser = useCallback(
+    async (firebaseUser: User, announce: boolean) => {
+      const runId = ++runCounterRef.current;
+      setSyncState('syncing');
+      setSyncError(null);
+
+      try {
+        const guest = await gatherGuestData();
+        if (runCounterRef.current !== runId) return;
+
+        const hydrated = await hydrateUserCloudState(
+          firebaseUser,
+          guest.snapshots,
+          guest.layouts,
+          readStoredThemePreference(),
+          readGuideDismissed(),
+        );
+        if (runCounterRef.current !== runId) return;
+
+        setCloudProfile(hydrated.profile);
+        setSyncState('synced');
+        setSyncError(null);
+        setAuthModalOpen(false);
+        setAuthRevision((r) => r + 1);
+
+        if (announce) {
+          if (hydrated.migratedCount > 0) {
+            emitNotice(
+              `Signed in and synced ${hydrated.migratedCount} saved chart snapshots to your account`,
+              'success',
+            );
+          } else {
+            emitNotice('Signed in and synced your workspace', 'success');
+          }
+        }
+      } catch (err) {
+        if (runCounterRef.current !== runId) return;
+        clearCloudSession();
+        const message = formatFirestoreError(err);
+        setSyncState('error');
+        setSyncError(message);
+        setAuthRevision((r) => r + 1);
+        emitNotice(message, 'error');
+      }
+    },
+    [emitNotice],
+  );
+
+  useEffect(() => {
+    if (!isFirebaseConfigured) {
+      clearCloudSession();
+      setAuthReady(true);
+      setSyncState('guest');
+      return;
+    }
+
+    let initialResolved = false;
+    const unsubscribe = subscribeAuthState((nextUser) => {
+      const previousUid = prevUidRef.current;
+      prevUidRef.current = nextUser?.uid ?? null;
+      setUser(nextUser);
+      setAuthReady(true);
+
+      if (nextUser) {
+        const isNewInteractiveSignIn = initialResolved && previousUid !== nextUser.uid;
+        void hydrateForUser(nextUser, isNewInteractiveSignIn);
+      } else {
+        runCounterRef.current += 1;
+        clearCloudSession();
+        setCloudProfile(null);
+        setSyncState('guest');
+        setSyncError(null);
+        if (previousUid !== null) {
+          setAuthRevision((r) => r + 1);
+          emitNotice('Signed out. Guest mode is now active.', 'info');
+        }
+      }
+      initialResolved = true;
+    });
+
+    return () => unsubscribe();
+  }, [hydrateForUser, emitNotice]);
+
+  const openAuthModal = useCallback(() => setAuthModalOpen(true), []);
+  const closeAuthModal = useCallback(() => setAuthModalOpen(false), []);
+
+  const signOut = useCallback(async () => {
+    try {
+      await signOutUser();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Sign-out failed';
+      emitNotice(msg, 'error');
+    }
+  }, [emitNotice]);
+
+  const retryCloudSync = useCallback(async () => {
+    if (!user) return;
+    await hydrateForUser(user, true);
+  }, [user, hydrateForUser]);
+
+  const value = useMemo<AuthContextValue>(
+    () => ({
+      user,
+      authReady,
+      firebaseConfigured: isFirebaseConfigured,
+      syncState,
+      syncError,
+      cloudProfile,
+      authRevision,
+      authModalOpen,
+      lastNotice,
+      openAuthModal,
+      closeAuthModal,
+      signOut,
+      retryCloudSync,
+    }),
+    [
+      user,
+      authReady,
+      syncState,
+      syncError,
+      cloudProfile,
+      authRevision,
+      authModalOpen,
+      lastNotice,
+      openAuthModal,
+      closeAuthModal,
+      signOut,
+      retryCloudSync,
+    ],
+  );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}

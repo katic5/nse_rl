@@ -1,0 +1,870 @@
+"""Local market data storage, caching, and fast OHLCV access for NSE universe."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import threading
+import time
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+AssetType = Literal["index", "stock"]
+Timeframe = Literal["1H", "1D", "1W"]
+
+DEFAULT_SYMBOL = "NIFTY 50"
+INDEX_SYMBOLS: tuple[str, ...] = (
+    "NIFTY 50",
+    "NIFTY BANK",
+    "SENSEX",
+    "NIFTY SMLCAP 50",
+    "NIFTY MIDCAP 50",
+)
+BENCHMARK_FALLBACK_INDICES: tuple[str, ...] = (
+    "NIFTY BANK",
+    "SENSEX",
+    "NIFTY SMLCAP 50",
+)
+SUPPORTED_TIMEFRAMES: tuple[str, ...] = ("1H", "1D", "1W")
+OHLCV_COLUMNS: list[str] = ["timestamp", "open", "high", "low", "close", "volume"]
+
+INDEX_DEFINITIONS: list[dict[str, str]] = [
+    {
+        "symbol": "NIFTY 50",
+        "name": "Nifty 50",
+        "sector": "Benchmark Index",
+        "industry": "Benchmark Index",
+        "asset_type": "index",
+        "isin": "",
+        "yf_ticker": "^NSEI",
+    },
+    {
+        "symbol": "NIFTY BANK",
+        "name": "Nifty Bank",
+        "sector": "Benchmark Index",
+        "industry": "Benchmark Index",
+        "asset_type": "index",
+        "isin": "",
+        "yf_ticker": "^NSEBANK",
+    },
+    {
+        "symbol": "SENSEX",
+        "name": "BSE SENSEX",
+        "sector": "Benchmark Index",
+        "industry": "Benchmark Index",
+        "asset_type": "index",
+        "isin": "",
+        "yf_ticker": "^BSESN",
+    },
+    {
+        "symbol": "NIFTY SMLCAP 50",
+        "name": "Nifty Smallcap 50",
+        "sector": "Benchmark Index",
+        "industry": "Benchmark Index",
+        "asset_type": "index",
+        "isin": "",
+        "yf_ticker": "NIFTYSMLCAP50.NS",
+    },
+    {
+        "symbol": "NIFTY MIDCAP 50",
+        "name": "Nifty Midcap 50",
+        "sector": "Benchmark Index",
+        "industry": "Benchmark Index",
+        "asset_type": "index",
+        "isin": "",
+        "yf_ticker": "^NSEMDCP50",
+    },
+]
+
+SYMBOL_ALIASES: dict[str, str] = {
+    "NIFTY": "NIFTY 50",
+    "NIFTY50": "NIFTY 50",
+    "NIFTY_50": "NIFTY 50",
+    "NIFTY 50": "NIFTY 50",
+    "^NSEI": "NIFTY 50",
+    "BANKNIFTY": "NIFTY BANK",
+    "NIFTYBANK": "NIFTY BANK",
+    "NIFTY_BANK": "NIFTY BANK",
+    "NIFTY BANK": "NIFTY BANK",
+    "^NSEBANK": "NIFTY BANK",
+    "SENSEX": "SENSEX",
+    "BSESN": "SENSEX",
+    "BSE SENSEX": "SENSEX",
+    "^BSESN": "SENSEX",
+    "NIFTY SMLCAP 50": "NIFTY SMLCAP 50",
+    "NIFTYSMLCAP50": "NIFTY SMLCAP 50",
+    "NIFTY SMALLCAP 50": "NIFTY SMLCAP 50",
+    "NIFTY_SMLCAP_50": "NIFTY SMLCAP 50",
+    "SMALLCAP 50": "NIFTY SMLCAP 50",
+    "SMALLCAP50": "NIFTY SMLCAP 50",
+    "NIFTYSMLCAP50.NS": "NIFTY SMLCAP 50",
+    "^CNXSC": "NIFTY SMLCAP 50",
+    "NIFTY MIDCAP 50": "NIFTY MIDCAP 50",
+    "NIFTYMIDCAP50": "NIFTY MIDCAP 50",
+    "NIFTY_MIDCAP_50": "NIFTY MIDCAP 50",
+    "^NSEMDCP50": "NIFTY MIDCAP 50",
+}
+
+DEFAULT_DB_DIR = Path(__file__).resolve().parent.parent / "db"
+
+
+@dataclass
+class SymbolInfo:
+    """Metadata and latest snapshot statistics for a stock or benchmark index."""
+
+    symbol: str
+    name: str
+    sector: str
+    industry: str
+    asset_type: AssetType
+    isin: str = ""
+    yf_ticker: str = ""
+    last_close: float | None = None
+    prev_close: float | None = None
+    change_pct: float | None = None
+    high_52w: float | None = None
+    low_52w: float | None = None
+    near_52w_high_pct: float | None = None
+    latest_date: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def empty_ohlcv_df() -> pd.DataFrame:
+    """Return an empty OHLCV DataFrame with canonical column names and dtypes."""
+    return pd.DataFrame(
+        {
+            "timestamp": pd.Series(dtype="datetime64[ns]"),
+            "open": pd.Series(dtype="float64"),
+            "high": pd.Series(dtype="float64"),
+            "low": pd.Series(dtype="float64"),
+            "close": pd.Series(dtype="float64"),
+            "volume": pd.Series(dtype="float64"),
+        }
+    )
+
+
+def normalize_symbol(symbol: str) -> str:
+    """Normalize user or external ticker strings to canonical universe symbols."""
+    cleaned = symbol.strip().upper()
+    if cleaned in SYMBOL_ALIASES:
+        return SYMBOL_ALIASES[cleaned]
+    cleaned = cleaned.removesuffix(".NS").removesuffix(".BO")
+    if cleaned in SYMBOL_ALIASES:
+        return SYMBOL_ALIASES[cleaned]
+    return cleaned
+
+
+def _clean_ohlcv_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Standardize an OHLCV DataFrame: types, sorting, deduping, and NaN cleanup."""
+    if df is None or df.empty:
+        return empty_ohlcv_df()
+
+    out = df[OHLCV_COLUMNS].copy()
+    ts = pd.to_datetime(out["timestamp"], errors="coerce")
+    if getattr(ts.dt, "tz", None) is not None:
+        ts = ts.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+    out["timestamp"] = ts
+
+    for col in ("open", "high", "low", "close"):
+        out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
+    out["volume"] = pd.to_numeric(out["volume"], errors="coerce").fillna(0.0).clip(lower=0.0).astype("float64")
+
+    out = out.dropna(subset=["timestamp", "open", "high", "low", "close"])
+    out = out[(out["open"] > 0) & (out["high"] > 0) & (out["low"] > 0) & (out["close"] > 0)]
+    out = out.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last")
+    return out.reset_index(drop=True)
+
+
+def resample_weekly(df_1d: pd.DataFrame) -> pd.DataFrame:
+    """Resample 1D OHLCV bars to Mon-Fri weekly candles anchored on Monday."""
+    if df_1d is None or df_1d.empty:
+        return empty_ohlcv_df()
+
+    ts = pd.to_datetime(df_1d["timestamp"])
+    week_monday = (ts - pd.to_timedelta(ts.dt.day_of_week, unit="D")).dt.normalize().to_numpy()
+    o_arr = df_1d["open"].to_numpy(dtype=np.float64)
+    h_arr = df_1d["high"].to_numpy(dtype=np.float64)
+    l_arr = df_1d["low"].to_numpy(dtype=np.float64)
+    c_arr = df_1d["close"].to_numpy(dtype=np.float64)
+    v_arr = df_1d["volume"].to_numpy(dtype=np.float64)
+
+    # Ensure chronological order before grouping contiguous week blocks
+    if len(week_monday) > 1 and np.any(week_monday[1:] < week_monday[:-1]):
+        order = np.argsort(ts.to_numpy(), kind="mergesort")
+        week_monday = week_monday[order]
+        o_arr = o_arr[order]
+        h_arr = h_arr[order]
+        l_arr = l_arr[order]
+        c_arr = c_arr[order]
+        v_arr = v_arr[order]
+
+    change = np.empty(len(week_monday), dtype=bool)
+    change[0] = True
+    if len(week_monday) > 1:
+        change[1:] = week_monday[1:] != week_monday[:-1]
+    starts = np.flatnonzero(change)
+    ends = np.append(starts[1:] - 1, len(week_monday) - 1)
+
+    return pd.DataFrame(
+        {
+            "timestamp": week_monday[starts],
+            "open": o_arr[starts],
+            "high": np.maximum.reduceat(h_arr, starts),
+            "low": np.minimum.reduceat(l_arr, starts),
+            "close": c_arr[ends],
+            "volume": np.add.reduceat(v_arr, starts),
+        }
+    )
+
+
+def format_candle_time(ts: pd.Timestamp, timeframe: str) -> str | int:
+    """Format a candle timestamp for TradingView lightweight-charts."""
+    t = pd.Timestamp(ts)
+    if timeframe.upper() == "1H":
+        return int((t - pd.Timestamp("1970-01-01")) // pd.Timedelta(seconds=1))
+    return t.strftime("%Y-%m-%d")
+
+
+def df_to_candle_bars(df: pd.DataFrame, timeframe: str) -> list[dict[str, Any]]:
+    """Convert an OHLCV DataFrame into lightweight-charts compatible dicts."""
+    if df.empty:
+        return []
+    tf = timeframe.upper()
+    bars: list[dict[str, Any]] = []
+    for row in df.itertuples(index=False):
+        bars.append(
+            {
+                "time": format_candle_time(row.timestamp, tf),
+                "open": round(float(row.open), 4),
+                "high": round(float(row.high), 4),
+                "low": round(float(row.low), 4),
+                "close": round(float(row.close), 4),
+                "volume": round(float(row.volume), 2),
+            }
+        )
+    return bars
+
+
+def _parse_end_time(end_time: str | float | pd.Timestamp, timeframe: str) -> pd.Timestamp:
+    if isinstance(end_time, pd.Timestamp):
+        ts = end_time
+    elif isinstance(end_time, (int, float)):
+        ts = pd.to_datetime(int(end_time), unit="s")
+    else:
+        raw = str(end_time).strip()
+        if raw.isdigit():
+            ts = pd.to_datetime(int(raw), unit="s")
+        else:
+            ts = pd.to_datetime(raw)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("Asia/Kolkata").tz_localize(None)
+    if timeframe.upper() in ("1D", "1W"):
+        ts = ts.normalize() + pd.Timedelta(hours=23, minutes=59, seconds=59)
+    return ts
+
+
+def _write_parquet_atomic(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".parquet.tmp")
+    df.to_parquet(tmp_path, index=False, engine="pyarrow", compression="snappy")
+    os.replace(tmp_path, path)
+
+
+class MarketDataStore:
+    """Fast local SQLite + Parquet market data store for NSE Nifty 500 and indices."""
+
+    def __init__(self, db_dir: Path | str | None = None) -> None:
+        self.db_dir = Path(db_dir) if db_dir is not None else DEFAULT_DB_DIR
+        self.meta_db_path = self.db_dir / "market_meta.sqlite"
+        self.ohlcv_1d_path = self.db_dir / "ohlcv_1d.parquet"
+        self.ohlcv_1h_path = self.db_dir / "ohlcv_1h.parquet"
+
+        self._lock = threading.RLock()
+        self._universe: dict[str, SymbolInfo] = {}
+        self._ohlcv_1d: dict[str, pd.DataFrame] = {}
+        self._ohlcv_1w: dict[str, pd.DataFrame] = {}
+        self._ohlcv_1h: dict[str, pd.DataFrame] = {}
+        self._meta_kv: dict[str, str] = {}
+        self._hourly_failed_at: dict[str, float] = {}
+        self._loaded = False
+
+        self.db_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_meta_schema()
+        self.reload()
+
+    def _connect_meta(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.meta_db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _ensure_meta_schema(self) -> None:
+        with self._connect_meta() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS symbols (
+                    symbol TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    sector TEXT NOT NULL,
+                    industry TEXT NOT NULL,
+                    asset_type TEXT NOT NULL,
+                    isin TEXT DEFAULT '',
+                    yf_ticker TEXT DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS sync_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """
+            )
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            with self._connect_meta() as conn:
+                conn.execute(
+                    "INSERT INTO sync_meta (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, value),
+                )
+            self._meta_kv[key] = value
+
+    def get_meta(self, key: str) -> str | None:
+        return self._meta_kv.get(key)
+
+    def save_universe_symbols(self, symbols: list[dict[str, Any]]) -> int:
+        """Persist universe symbol metadata into SQLite and refresh memory."""
+        with self._lock:
+            with self._connect_meta() as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO symbols (symbol, name, sector, industry, asset_type, isin, yf_ticker)
+                    VALUES (:symbol, :name, :sector, :industry, :asset_type, :isin, :yf_ticker)
+                    ON CONFLICT(symbol) DO UPDATE SET
+                        name = excluded.name,
+                        sector = excluded.sector,
+                        industry = excluded.industry,
+                        asset_type = excluded.asset_type,
+                        isin = excluded.isin,
+                        yf_ticker = excluded.yf_ticker
+                    """,
+                    [
+                        {
+                            "symbol": normalize_symbol(str(item["symbol"])),
+                            "name": str(item.get("name") or item["symbol"]),
+                            "sector": str(item.get("sector") or item.get("industry") or "Other"),
+                            "industry": str(item.get("industry") or item.get("sector") or "Other"),
+                            "asset_type": str(item.get("asset_type") or "stock"),
+                            "isin": str(item.get("isin") or ""),
+                            "yf_ticker": str(item.get("yf_ticker") or ""),
+                        }
+                        for item in symbols
+                    ],
+                )
+            self._load_universe_and_stats()
+            return len(symbols)
+
+    def reload(self) -> None:
+        """Load SQLite metadata and Parquet OHLCV files into fast memory caches."""
+        with self._lock:
+            with self._connect_meta() as conn:
+                meta_rows = conn.execute("SELECT key, value FROM sync_meta").fetchall()
+                self._meta_kv = {str(r["key"]): str(r["value"]) for r in meta_rows}
+
+            self._ohlcv_1d = self._load_parquet_by_symbol(self.ohlcv_1d_path)
+            self._ohlcv_1h = self._load_parquet_by_symbol(self.ohlcv_1h_path)
+            self._ohlcv_1w = {}
+            self._load_universe_and_stats()
+            self._loaded = True
+
+    def _load_parquet_by_symbol(self, path: Path) -> dict[str, pd.DataFrame]:
+        if not path.exists():
+            return {}
+        try:
+            full_df = pd.read_parquet(path, engine="pyarrow")
+        except (OSError, ValueError) as exc:
+            logger.warning("Failed to read parquet %s: %s", path, exc)
+            return {}
+
+        if full_df.empty or "symbol" not in full_df.columns:
+            return {}
+
+        syms = full_df["symbol"].to_numpy()
+        ts_arr = pd.to_datetime(full_df["timestamp"]).to_numpy()
+        o_arr = full_df["open"].to_numpy(dtype=np.float64)
+        h_arr = full_df["high"].to_numpy(dtype=np.float64)
+        l_arr = full_df["low"].to_numpy(dtype=np.float64)
+        c_arr = full_df["close"].to_numpy(dtype=np.float64)
+        v_arr = full_df["volume"].to_numpy(dtype=np.float64)
+
+        n = len(syms)
+        change = np.empty(n, dtype=bool)
+        change[0] = True
+        if n > 1:
+            change[1:] = syms[1:] != syms[:-1]
+        starts = np.flatnonzero(change)
+        ends = np.append(starts[1:], n)
+
+        grouped: dict[str, pd.DataFrame] = {}
+        for s_idx, e_idx in zip(starts, ends, strict=True):
+            sym = str(syms[s_idx])
+            part = pd.DataFrame(
+                {
+                    "timestamp": ts_arr[s_idx:e_idx],
+                    "open": o_arr[s_idx:e_idx],
+                    "high": h_arr[s_idx:e_idx],
+                    "low": l_arr[s_idx:e_idx],
+                    "close": c_arr[s_idx:e_idx],
+                    "volume": v_arr[s_idx:e_idx],
+                }
+            )
+            if sym in grouped:
+                grouped[sym] = _clean_ohlcv_df(pd.concat([grouped[sym], part], ignore_index=True))
+            else:
+                grouped[sym] = part
+        return grouped
+
+    def _load_universe_and_stats(self) -> None:
+        with self._connect_meta() as conn:
+            rows = conn.execute(
+                "SELECT symbol, name, sector, industry, asset_type, isin, yf_ticker FROM symbols"
+            ).fetchall()
+
+        raw_infos: dict[str, SymbolInfo] = {}
+        for row in rows:
+            sym = str(row["symbol"])
+            info = SymbolInfo(
+                symbol=sym,
+                name=str(row["name"]),
+                sector=str(row["sector"]),
+                industry=str(row["industry"]),
+                asset_type="index" if row["asset_type"] == "index" else "stock",
+                isin=str(row["isin"] or ""),
+                yf_ticker=str(row["yf_ticker"] or ""),
+            )
+            self._attach_stats(info, self._ohlcv_1d.get(sym))
+            raw_infos[sym] = info
+
+        # Order indices in canonical order first, then stocks alphabetically
+        ordered: dict[str, SymbolInfo] = {}
+        for idx_sym in INDEX_SYMBOLS:
+            if idx_sym in raw_infos:
+                ordered[idx_sym] = raw_infos[idx_sym]
+        for sym in sorted(raw_infos.keys()):
+            if sym not in ordered:
+                ordered[sym] = raw_infos[sym]
+        self._universe = ordered
+
+    def _attach_stats(self, info: SymbolInfo, df_1d: pd.DataFrame | None) -> None:
+        if df_1d is None or df_1d.empty:
+            return
+        close_arr = df_1d["close"].to_numpy(dtype=float)
+        high_arr = df_1d["high"].to_numpy(dtype=float)
+        low_arr = df_1d["low"].to_numpy(dtype=float)
+
+        last_close = float(close_arr[-1])
+        prev_close = float(close_arr[-2]) if len(close_arr) >= 2 else last_close
+        change_pct = ((last_close - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+
+        lookback = min(252, len(close_arr))
+        high_52w = float(np.max(high_arr[-lookback:]))
+        low_52w = float(np.min(low_arr[-lookback:]))
+        near_52w_high_pct = ((last_close - high_52w) / high_52w * 100.0) if high_52w > 0 else 0.0
+        latest_ts = pd.Timestamp(df_1d["timestamp"].iloc[-1])
+
+        info.last_close = round(last_close, 2)
+        info.prev_close = round(prev_close, 2)
+        info.change_pct = round(change_pct, 2)
+        info.high_52w = round(high_52w, 2)
+        info.low_52w = round(low_52w, 2)
+        info.near_52w_high_pct = round(near_52w_high_pct, 2)
+        info.latest_date = latest_ts.strftime("%Y-%m-%d")
+
+    def get_universe(
+        self,
+        query: str | None = None,
+        sector: str | None = None,
+        asset_type: str | None = None,
+    ) -> list[SymbolInfo]:
+        """Return filtered universe symbols (indices first, then stocks)."""
+        items = list(self._universe.values())
+        if asset_type:
+            at = asset_type.strip().lower()
+            items = [item for item in items if item.asset_type == at]
+        if sector:
+            sec_lower = sector.strip().lower()
+            items = [
+                item
+                for item in items
+                if item.sector.lower() == sec_lower or item.industry.lower() == sec_lower
+            ]
+        if query:
+            q = query.strip().lower()
+            exact: list[SymbolInfo] = []
+            prefix: list[SymbolInfo] = []
+            substring: list[SymbolInfo] = []
+            for item in items:
+                sym_l = item.symbol.lower()
+                name_l = item.name.lower()
+                sec_l = item.sector.lower()
+                if sym_l == q:
+                    exact.append(item)
+                elif sym_l.startswith(q) or name_l.startswith(q):
+                    prefix.append(item)
+                elif q in sym_l or q in name_l or q in sec_l:
+                    substring.append(item)
+            items = exact + prefix + substring
+        return items
+
+    def get_symbol_info(self, symbol: str) -> SymbolInfo | None:
+        """Return SymbolInfo for a canonical or aliased symbol."""
+        canonical = normalize_symbol(symbol)
+        return self._universe.get(canonical)
+
+    def get_sectors(self) -> list[str]:
+        """Return sorted unique stock sector names."""
+        sectors = {
+            item.sector
+            for item in self._universe.values()
+            if item.asset_type == "stock" and item.sector
+        }
+        return sorted(sectors)
+
+    def _get_weekly_cached(self, symbol: str) -> pd.DataFrame:
+        cached = self._ohlcv_1w.get(symbol)
+        if cached is not None:
+            return cached
+        df_1d = self._ohlcv_1d.get(symbol)
+        if df_1d is None or df_1d.empty:
+            return empty_ohlcv_df()
+        df_1w = resample_weekly(df_1d)
+        self._ohlcv_1w[symbol] = df_1w
+        return df_1w
+
+    def get_ohlcv(
+        self,
+        symbol: str,
+        timeframe: str = "1D",
+        bars: int | None = None,
+        end_time: str | float | pd.Timestamp | None = None,
+        fetch_if_missing: bool = True,
+    ) -> pd.DataFrame:
+        """Return OHLCV DataFrame for a symbol and timeframe (`1H`, `1D`, `1W`)."""
+        canonical = normalize_symbol(symbol)
+        tf = timeframe.strip().upper()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(f"Unsupported timeframe {timeframe!r}. Supported: {SUPPORTED_TIMEFRAMES}")
+
+        if tf == "1D":
+            df = self._ohlcv_1d.get(canonical, empty_ohlcv_df())
+        elif tf == "1W":
+            df = self._get_weekly_cached(canonical)
+        else:
+            df = self._ohlcv_1h.get(canonical)
+            if (df is None or df.empty) and fetch_if_missing:
+                df = self._fetch_and_cache_hourly_symbol(canonical)
+            if df is None:
+                df = empty_ohlcv_df()
+
+        if df.empty:
+            return empty_ohlcv_df()
+
+        result = df
+        if end_time is not None:
+            cutoff = _parse_end_time(end_time, tf)
+            result = result[result["timestamp"] <= cutoff]
+
+        if bars is not None and bars > 0 and len(result) > bars:
+            result = result.iloc[-bars:]
+
+        return result.reset_index(drop=True)
+
+    def get_all_ohlcv(
+        self,
+        timeframe: str = "1D",
+        bars: int | None = None,
+        symbols: list[str] | None = None,
+        min_bars: int = 1,
+    ) -> dict[str, pd.DataFrame]:
+        """Fast batch OHLCV accessor across the cached universe for scans."""
+        tf = timeframe.strip().upper()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(f"Unsupported timeframe {timeframe!r}. Supported: {SUPPORTED_TIMEFRAMES}")
+
+        target_symbols = (
+            [normalize_symbol(s) for s in symbols]
+            if symbols is not None
+            else list(self._universe.keys())
+        )
+        out: dict[str, pd.DataFrame] = {}
+        for sym in target_symbols:
+            if tf == "1D":
+                df = self._ohlcv_1d.get(sym)
+            elif tf == "1W":
+                df = self._get_weekly_cached(sym)
+            else:
+                df = self._ohlcv_1h.get(sym)
+
+            if df is None or len(df) < min_bars:
+                continue
+            if bars is not None and bars > 0 and len(df) > bars:
+                out[sym] = df.iloc[-bars:].reset_index(drop=True)
+            else:
+                out[sym] = df
+        return out
+
+    def _fetch_and_cache_hourly_symbol(self, canonical: str) -> pd.DataFrame:
+        """On-demand yfinance 60m fetch and local cache for a single symbol."""
+        now = time.monotonic()
+        last_fail = self._hourly_failed_at.get(canonical)
+        if last_fail is not None and (now - last_fail) < 600.0:
+            return empty_ohlcv_df()
+
+        info = self._universe.get(canonical)
+        yf_ticker = info.yf_ticker if (info and info.yf_ticker) else f"{canonical}.NS"
+
+        try:
+            import yfinance as yf
+
+            raw = yf.download(
+                yf_ticker,
+                period="60d",
+                interval="60m",
+                progress=False,
+                auto_adjust=False,
+                threads=False,
+            )
+            cleaned = _normalize_yfinance_frame(raw)
+        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            logger.warning("On-demand 1H fetch failed for %s (%s): %s", canonical, yf_ticker, exc)
+            self._hourly_failed_at[canonical] = now
+            return empty_ohlcv_df()
+
+        if cleaned.empty:
+            self._hourly_failed_at[canonical] = now
+            return empty_ohlcv_df()
+
+        with self._lock:
+            self._ohlcv_1h[canonical] = cleaned
+            self._hourly_failed_at.pop(canonical, None)
+            self._persist_hourly_parquet()
+        return cleaned
+
+    def save_daily_dataset(self, data_by_symbol: dict[str, pd.DataFrame]) -> dict[str, Any]:
+        """Write a complete 1D dataset to Parquet and refresh in-memory caches."""
+        with self._lock:
+            frames: list[pd.DataFrame] = []
+            cleaned_map: dict[str, pd.DataFrame] = {}
+            for sym, raw_df in data_by_symbol.items():
+                canonical = normalize_symbol(sym)
+                cleaned = _clean_ohlcv_df(raw_df)
+                if cleaned.empty:
+                    continue
+                cleaned_map[canonical] = cleaned
+                part = cleaned.copy()
+                part.insert(0, "symbol", canonical)
+                frames.append(part)
+
+            combined = (
+                pd.concat(frames, ignore_index=True)
+                if frames
+                else pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
+            )
+            _write_parquet_atomic(combined, self.ohlcv_1d_path)
+            self._ohlcv_1d = cleaned_map
+            self._ohlcv_1w = {}
+            self._load_universe_and_stats()
+            latest = self._compute_latest_date()
+            return {
+                "symbols_saved": len(cleaned_map),
+                "total_rows": len(combined),
+                "latest_date": latest,
+            }
+
+    def save_hourly_dataset(self, data_by_symbol: dict[str, pd.DataFrame]) -> dict[str, Any]:
+        """Write a complete 1H dataset to Parquet and refresh in-memory cache."""
+        with self._lock:
+            cleaned_map: dict[str, pd.DataFrame] = {}
+            for sym, raw_df in data_by_symbol.items():
+                canonical = normalize_symbol(sym)
+                cleaned = _clean_ohlcv_df(raw_df)
+                if not cleaned.empty:
+                    cleaned_map[canonical] = cleaned
+            self._ohlcv_1h = cleaned_map
+            total_rows = self._persist_hourly_parquet()
+            return {
+                "symbols_saved": len(cleaned_map),
+                "total_rows": total_rows,
+            }
+
+    def _persist_hourly_parquet(self) -> int:
+        frames: list[pd.DataFrame] = []
+        for sym, df in self._ohlcv_1h.items():
+            if df.empty:
+                continue
+            part = df.copy()
+            part.insert(0, "symbol", sym)
+            frames.append(part)
+        combined = (
+            pd.concat(frames, ignore_index=True)
+            if frames
+            else pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
+        )
+        _write_parquet_atomic(combined, self.ohlcv_1h_path)
+        return len(combined)
+
+    def upsert_daily_bars(
+        self,
+        bars_df: pd.DataFrame,
+        source: str = "bhavcopy",
+    ) -> dict[str, Any]:
+        """Merge new 1D OHLCV rows into Parquet storage and refresh caches."""
+        if bars_df is None or bars_df.empty:
+            return {
+                "rows_upserted": 0,
+                "symbols_updated": 0,
+                "latest_date": self._compute_latest_date(),
+                "synced_at": datetime.now(UTC).isoformat(),
+            }
+
+        required = {"symbol", *OHLCV_COLUMNS}
+        missing = required - set(bars_df.columns)
+        if missing:
+            raise ValueError(f"bars_df missing required columns: {sorted(missing)}")
+
+        with self._lock:
+            work = bars_df[["symbol", *OHLCV_COLUMNS]].copy()
+            work["symbol"] = work["symbol"].astype(str).map(normalize_symbol)
+
+            updated_symbols = 0
+            rows_upserted = 0
+            for sym, grp in work.groupby("symbol", sort=False):
+                incoming = _clean_ohlcv_df(grp[OHLCV_COLUMNS])
+                if incoming.empty:
+                    continue
+                existing = self._ohlcv_1d.get(sym)
+                if existing is not None and not existing.empty:
+                    merged = _clean_ohlcv_df(pd.concat([existing, incoming], ignore_index=True))
+                else:
+                    merged = incoming
+                self._ohlcv_1d[sym] = merged
+                self._ohlcv_1w.pop(sym, None)
+                updated_symbols += 1
+                rows_upserted += len(incoming)
+
+            frames: list[pd.DataFrame] = []
+            for sym, df in self._ohlcv_1d.items():
+                part = df.copy()
+                part.insert(0, "symbol", sym)
+                frames.append(part)
+            combined = (
+                pd.concat(frames, ignore_index=True)
+                if frames
+                else pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
+            )
+            _write_parquet_atomic(combined, self.ohlcv_1d_path)
+            self._load_universe_and_stats()
+
+            synced_at = datetime.now(UTC).isoformat()
+            self.set_meta(f"{source}_last_sync", synced_at)
+            if source == "bhavcopy":
+                self.set_meta("bhavcopy_last_sync", synced_at)
+
+            latest = self._compute_latest_date()
+            return {
+                "rows_upserted": rows_upserted,
+                "symbols_updated": updated_symbols,
+                "latest_date": latest,
+                "synced_at": synced_at,
+            }
+
+    def _compute_latest_date(self) -> str | None:
+        latest: str | None = None
+        for info in self._universe.values():
+            if info.latest_date and (latest is None or info.latest_date > latest):
+                latest = info.latest_date
+        return latest
+
+    def get_health_summary(self) -> dict[str, Any]:
+        """Return operational health metadata for /api/health."""
+        indices_loaded = [
+            sym
+            for sym in INDEX_SYMBOLS
+            if sym in self._ohlcv_1d and not self._ohlcv_1d[sym].empty
+        ]
+        stocks_loaded = sum(
+            1
+            for sym, info in self._universe.items()
+            if info.asset_type == "stock" and sym in self._ohlcv_1d and not self._ohlcv_1d[sym].empty
+        )
+        timeframes_available: list[str] = []
+        if self._ohlcv_1d:
+            timeframes_available.extend(["1D", "1W"])
+        if self._ohlcv_1h:
+            timeframes_available.append("1H")
+
+        return {
+            "status": "ok" if (stocks_loaded > 0 and DEFAULT_SYMBOL in indices_loaded) else "empty",
+            "universe_size": len(self._universe),
+            "stocks_loaded": stocks_loaded,
+            "indices_loaded": indices_loaded,
+            "latest_date": self._compute_latest_date(),
+            "timeframes_available": timeframes_available,
+            "hourly_cached_count": len(self._ohlcv_1h),
+            "bhavcopy_last_sync": self.get_meta("bhavcopy_last_sync"),
+        }
+
+
+def _normalize_yfinance_frame(raw: pd.DataFrame | None) -> pd.DataFrame:
+    """Convert a yfinance single-ticker DataFrame into canonical OHLCV format."""
+    if raw is None or raw.empty:
+        return empty_ohlcv_df()
+
+    df = raw.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [str(c[0]) for c in df.columns]
+
+    df = df.reset_index()
+    col_map: dict[str, str] = {}
+    for col in df.columns:
+        low = str(col).strip().lower()
+        if low in ("date", "datetime", "index", "timestamp"):
+            col_map[col] = "timestamp"
+        elif low == "open":
+            col_map[col] = "open"
+        elif low == "high":
+            col_map[col] = "high"
+        elif low == "low":
+            col_map[col] = "low"
+        elif low == "close":
+            col_map[col] = "close"
+        elif low == "volume":
+            col_map[col] = "volume"
+    df = df.rename(columns=col_map)
+    if not set(OHLCV_COLUMNS).issubset(df.columns):
+        return empty_ohlcv_df()
+    return _clean_ohlcv_df(df[OHLCV_COLUMNS])
+
+
+_DEFAULT_STORE: MarketDataStore | None = None
+_STORE_LOCK = threading.Lock()
+
+
+def get_store(db_dir: Path | str | None = None) -> MarketDataStore:
+    """Return the process-wide MarketDataStore singleton (or a custom dir store)."""
+    if db_dir is not None:
+        return MarketDataStore(db_dir=db_dir)
+    global _DEFAULT_STORE
+    if _DEFAULT_STORE is None:
+        with _STORE_LOCK:
+            if _DEFAULT_STORE is None:
+                _DEFAULT_STORE = MarketDataStore()
+    return _DEFAULT_STORE

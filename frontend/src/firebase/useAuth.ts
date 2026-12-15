@@ -1,0 +1,37 @@
+import { createContext, useContext } from 'react';
+import type { User } from './auth';
+import type { CloudUserProfile } from './firestoreStore';
+
+export type CloudSyncState = 'guest' | 'syncing' | 'synced' | 'error';
+
+export interface AuthNotice {
+  id: number;
+  text: string;
+  tone: 'info' | 'success' | 'error';
+}
+
+export interface AuthContextValue {
+  user: User | null;
+  authReady: boolean;
+  firebaseConfigured: boolean;
+  syncState: CloudSyncState;
+  syncError: string | null;
+  cloudProfile: CloudUserProfile | null;
+  authRevision: number;
+  authModalOpen: boolean;
+  lastNotice: AuthNotice | null;
+  openAuthModal: () => void;
+  closeAuthModal: () => void;
+  signOut: () => Promise<void>;
+  retryCloudSync: () => Promise<void>;
+}
+
+export const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function useAuth(): AuthContextValue {
+  const ctx = useContext(AuthContext);
+  if (!ctx) {
+    throw new Error('useAuth must be used inside AuthProvider.');
+  }
+  return ctx;
+}

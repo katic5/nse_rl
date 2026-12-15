@@ -1,0 +1,262 @@
+@layer reset, base, theme, components, utilities;
+
+@layer theme {
+  :root {
+    color-scheme: light dark;
+
+    /* Map <meta name="color-scheme"> override back to CSS color-scheme */
+    &:has(> head > meta[name='color-scheme'][content='dark']) {
+      color-scheme: dark;
+    }
+
+    &:has(> head > meta[name='color-scheme'][content='light']) {
+      color-scheme: light;
+    }
+
+    /* Raw palette pairs: Calm Light (cool mist stone) & Calm Dark (twilight slate) */
+    --canvas-light: #f4f6f9;
+    --canvas-dark: #131720;
+
+    --surface-light: #ffffff;
+    --surface-dark: #1a202c;
+
+    --subtle-light: #edf1f6;
+    --subtle-dark: #161c27;
+
+    --elevated-light: #ffffff;
+    --elevated-dark: #222938;
+
+    --hover-light: #e6ecf3;
+    --hover-dark: #293244;
+
+    --header-bg-light: rgba(244, 246, 249, 0.9);
+    --header-bg-dark: rgba(19, 23, 32, 0.9);
+
+    --legend-bg-light: rgba(255, 255, 255, 0.88);
+    --legend-bg-dark: rgba(26, 32, 44, 0.84);
+
+    --backdrop-light: rgba(22, 32, 48, 0.42);
+    --backdrop-dark: rgba(8, 11, 18, 0.68);
+
+    --border-hairline-light: rgba(34, 50, 74, 0.09);
+    --border-hairline-dark: rgba(189, 204, 226, 0.11);
+
+    --border-strong-light: rgba(34, 50, 74, 0.18);
+    --border-strong-dark: rgba(189, 204, 226, 0.23);
+
+    --text-primary-light: #1c2633;
+    --text-primary-dark: #e8edf5;
+
+    --text-secondary-light: #3f4f63;
+    --text-secondary-dark: #c0cbd9;
+
+    --text-muted-light: #5c6d82;
+    --text-muted-dark: #909fb5;
+
+    /* Muted, readable semantic market accents (zero harsh neon) */
+    --bull-light: #2f8c68;
+    --bull-dark: #4ea885;
+
+    --bull-text-light: #227051;
+    --bull-text-dark: #72c7a4;
+
+    --bull-bg-light: rgba(47, 140, 104, 0.1);
+    --bull-bg-dark: rgba(78, 168, 133, 0.13);
+
+    --bull-border-light: rgba(47, 140, 104, 0.28);
+    --bull-border-dark: rgba(78, 168, 133, 0.34);
+
+    --bear-light: #c45858;
+    --bear-dark: #d16d6d;
+
+    --bear-text-light: #a63f3f;
+    --bear-text-dark: #e39191;
+
+    --bear-bg-light: rgba(196, 88, 88, 0.1);
+    --bear-bg-dark: rgba(209, 109, 109, 0.13);
+
+    --bear-border-light: rgba(196, 88, 88, 0.28);
+    --bear-border-dark: rgba(209, 109, 109, 0.34);
+
+    /* Calm Nordic Slate-Blue primary accent */
+    --accent-primary-light: #3871a3;
+    --accent-primary-dark: #75a9d6;
+
+    --accent-primary-ink-light: #ffffff;
+    --accent-primary-ink-dark: #0f1722;
+
+    --accent-primary-bg-light: rgba(56, 113, 163, 0.11);
+    --accent-primary-bg-dark: rgba(117, 169, 214, 0.14);
+
+    --accent-primary-border-light: rgba(56, 113, 163, 0.3);
+    --accent-primary-border-dark: rgba(117, 169, 214, 0.36);
+
+    /* Warm Sand-Ochre exploration accent */
+    --accent-warm-light: #b57f2e;
+    --accent-warm-dark: #d4a660;
+
+    --accent-warm-text-light: #8f6019;
+    --accent-warm-text-dark: #e3be82;
+
+    --accent-warm-bg-light: rgba(181, 127, 46, 0.1);
+    --accent-warm-bg-dark: rgba(212, 166, 96, 0.13);
+
+    --accent-warm-border-light: rgba(181, 127, 46, 0.3);
+    --accent-warm-border-dark: rgba(212, 166, 96, 0.34);
+
+    --scrollbar-track-light: #edf1f6;
+    --scrollbar-track-dark: #161c27;
+    --scrollbar-thumb-light: #b4c0cf;
+    --scrollbar-thumb-dark: #3a465c;
+
+    /* Default fallback tokens (light) */
+    --bg-canvas: var(--canvas-light);
+    --bg-surface: var(--surface-light);
+    --bg-subtle: var(--subtle-light);
+    --bg-elevated: var(--elevated-light);
+    --bg-hover: var(--hover-light);
+    --bg-header: var(--header-bg-light);
+    --bg-legend: var(--legend-bg-light);
+    --bg-backdrop: var(--backdrop-light);
+    --border-hairline: var(--border-hairline-light);
+    --border-strong: var(--border-strong-light);
+    --text-primary: var(--text-primary-light);
+    --text-secondary: var(--text-secondary-light);
+    --text-muted: var(--text-muted-light);
+    --bull: var(--bull-light);
+    --bull-text: var(--bull-text-light);
+    --bull-bg: var(--bull-bg-light);
+    --bull-border: var(--bull-border-light);
+    --bear: var(--bear-light);
+    --bear-text: var(--bear-text-light);
+    --bear-bg: var(--bear-bg-light);
+    --bear-border: var(--bear-border-light);
+    --accent-primary: var(--accent-primary-light);
+    --accent-primary-ink: var(--accent-primary-ink-light);
+    --accent-primary-bg: var(--accent-primary-bg-light);
+    --accent-primary-border: var(--accent-primary-border-light);
+    --accent-warm: var(--accent-warm-light);
+    --accent-warm-text: var(--accent-warm-text-light);
+    --accent-warm-bg: var(--accent-warm-bg-light);
+    --accent-warm-border: var(--accent-warm-border-light);
+    --border-focus: var(--accent-primary);
+    --scrollbar-track: var(--scrollbar-track-light);
+    --scrollbar-thumb: var(--scrollbar-thumb-light);
+
+    --shadow-soft: 0 4px 18px rgba(22, 36, 56, 0.06);
+    --shadow-popover: 0 14px 36px rgba(22, 36, 56, 0.14);
+
+    @media (prefers-color-scheme: dark) {
+      --bg-canvas: var(--canvas-dark);
+      --bg-surface: var(--surface-dark);
+      --bg-subtle: var(--subtle-dark);
+      --bg-elevated: var(--elevated-dark);
+      --bg-hover: var(--hover-dark);
+      --bg-header: var(--header-bg-dark);
+      --bg-legend: var(--legend-bg-dark);
+      --bg-backdrop: var(--backdrop-dark);
+      --border-hairline: var(--border-hairline-dark);
+      --border-strong: var(--border-strong-dark);
+      --text-primary: var(--text-primary-dark);
+      --text-secondary: var(--text-secondary-dark);
+      --text-muted: var(--text-muted-dark);
+      --bull: var(--bull-dark);
+      --bull-text: var(--bull-text-dark);
+      --bull-bg: var(--bull-bg-dark);
+      --bull-border: var(--bull-border-dark);
+      --bear: var(--bear-dark);
+      --bear-text: var(--bear-text-dark);
+      --bear-bg: var(--bear-bg-dark);
+      --bear-border: var(--bear-border-dark);
+      --accent-primary: var(--accent-primary-dark);
+      --accent-primary-ink: var(--accent-primary-ink-dark);
+      --accent-primary-bg: var(--accent-primary-bg-dark);
+      --accent-primary-border: var(--accent-primary-border-dark);
+      --accent-warm: var(--accent-warm-dark);
+      --accent-warm-text: var(--accent-warm-text-dark);
+      --accent-warm-bg: var(--accent-warm-bg-dark);
+      --accent-warm-border: var(--accent-warm-border-dark);
+      --scrollbar-track: var(--scrollbar-track-dark);
+      --scrollbar-thumb: var(--scrollbar-thumb-dark);
+      --shadow-soft: 0 6px 24px rgba(7, 10, 16, 0.24);
+      --shadow-popover: 0 18px 46px rgba(7, 10, 16, 0.44);
+    }
+
+    /* Native light-dark() responds automatically to <meta name="color-scheme"> override */
+    @supports (color: light-dark(white, black)) {
+      --bg-canvas: light-dark(var(--canvas-light), var(--canvas-dark));
+      --bg-surface: light-dark(var(--surface-light), var(--surface-dark));
+      --bg-subtle: light-dark(var(--subtle-light), var(--subtle-dark));
+      --bg-elevated: light-dark(var(--elevated-light), var(--elevated-dark));
+      --bg-hover: light-dark(var(--hover-light), var(--hover-dark));
+      --bg-header: light-dark(var(--header-bg-light), var(--header-bg-dark));
+      --bg-legend: light-dark(var(--legend-bg-light), var(--legend-bg-dark));
+      --bg-backdrop: light-dark(var(--backdrop-light), var(--backdrop-dark));
+      --border-hairline: light-dark(var(--border-hairline-light), var(--border-hairline-dark));
+      --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+      --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+      --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
+      --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+      --bull: light-dark(var(--bull-light), var(--bull-dark));
+      --bull-text: light-dark(var(--bull-text-light), var(--bull-text-dark));
+      --bull-bg: light-dark(var(--bull-bg-light), var(--bull-bg-dark));
+      --bull-border: light-dark(var(--bull-border-light), var(--bull-border-dark));
+      --bear: light-dark(var(--bear-light), var(--bear-dark));
+      --bear-text: light-dark(var(--bear-text-light), var(--bear-text-dark));
+      --bear-bg: light-dark(var(--bear-bg-light), var(--bear-bg-dark));
+      --bear-border: light-dark(var(--bear-border-light), var(--bear-border-dark));
+      --accent-primary: light-dark(var(--accent-primary-light), var(--accent-primary-dark));
+      --accent-primary-ink: light-dark(var(--accent-primary-ink-light), var(--accent-primary-ink-dark));
+      --accent-primary-bg: light-dark(var(--accent-primary-bg-light), var(--accent-primary-bg-dark));
+      --accent-primary-border: light-dark(var(--accent-primary-border-light), var(--accent-primary-border-dark));
+      --accent-warm: light-dark(var(--accent-warm-light), var(--accent-warm-dark));
+      --accent-warm-text: light-dark(var(--accent-warm-text-light), var(--accent-warm-text-dark));
+      --accent-warm-bg: light-dark(var(--accent-warm-bg-light), var(--accent-warm-bg-dark));
+      --accent-warm-border: light-dark(var(--accent-warm-border-light), var(--accent-warm-border-dark));
+      --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
+      --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
+    }
+
+    &:has(> head > meta[name='color-scheme'][content='light']) {
+      --shadow-soft: 0 4px 18px rgba(22, 36, 56, 0.06);
+      --shadow-popover: 0 14px 36px rgba(22, 36, 56, 0.14);
+    }
+
+    &:has(> head > meta[name='color-scheme'][content='dark']) {
+      --shadow-soft: 0 6px 24px rgba(7, 10, 16, 0.24);
+      --shadow-popover: 0 18px 46px rgba(7, 10, 16, 0.44);
+    }
+
+    accent-color: var(--accent-primary);
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+
+    /* Typography: 2 font families, strict 4-step dashboard scale (all >= 13px) */
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    --text-title: 1.375rem;
+    --text-heading: 1.0625rem;
+    --text-body: 0.875rem;
+    --text-sm: 0.8125rem;
+
+    /* Gentle radii & calm spacing */
+    --radius-sm: 8px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --radius-xl: 18px;
+
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 20px;
+    --space-6: 24px;
+
+    /* Calibrated gentle motion */
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --dur-fast: 170ms;
+    --dur-med: 220ms;
+
+    --header-height: 60px;
+  }
+}

@@ -1,0 +1,31 @@
+# Python virtual environment and caches
+backend/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Frontend dependencies and build artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/public/static-data/
+
+# Personal app state (recreated automatically with seeded layouts)
+backend/db/app_state.db
+backend/db/app_state.db-wal
+backend/db/app_state.db-shm
+backend/db/app_state.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+
+# Environment, logs, and OS files
+.env
+.env.*
+frontend/.env
+frontend/.env.*
+!.env.example
+!frontend/.env.example
+*.log
+.DS_Store

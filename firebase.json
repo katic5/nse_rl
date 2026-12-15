@@ -1,0 +1,22 @@
+{
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json",
+    "database": "(default)",
+    "location": "asia-south1"
+  },
+  "auth": {
+    "providers": {
+      "emailPassword": true,
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "NiftyPulse",
+        "supportEmail": "karthiksingh5699@gmail.com",
+        "authorizedRedirectUris": [
+          "https://nserl-a894e.firebaseapp.com/__/auth/handler",
+          "https://katic5.github.io/nse_rl/",
+          "http://localhost:5173"
+        ]
+      }
+    }
+  }
+}
