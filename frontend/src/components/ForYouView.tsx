@@ -95,6 +95,7 @@ export function ForYouView({
   const tasteDialogRef = useRef<HTMLDialogElement | null>(null);
   const tasteTitleId = useId();
   const scrollRafRef = useRef<number | null>(null);
+  const autoAdvanceTimerRef = useRef<number | null>(null);
 
   const profile = data?.taste_profile ?? null;
   const totalFeedback = (profile?.total_likes ?? 0) + (profile?.total_dislikes ?? 0);
@@ -197,18 +198,65 @@ export function ForYouView({
     };
   }, [isMobile]);
 
+  const clearAutoAdvance = () => {
+    if (autoAdvanceTimerRef.current !== null) {
+      window.clearTimeout(autoAdvanceTimerRef.current);
+      autoAdvanceTimerRef.current = null;
+    }
+  };
+
   useEffect(() => {
     return () => {
       if (scrollRafRef.current !== null) {
         cancelAnimationFrame(scrollRafRef.current);
       }
+      if (autoAdvanceTimerRef.current !== null) {
+        window.clearTimeout(autoAdvanceTimerRef.current);
+        autoAdvanceTimerRef.current = null;
+      }
     };
   }, []);
 
   const resetMobileScroll = () => {
+    clearAutoAdvance();
     setActiveSlideIndex(0);
     setHasScrolledPastFirst(false);
     mobileScrollerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
+  const handleMobileFeedback = (item: ForYouItem, action: FeedbackAction, idx: number) => {
+    clearAutoAdvance();
+    onFeedback(item, action);
+
+    if (action !== 'like') return;
+
+    if (idx + 1 >= visibleItems.length - 5 && hasMore && !loadingMore && !loading) {
+      onLoadMore();
+    }
+
+    autoAdvanceTimerRef.current = window.setTimeout(() => {
+      autoAdvanceTimerRef.current = null;
+      const scroller = mobileScrollerRef.current;
+      if (!scroller) return;
+
+      const slides = scroller.querySelectorAll<HTMLElement>('.feed-snap-slide');
+      const currentSlide = slides[idx];
+      const nextSlide = slides[idx + 1];
+      if (!nextSlide) return;
+
+      const slideHeight = currentSlide?.clientHeight || scroller.clientHeight;
+      const currentTop = currentSlide ? currentSlide.offsetTop : idx * scroller.clientHeight;
+      if (slideHeight > 0 && Math.abs(scroller.scrollTop - currentTop) >= slideHeight * 0.45) {
+        return;
+      }
+
+      const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const targetTop = nextSlide.offsetTop || (idx + 1) * scroller.clientHeight;
+      scroller.scrollTo({
+        top: targetTop,
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+      });
+    }, 280);
   };
 
   const handleModeChange = (nextMode: ForYouMode) => {
@@ -576,7 +624,7 @@ export function ForYouView({
                         aria-pressed={disliked}
                         aria-label={`Dislike ${item.symbol}`}
                         disabled={busy}
-                        onClick={() => onFeedback(item, 'dislike')}
+                        onClick={() => handleMobileFeedback(item, 'dislike', idx)}
                       >
                         <ThumbsDown size={17} aria-hidden="true" />
                         <span>{disliked ? 'Disliked' : 'Dislike'}</span>
@@ -588,7 +636,7 @@ export function ForYouView({
                         aria-pressed={liked}
                         aria-label={`Like ${item.symbol}`}
                         disabled={busy}
-                        onClick={() => onFeedback(item, 'like')}
+                        onClick={() => handleMobileFeedback(item, 'like', idx)}
                       >
                         <ThumbsUp size={17} aria-hidden="true" />
                         <span>{liked ? 'Liked' : 'Like'}</span>

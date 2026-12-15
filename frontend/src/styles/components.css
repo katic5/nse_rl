@@ -1590,6 +1590,7 @@
   }
 
   .feed-snap-scroller {
+    position: relative;
     flex: 1;
     min-block-size: 0;
     overflow-y: auto;
