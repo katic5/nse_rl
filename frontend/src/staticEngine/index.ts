@@ -5,6 +5,7 @@ import type {
   FeedbackCreateResponse,
   FeedbackDeleteResponse,
   FeedbackListResponse,
+  ForYouItem,
   ForYouMode,
   ForYouResponse,
   HealthResponse,
@@ -34,7 +35,11 @@ import {
   roundDec,
 } from './indicators';
 import { runStaticSimilar } from './similarity';
-import { computeTasteProfile, runStaticForYou } from './recommender';
+import {
+  buildStaticFeedItemForSymbol,
+  computeTasteProfile,
+  runStaticForYou,
+} from './recommender';
 import {
   createStoredLayout,
   deleteStoredFeedback,
@@ -231,6 +236,17 @@ export const staticApi = {
     const bundle = await loadTimeframeBundle(timeframe);
     const snapshots = isCloudSessionActive() ? getCachedCloudSnapshots() : loadStoredFeedback();
     return runStaticForYou(bundle, snapshots, mode, limit, offset);
+  },
+
+  async getFeedItem(
+    symbol: string,
+    timeframe: Timeframe,
+    template?: Partial<ForYouItem> | null,
+  ): Promise<ForYouItem | null> {
+    const canonical = resolveSymbolName(symbol);
+    const bundle = await loadTimeframeBundle(timeframe);
+    const snapshots = isCloudSessionActive() ? getCachedCloudSnapshots() : loadStoredFeedback();
+    return buildStaticFeedItemForSymbol(bundle, canonical, snapshots, template);
   },
 
   async listLayouts(): Promise<LayoutListResponse> {

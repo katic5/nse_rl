@@ -823,12 +823,22 @@ def _build_for_you_item(
     }
 
 
+def _is_feed_eligible_stock(meta: UniverseEntry) -> bool:
+    """Return True strictly for equities (exclude all indices and index-strip Gold ETF)."""
+    if meta.asset_type != "stock":
+        return False
+    if meta.symbol.strip().upper() == "GOLDBEES":
+        return False
+    return (meta.sector or "").strip().lower() != "gold etf"
+
+
 def _cold_start_rank_all(
     index: TimeframeFeatureIndex,
     eligible: list[int],
 ) -> list[_RankedCandidate]:
-    """Rank ALL eligible symbols via round-robin across 6 market archetypes (0 duplicates)."""
-    if not eligible:
+    """Rank ALL eligible stocks via round-robin across 6 market archetypes (0 duplicates)."""
+    stock_eligible = [i for i in eligible if _is_feed_eligible_stock(index.meta[i])]
+    if not stock_eligible:
         return []
 
     ranked_per_arch: list[tuple[str, str, tuple[str, ...], list[tuple[int, float]]]] = []
@@ -836,7 +846,7 @@ def _cold_start_rank_all(
         scored: list[tuple[int, float]] = []
         pos_keys = tuple(k for k, w in weights.items() if w > 0)
         denom = sum(abs(w) for w in weights.values())
-        for i in eligible:
+        for i in stock_eligible:
             f = index.bases[i].factor_scores
             raw = 0.0
             for k, w in weights.items():
@@ -845,8 +855,6 @@ def _cold_start_rank_all(
                 else:
                     raw += abs(w) * (1.0 - f[k])
             score = (raw / max(denom, EPS)) * 100.0
-            if index.meta[i].asset_type == "index":
-                score -= 4.0
             scored.append((i, float(np.clip(score, 0.0, 99.9))))
         scored.sort(key=lambda x: (-round(x[1], 1), -x[1], index.symbols[x[0]]))
         ranked_per_arch.append((arch_id, arch_label, pos_keys, scored))
@@ -854,7 +862,7 @@ def _cold_start_rank_all(
     full_ranked: list[_RankedCandidate] = []
     chosen: set[int] = set()
     cursors = [0] * len(ranked_per_arch)
-    target_total = len(eligible)
+    target_total = len(stock_eligible)
 
     while len(full_ranked) < target_total:
         added_any = False
@@ -914,7 +922,8 @@ def recommend_for_you(
     n = len(index.bases)
     eligible_mask = np.array(
         [
-            (index.symbols[i], timeframe, index.bases[i].window_end) not in rated_snapshots
+            _is_feed_eligible_stock(index.meta[i])
+            and (index.symbols[i], timeframe, index.bases[i].window_end) not in rated_snapshots
             for i in range(n)
         ],
         dtype=bool,

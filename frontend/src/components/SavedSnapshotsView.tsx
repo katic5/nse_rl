@@ -52,7 +52,7 @@ export function SavedSnapshotsView({
     <div className="page-container">
       <div className="view-header">
         <div className="view-title-block">
-          <h1 className="view-title">Saved snapshots</h1>
+          <h1 className="view-title">Saved</h1>
           <p className="view-subtitle">
             Every chart you rated is stored as a frozen snapshot of its candles and active
             indicators at that exact moment.
@@ -83,7 +83,7 @@ export function SavedSnapshotsView({
       </div>
 
       {loading && snapshots.length === 0 && (
-        <div className="card-grid" role="progressbar" aria-label="Loading saved snapshots">
+        <div className="card-grid" role="progressbar" aria-label="Loading saved charts">
           {[0, 1, 2].map((idx) => (
             <div key={idx} className="feed-card">
               <div className="skeleton-bar" style={{ inlineSize: '48%' }} />

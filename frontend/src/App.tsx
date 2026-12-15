@@ -56,8 +56,13 @@ import { AccountMenu } from './components/AccountMenu';
 import { AuthModal } from './components/AuthModal';
 import { useAuth } from './firebase/useAuth';
 import { isCloudSessionActive, updateCloudUserPrefs } from './firebase/firestoreStore';
-
-type ActiveTab = 'chart' | 'for-you' | 'snapshots';
+import {
+  buildRouteHash,
+  isAppRouteState,
+  parseRouteHash,
+  type ActiveTab,
+  type AppRouteState,
+} from './lib/historyRoute';
 
 interface ToastMessage {
   id: number;
@@ -69,6 +74,17 @@ const DEFAULT_SYMBOL = 'NIFTY 50';
 const DEFAULT_TIMEFRAME: Timeframe = '1D';
 const FEED_PAGE_SIZE = 24;
 const GUIDE_STORAGE_KEY = 'niftypulse-guide-dismissed';
+const DEFAULT_ROUTE: AppRouteState = {
+  tab: 'chart',
+  symbol: DEFAULT_SYMBOL,
+  timeframe: DEFAULT_TIMEFRAME,
+  feedTimeframe: DEFAULT_TIMEFRAME,
+};
+
+function getInitialRoute(): AppRouteState {
+  if (typeof window === 'undefined') return { ...DEFAULT_ROUTE };
+  return parseRouteHash(window.location.hash, DEFAULT_ROUTE);
+}
 
 function readGuideDismissed(): boolean {
   try {
@@ -81,9 +97,10 @@ function readGuideDismissed(): boolean {
 export function App() {
   const { resolvedTheme, toggleTheme, applyThemePreference } = useColorScheme();
   const { syncState, cloudProfile, authRevision, lastNotice } = useAuth();
+  const [initialRoute] = useState<AppRouteState>(() => getInitialRoute());
 
-  // Navigation state
-  const [activeTab, setActiveTab] = useState<ActiveTab>('chart');
+  // Navigation state (initialized from URL hash for deep-link & Back/Forward support)
+  const [activeTab, setActiveTab] = useState<ActiveTab>(initialRoute.tab);
   const tabRefs = useRef<Record<ActiveTab, HTMLButtonElement | null>>({
     chart: null,
     'for-you': null,
@@ -94,8 +111,8 @@ export function App() {
   const [guideDismissed, setGuideDismissed] = useState<boolean>(() => readGuideDismissed());
 
   // Chart workspace state (Defaults to NIFTY 50, 1D, standard candlesticks with 0 indicators)
-  const [symbol, setSymbol] = useState<string>(DEFAULT_SYMBOL);
-  const [timeframe, setTimeframe] = useState<Timeframe>(DEFAULT_TIMEFRAME);
+  const [symbol, setSymbol] = useState<string>(initialRoute.symbol);
+  const [timeframe, setTimeframe] = useState<Timeframe>(initialRoute.timeframe);
   const [activeIndicators, setActiveIndicators] = useState<IndicatorConfig[]>([]);
   const [activeLayoutId, setActiveLayoutId] = useState<string | null>(null);
 
@@ -117,8 +134,8 @@ export function App() {
   const [similarError, setSimilarError] = useState<string | null>(null);
   const [similarRefreshNonce, setSimilarRefreshNonce] = useState(0);
 
-  // Feed state (full-universe paginated ranking)
-  const [forYouTimeframe, setForYouTimeframe] = useState<Timeframe>('1D');
+  // Feed state (full-universe paginated stocks-only ranking)
+  const [forYouTimeframe, setForYouTimeframe] = useState<Timeframe>(initialRoute.feedTimeframe);
   const [forYouMode, setForYouMode] = useState<ForYouMode>('all');
   const [forYouData, setForYouData] = useState<ForYouResponse | null>(null);
   const [forYouLoading, setForYouLoading] = useState(false);
@@ -129,10 +146,21 @@ export function App() {
   const feedSessionRef = useRef(0);
   const feedLoadMoreLockRef = useRef(false);
   const feedNextOffsetRef = useRef(0);
+  const pendingPinnedFeedRef = useRef<{ symbol: string; template: ForYouItem | null } | null>(null);
+  const hasVisitedFeedRef = useRef<boolean>(initialRoute.tab === 'for-you');
 
-  // Saved Snapshots state
+  // Saved state
   const [snapshots, setSnapshots] = useState<FeedbackSnapshot[]>([]);
-  const [snapshotsLoading, setSnapshotsLoading] = useState(false);
+  const [snapshotsLoading, setSnapshotsLoading] = useState(true);
+
+  // Browser history & per-tab scroll preservation refs
+  const routeRef = useRef<AppRouteState>(initialRoute);
+  const tabWindowScrollRef = useRef<Record<ActiveTab, number>>({
+    chart: 0,
+    'for-you': 0,
+    snapshots: 0,
+  });
+  const similarScrollTopRef = useRef(0);
 
   // Feedback mutation lock + toasts
   const [pendingFeedbackKey, setPendingFeedbackKey] = useState<string | null>(null);
@@ -196,6 +224,82 @@ export function App() {
     }
   }, []);
 
+  const navigate = useCallback(
+    (patch: Partial<AppRouteState>, historyMode: 'push' | 'replace' | 'none' = 'push') => {
+      const prev = routeRef.current;
+      const next: AppRouteState = { ...prev, ...patch };
+
+      if (next.tab !== prev.tab) {
+        tabWindowScrollRef.current[prev.tab] = window.scrollY;
+        if (prev.tab === 'chart') {
+          const simEl = document.querySelector('.similar-list');
+          if (simEl) similarScrollTopRef.current = simEl.scrollTop;
+        }
+        if (next.tab === 'for-you') {
+          hasVisitedFeedRef.current = true;
+        }
+      }
+
+      routeRef.current = next;
+
+      if (next.tab !== prev.tab) setActiveTab(next.tab);
+      if (next.symbol !== prev.symbol) setSymbol(next.symbol);
+      if (next.timeframe !== prev.timeframe) setTimeframe(next.timeframe);
+      if (next.feedTimeframe !== prev.feedTimeframe) setForYouTimeframe(next.feedTimeframe);
+
+      if (historyMode !== 'none') {
+        const nextHash = buildRouteHash(next);
+        try {
+          if (historyMode === 'push') {
+            if (window.location.hash !== nextHash) {
+              window.history.pushState(next, '', nextHash);
+            }
+          } else {
+            window.history.replaceState(next, '', nextHash);
+          }
+        } catch {
+          // ignore history API restrictions
+        }
+      }
+
+      if (next.tab !== prev.tab) {
+        const targetScroll = tabWindowScrollRef.current[next.tab] ?? 0;
+        const targetSimScroll = similarScrollTopRef.current;
+        requestAnimationFrame(() => {
+          window.scrollTo({ top: targetScroll, behavior: 'auto' });
+          if (next.tab === 'chart') {
+            const simEl = document.querySelector('.similar-list');
+            if (simEl) simEl.scrollTop = targetSimScroll;
+          }
+        });
+      }
+    },
+    [],
+  );
+
+  // Initialize browser history state & wire Back/Forward popstate navigation
+  useEffect(() => {
+    try {
+      window.history.replaceState(
+        routeRef.current,
+        '',
+        buildRouteHash(routeRef.current),
+      );
+    } catch {
+      // ignore history API restrictions
+    }
+
+    const onPopState = (event: PopStateEvent) => {
+      const restored = isAppRouteState(event.state)
+        ? event.state
+        : parseRouteHash(window.location.hash, routeRef.current);
+      navigate(restored, 'none');
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [navigate]);
+
   // Update document title for accessibility (SPA title management)
   useEffect(() => {
     if (activeTab === 'chart') {
@@ -203,7 +307,7 @@ export function App() {
     } else if (activeTab === 'for-you') {
       document.title = 'Feed | NiftyPulse';
     } else {
-      document.title = 'Saved Snapshots | NiftyPulse';
+      document.title = 'Saved | NiftyPulse';
     }
   }, [activeTab, symbol, timeframe]);
 
@@ -230,6 +334,7 @@ export function App() {
 
   // Initial load: health, universe, layouts, saved snapshots
   const loadInitialMetadata = useCallback(async () => {
+    setSnapshotsLoading(true);
     try {
       const [h, u, l, fb] = await Promise.all([
         api.getHealth(),
@@ -244,6 +349,8 @@ export function App() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to reach market API';
       pushToast(msg, 'error');
+    } finally {
+      setSnapshotsLoading(false);
     }
   }, [pushToast]);
 
@@ -323,31 +430,67 @@ export function App() {
     return () => controller.abort();
   }, [symbol, timeframe, activeIndicators, similarRefreshNonce]);
 
-  // Fetch Feed page 0 whenever filters or explicit refreshes change
+  // Fetch Feed page 0 whenever filters or explicit refreshes change (keeping pinnedSymbol on TF switch)
   useEffect(() => {
     const controller = new AbortController();
     feedSessionRef.current += 1;
     const sessionId = feedSessionRef.current;
     feedLoadMoreLockRef.current = false;
     feedNextOffsetRef.current = 0;
+    const pendingPin = pendingPinnedFeedRef.current;
+    pendingPinnedFeedRef.current = null;
+
     setForYouLoading(true);
     setForYouLoadingMore(false);
     setForYouError(null);
 
-    api
-      .getForYou(forYouTimeframe, forYouMode, FEED_PAGE_SIZE, 0, controller.signal)
-      .then((res) => {
-        if (feedSessionRef.current !== sessionId) return;
+    void (async () => {
+      try {
+        const res = await api.getForYou(
+          forYouTimeframe,
+          forYouMode,
+          FEED_PAGE_SIZE,
+          0,
+          controller.signal,
+        );
+        if (controller.signal.aborted || feedSessionRef.current !== sessionId) return;
+
+        let finalItems = res.items;
+        if (pendingPin?.symbol) {
+          const existingIdx = finalItems.findIndex((i) => i.symbol === pendingPin.symbol);
+          if (existingIdx >= 0) {
+            const matched = finalItems[existingIdx];
+            finalItems = [matched, ...finalItems.filter((_, idx) => idx !== existingIdx)];
+          } else {
+            const pinnedItem = await api.getFeedItem(
+              pendingPin.symbol,
+              forYouTimeframe,
+              pendingPin.template,
+              controller.signal,
+            );
+            if (controller.signal.aborted || feedSessionRef.current !== sessionId) return;
+            if (pinnedItem) {
+              finalItems = [
+                pinnedItem,
+                ...finalItems.filter((i) => i.symbol !== pinnedItem.symbol),
+              ];
+            }
+          }
+        }
+
         feedNextOffsetRef.current = res.items.length;
-        setForYouData(res);
+        setForYouData({
+          ...res,
+          items: finalItems,
+        });
         setForYouDirty(false);
         setForYouLoading(false);
-      })
-      .catch((err: unknown) => {
+      } catch (err: unknown) {
         if (controller.signal.aborted || feedSessionRef.current !== sessionId) return;
         setForYouError(err instanceof Error ? err.message : 'Failed to load Feed');
         setForYouLoading(false);
-      });
+      }
+    })();
 
     return () => controller.abort();
   }, [forYouTimeframe, forYouMode, forYouRefreshNonce]);
@@ -405,24 +548,6 @@ export function App() {
       });
   }, [forYouData, forYouLoading, forYouTimeframe, forYouMode, pushToast]);
 
-  const refreshSnapshots = useCallback(async () => {
-    setSnapshotsLoading(true);
-    try {
-      const res = await api.listFeedback();
-      setSnapshots(res.items);
-    } catch {
-      // keep existing list on transient error
-    } finally {
-      setSnapshotsLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (activeTab === 'snapshots') {
-      void refreshSnapshots();
-    }
-  }, [activeTab, refreshSnapshots]);
-
   const universeBySymbol = useMemo(() => {
     const map = new Map<string, UniverseItem>();
     for (const item of universe) {
@@ -470,12 +595,12 @@ export function App() {
 
   const handleApplyLayout = useCallback(
     (layout: ChartLayout) => {
-      setTimeframe(layout.timeframe);
       setActiveIndicators(layout.indicators.map((ind, idx) => normalizeIndicator(ind, idx)));
       setActiveLayoutId(layout.id);
+      navigate({ timeframe: layout.timeframe }, 'replace');
       pushToast(`Applied layout "${layout.name}"`, 'success');
     },
-    [pushToast],
+    [navigate, pushToast],
   );
 
   const handleSaveLayout = useCallback(
@@ -572,18 +697,11 @@ export function App() {
 
         setSnapshots((prev) => [res.snapshot, ...prev.filter((s) => s.id !== res.snapshot.id)]);
 
-        if (preserveFeedOrder) {
+        if (preserveFeedOrder || hasVisitedFeedRef.current) {
           setForYouDirty(true);
         } else {
           setForYouRefreshNonce((n) => n + 1);
         }
-
-        pushToast(
-          action === 'like'
-            ? `Saved ${targetSymbol} snapshot to taste engine`
-            : `Recorded dislike snapshot for ${targetSymbol}`,
-          'success',
-        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to save feedback snapshot';
         pushToast(msg, 'error');
@@ -658,19 +776,31 @@ export function App() {
     [pushToast],
   );
 
-  const handleOpenFromForYou = useCallback((item: ForYouItem) => {
-    setSymbol(item.symbol);
-    setTimeframe(item.timeframe);
-    setActiveTab('chart');
-  }, []);
+  const handleOpenFromForYou = useCallback(
+    (item: ForYouItem) => {
+      navigate({ tab: 'chart', symbol: item.symbol, timeframe: item.timeframe }, 'push');
+    },
+    [navigate],
+  );
 
-  const handleOpenFromSnapshot = useCallback((snap: FeedbackSnapshot) => {
-    setSymbol(snap.symbol);
-    setTimeframe(snap.timeframe);
-    setActiveIndicators(snap.active_indicators.map((ind, idx) => normalizeIndicator(ind, idx)));
-    setActiveLayoutId(null);
-    setActiveTab('chart');
-  }, []);
+  const handleOpenFromSnapshot = useCallback(
+    (snap: FeedbackSnapshot) => {
+      setActiveIndicators(snap.active_indicators.map((ind, idx) => normalizeIndicator(ind, idx)));
+      setActiveLayoutId(null);
+      navigate({ tab: 'chart', symbol: snap.symbol, timeframe: snap.timeframe }, 'push');
+    },
+    [navigate],
+  );
+
+  const handleFeedTimeframeChange = useCallback(
+    (nextTf: Timeframe, pinnedSymbol?: string | null, pinnedTemplate?: ForYouItem | null) => {
+      pendingPinnedFeedRef.current = pinnedSymbol
+        ? { symbol: pinnedSymbol, template: pinnedTemplate ?? null }
+        : null;
+      navigate({ feedTimeframe: nextTf }, 'replace');
+    },
+    [navigate],
+  );
 
   const handleSyncBhavcopy = useCallback(async () => {
     setSyncingBhavcopy(true);
@@ -701,7 +831,7 @@ export function App() {
     if (nextIdx !== null) {
       e.preventDefault();
       const nextTab = order[nextIdx];
-      setActiveTab(nextTab);
+      navigate({ tab: nextTab }, 'push');
       tabRefs.current[nextTab]?.focus();
     }
   };
@@ -711,10 +841,6 @@ export function App() {
   const mainLiked = chartData?.current_feedback?.action === 'like';
   const mainDisliked = chartData?.current_feedback?.action === 'dislike';
   const mainFeedbackBusy = pendingFeedbackKey === `${symbol}:${timeframe}`;
-
-  const learnedCount =
-    (forYouData?.taste_profile.total_likes ?? 0) +
-    (forYouData?.taste_profile.total_dislikes ?? 0);
 
   const showOnboarding = !guideDismissed && snapshots.length === 0;
   const nextThemeLabel = resolvedTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
@@ -733,7 +859,7 @@ export function App() {
           <button
             type="button"
             className="brand"
-            onClick={() => setActiveTab('chart')}
+            onClick={() => navigate({ tab: 'chart' }, 'push')}
             aria-label="NiftyPulse chart workspace"
             title="Return to main chart workspace"
           >
@@ -765,7 +891,7 @@ export function App() {
                 className="workspace-tab"
                 aria-selected={activeTab === 'chart'}
                 tabIndex={activeTab === 'chart' ? 0 : -1}
-                onClick={() => setActiveTab('chart')}
+                onClick={() => navigate({ tab: 'chart' }, 'push')}
               >
                 Chart
               </button>
@@ -780,14 +906,9 @@ export function App() {
                 className="workspace-tab"
                 aria-selected={activeTab === 'for-you'}
                 tabIndex={activeTab === 'for-you' ? 0 : -1}
-                onClick={() => setActiveTab('for-you')}
+                onClick={() => navigate({ tab: 'for-you' }, 'push')}
               >
-                <span>Feed</span>
-                {learnedCount > 0 && (
-                  <span className="tab-count" title="Saved feedback signals">
-                    {learnedCount}
-                  </span>
-                )}
+                Feed
               </button>
 
               <button
@@ -800,10 +921,9 @@ export function App() {
                 className="workspace-tab"
                 aria-selected={activeTab === 'snapshots'}
                 tabIndex={activeTab === 'snapshots' ? 0 : -1}
-                onClick={() => setActiveTab('snapshots')}
+                onClick={() => navigate({ tab: 'snapshots' }, 'push')}
               >
-                <span>Saved snapshots</span>
-                {snapshots.length > 0 && <span className="tab-count">{snapshots.length}</span>}
+                Saved
               </button>
             </div>
           </nav>
@@ -874,8 +994,12 @@ export function App() {
       </header>
 
       <main id="workspace-main" className="app-main" tabIndex={-1}>
-        {activeTab === 'chart' && (
-          <div className="home-shell" role="tabpanel" aria-labelledby="tab-chart">
+        <div
+          className="home-shell tab-panel"
+          role="tabpanel"
+          aria-labelledby="tab-chart"
+          hidden={activeTab !== 'chart'}
+        >
             {showOnboarding && (
               <div className="onboarding-strip">
                 <p className="onboarding-copy">
@@ -921,7 +1045,7 @@ export function App() {
                             aria-current={copyIdx === 0 && isSelected ? 'true' : undefined}
                             tabIndex={copyIdx === 1 ? -1 : undefined}
                             title={`Load ${idx.symbol} chart`}
-                            onClick={() => setSymbol(idx.symbol)}
+                            onClick={() => navigate({ symbol: idx.symbol }, 'push')}
                           >
                             <span>{idx.shortLabel}</span>
                             {info && (
@@ -1025,7 +1149,7 @@ export function App() {
                             title={`Switch chart and similar setups to ${tf} timeframe`}
                             onClick={() => {
                               setActiveLayoutId(null);
-                              setTimeframe(tf);
+                              navigate({ timeframe: tf }, 'replace');
                             }}
                           >
                             {tf}
@@ -1171,51 +1295,57 @@ export function App() {
                   error={similarError}
                   theme={resolvedTheme}
                   onRefresh={() => setSimilarRefreshNonce((n) => n + 1)}
-                  onSelectSymbol={(nextSymbol) => setSymbol(nextSymbol)}
+                  onSelectSymbol={(nextSymbol) => navigate({ symbol: nextSymbol }, 'push')}
                   onFeedback={handleSimilarFeedback}
                   pendingFeedbackKey={pendingFeedbackKey}
                 />
               </div>
             </div>
-          </div>
-        )}
+        </div>
 
-        {activeTab === 'for-you' && (
-          <div className="feed-tabpanel" role="tabpanel" aria-labelledby="tab-for-you">
-            <ForYouView
-              data={forYouData}
-              loading={forYouLoading}
-              loadingMore={forYouLoadingMore}
-              hasMore={feedHasMore}
-              totalEligible={feedTotalEligible}
-              dirty={forYouDirty}
-              error={forYouError}
-              timeframe={forYouTimeframe}
-              mode={forYouMode}
-              theme={resolvedTheme}
-              onChangeTimeframe={setForYouTimeframe}
-              onChangeMode={setForYouMode}
-              onRefresh={() => setForYouRefreshNonce((n) => n + 1)}
-              onLoadMore={handleLoadMoreFeed}
-              onOpenAndFindSimilar={handleOpenFromForYou}
-              onFeedback={handleForYouFeedback}
-              pendingFeedbackKey={pendingFeedbackKey}
-            />
-          </div>
-        )}
+        <div
+          className="feed-tabpanel tab-panel"
+          role="tabpanel"
+          aria-labelledby="tab-for-you"
+          hidden={activeTab !== 'for-you'}
+        >
+          <ForYouView
+            isActive={activeTab === 'for-you'}
+            data={forYouData}
+            loading={forYouLoading}
+            loadingMore={forYouLoadingMore}
+            hasMore={feedHasMore}
+            totalEligible={feedTotalEligible}
+            dirty={forYouDirty}
+            error={forYouError}
+            timeframe={forYouTimeframe}
+            mode={forYouMode}
+            theme={resolvedTheme}
+            onChangeTimeframe={handleFeedTimeframeChange}
+            onChangeMode={setForYouMode}
+            onRefresh={() => setForYouRefreshNonce((n) => n + 1)}
+            onLoadMore={handleLoadMoreFeed}
+            onOpenAndFindSimilar={handleOpenFromForYou}
+            onFeedback={handleForYouFeedback}
+            pendingFeedbackKey={pendingFeedbackKey}
+          />
+        </div>
 
-        {activeTab === 'snapshots' && (
-          <div role="tabpanel" aria-labelledby="tab-snapshots">
-            <SavedSnapshotsView
-              snapshots={snapshots}
-              loading={snapshotsLoading}
-              theme={resolvedTheme}
-              onDeleteSnapshot={handleDeleteSnapshot}
-              onOpenLiveChart={handleOpenFromSnapshot}
-              onGoToChart={() => setActiveTab('chart')}
-            />
-          </div>
-        )}
+        <div
+          className="tab-panel"
+          role="tabpanel"
+          aria-labelledby="tab-snapshots"
+          hidden={activeTab !== 'snapshots'}
+        >
+          <SavedSnapshotsView
+            snapshots={snapshots}
+            loading={snapshotsLoading}
+            theme={resolvedTheme}
+            onDeleteSnapshot={handleDeleteSnapshot}
+            onOpenLiveChart={handleOpenFromSnapshot}
+            onGoToChart={() => navigate({ tab: 'chart' }, 'push')}
+          />
+        </div>
       </main>
 
       <SymbolSearchDialog
@@ -1224,8 +1354,7 @@ export function App() {
         universe={universe}
         activeSymbol={symbol}
         onSelectSymbol={(nextSymbol) => {
-          setSymbol(nextSymbol);
-          setActiveTab('chart');
+          navigate({ tab: 'chart', symbol: nextSymbol }, 'push');
         }}
       />
 

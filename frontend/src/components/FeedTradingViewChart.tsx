@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BaselineSeries,
   CandlestickSeries,
@@ -19,7 +19,8 @@ import type { AssetType, CandleBar, MiniIndicatorSeries, Timeframe } from '../ty
 import type { ResolvedTheme } from '../lib/theme';
 import { formatPct, formatPrice } from '../lib/format';
 
-interface MobileFeedChartProps {
+export interface FeedTradingViewChartProps {
+  variant: 'mobile' | 'desktop';
   symbol: string;
   timeframe: Timeframe;
   sector: string;
@@ -29,16 +30,18 @@ interface MobileFeedChartProps {
   candles: CandleBar[];
   indicators: MiniIndicatorSeries[];
   theme: ResolvedTheme;
-  onOpenChart: () => void;
+  onOpenChart?: () => void;
 }
 
-const MOBILE_TV_PALETTE = {
+const FEED_TV_PALETTE = {
   dark: {
     bg: '#131722',
     text: '#8b95a7',
     grid: 'rgba(255, 255, 255, 0.055)',
     border: 'rgba(255, 255, 255, 0.11)',
     separator: 'rgba(255, 255, 255, 0.12)',
+    crosshairLine: 'rgba(189, 204, 226, 0.34)',
+    crosshairLabel: '#293244',
     bull: '#089981',
     bear: '#f23645',
     fastMa: '#2962ff',
@@ -54,6 +57,8 @@ const MOBILE_TV_PALETTE = {
     grid: 'rgba(19, 23, 34, 0.06)',
     border: 'rgba(19, 23, 34, 0.11)',
     separator: 'rgba(19, 23, 34, 0.12)',
+    crosshairLine: 'rgba(60, 75, 95, 0.32)',
+    crosshairLabel: '#3b4c61',
     bull: '#089981',
     bear: '#e03e4b',
     fastMa: '#2962ff',
@@ -107,7 +112,6 @@ function computeWilderRsi(candles: CandleBar[], period = 14): LineData<Time>[] {
   if (n < 2) return [];
   const alpha = 1 / period;
 
-  // Seed initial average gain/loss over an opening window so bar 0..2 never spike to 0 or 100
   const seedLen = Math.min(period, n - 1);
   let seedGains = 0;
   let seedLosses = 0;
@@ -126,7 +130,9 @@ function computeWilderRsi(candles: CandleBar[], period = 14): LineData<Time>[] {
     return Math.round(Math.max(5, Math.min(95, raw)) * 100) / 100;
   };
 
-  const out: LineData<Time>[] = [{ time: toChartTime(candles[0].time), value: toRsi(avgGain, avgLoss) }];
+  const out: LineData<Time>[] = [
+    { time: toChartTime(candles[0].time), value: toRsi(avgGain, avgLoss) },
+  ];
   for (let i = 1; i < n; i += 1) {
     const diff = candles[i].close - candles[i - 1].close;
     const gain = diff > 0 ? diff : 0;
@@ -141,7 +147,8 @@ function computeWilderRsi(candles: CandleBar[], period = 14): LineData<Time>[] {
   return out;
 }
 
-export function MobileFeedChart({
+export function FeedTradingViewChart({
+  variant,
   symbol,
   timeframe,
   sector,
@@ -152,10 +159,11 @@ export function MobileFeedChart({
   indicators,
   theme,
   onOpenChart,
-}: MobileFeedChartProps) {
+}: FeedTradingViewChartProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
-  const palette = MOBILE_TV_PALETTE[theme];
+  const palette = FEED_TV_PALETTE[theme];
+  const isMobileVariant = variant === 'mobile';
 
   const sortedCandles = useMemo(() => sortAndDedupeCandles(candles), [candles]);
 
@@ -174,8 +182,8 @@ export function MobileFeedChart({
     const host = hostRef.current;
     if (!host || sortedCandles.length < 2) return;
 
-    const width = Math.floor(host.clientWidth) || 390;
-    const height = Math.floor(host.clientHeight) || 520;
+    const width = Math.floor(host.clientWidth) || (isMobileVariant ? 390 : 380);
+    const height = Math.floor(host.clientHeight) || (isMobileVariant ? 520 : 224);
 
     const chart = createChart(host, {
       width,
@@ -195,17 +203,29 @@ export function MobileFeedChart({
         vertLines: { color: palette.grid },
         horzLines: { color: palette.grid },
       },
-      crosshair: {
-        mode: CrosshairMode.Hidden,
-        vertLine: { visible: false },
-        horzLine: { visible: false },
-      },
+      crosshair: isMobileVariant
+        ? {
+            mode: CrosshairMode.Hidden,
+            vertLine: { visible: false },
+            horzLine: { visible: false },
+          }
+        : {
+            mode: CrosshairMode.Normal,
+            vertLine: {
+              color: palette.crosshairLine,
+              labelBackgroundColor: palette.crosshairLabel,
+            },
+            horzLine: {
+              color: palette.crosshairLine,
+              labelBackgroundColor: palette.crosshairLabel,
+            },
+          },
       rightPriceScale: {
         borderVisible: true,
         borderColor: palette.border,
         autoScale: true,
         scaleMargins: {
-          top: 0.14,
+          top: isMobileVariant ? 0.14 : 0.08,
           bottom: 0.06,
         },
       },
@@ -218,8 +238,28 @@ export function MobileFeedChart({
         fixLeftEdge: true,
         fixRightEdge: false,
       },
-      handleScroll: false,
-      handleScale: false,
+      handleScroll: isMobileVariant
+        ? false
+        : {
+            mouseWheel: false,
+            pressedMouseMove: true,
+            horzTouchDrag: false,
+            vertTouchDrag: false,
+          },
+      handleScale: isMobileVariant
+        ? false
+        : {
+            mouseWheel: false,
+            pinch: false,
+            axisPressedMouseMove: {
+              time: true,
+              price: true,
+            },
+            axisDoubleClickReset: {
+              time: true,
+              price: true,
+            },
+          },
     });
 
     chartRef.current = chart;
@@ -291,19 +331,19 @@ export function MobileFeedChart({
         LineSeries,
         {
           color: overlay.color,
-          lineWidth: 2,
+          lineWidth: isMobileVariant ? 2 : 1,
           priceLineVisible: false,
-          lastValueVisible: true,
-          crosshairMarkerVisible: false,
+          lastValueVisible: isMobileVariant,
+          crosshairMarkerVisible: !isMobileVariant,
         },
         0,
       );
       series.setData(overlay.data);
     }
 
-    // Pane 1: Synced RSI(14) with translucent 30-70 band + dashed guides
-    let rsiData: LineData<Time>[] = [];
+    // Pane 1: Synced RSI(14) — always on Mobile TradingView view; on Desktop only when RSI is in indicators
     const rsiInd = indicators.find((ind) => ind.type === 'rsi');
+    let rsiData: LineData<Time>[] = [];
     if (rsiInd && rsiInd.values.length > 0) {
       const offset = Math.max(0, sortedCandles.length - rsiInd.values.length);
       for (let i = 0; i < rsiInd.values.length; i += 1) {
@@ -314,7 +354,7 @@ export function MobileFeedChart({
         }
       }
     }
-    if (rsiData.length < 2) {
+    if (isMobileVariant && rsiData.length < 2) {
       rsiData = computeWilderRsi(sortedCandles, 14);
     }
 
@@ -353,7 +393,7 @@ export function MobileFeedChart({
           lineWidth: 2,
           priceLineVisible: false,
           lastValueVisible: true,
-          crosshairMarkerVisible: false,
+          crosshairMarkerVisible: !isMobileVariant,
           autoscaleInfoProvider: () => ({
             priceRange: { minValue: 16, maxValue: 86 },
           }),
@@ -407,7 +447,9 @@ export function MobileFeedChart({
         width: Math.floor(rect.width),
         height: Math.floor(rect.height),
       });
-      fitRange();
+      if (isMobileVariant) {
+        fitRange();
+      }
     });
     observer.observe(host);
 
@@ -416,7 +458,19 @@ export function MobileFeedChart({
       chart.remove();
       chartRef.current = null;
     };
-  }, [sortedCandles, indicators, palette, timeframe]);
+  }, [sortedCandles, indicators, palette, timeframe, isMobileVariant]);
+
+  if (!isMobileVariant) {
+    return (
+      <div className="desktop-tv-stage" data-theme={theme}>
+        <div
+          ref={hostRef}
+          className="desktop-tv-canvas-host"
+          aria-label={`${symbol} ${timeframe} interactive candlestick chart`}
+        />
+      </div>
+    );
+  }
 
   const isUp = changePct >= 0;
   const sectorTag = (assetType === 'index' ? 'INDICES' : sector || 'NSE').toUpperCase();
@@ -438,21 +492,95 @@ export function MobileFeedChart({
         </div>
       </div>
 
-      <button
-        type="button"
-        className="mobile-tv-open-btn"
-        aria-label={`Open full ${symbol} chart`}
-        title={`Open full ${symbol} chart`}
-        onClick={onOpenChart}
-      >
-        <Maximize2 size={14} aria-hidden="true" />
-      </button>
+      {onOpenChart && (
+        <button
+          type="button"
+          className="mobile-tv-open-btn"
+          aria-label={`Open full ${symbol} chart`}
+          title={`Open full ${symbol} chart`}
+          onClick={onOpenChart}
+        >
+          <Maximize2 size={14} aria-hidden="true" />
+        </button>
+      )}
 
       <div
         ref={hostRef}
         className="mobile-tv-canvas-host"
         aria-label={`${symbol} ${timeframe} candlestick chart`}
       />
+    </div>
+  );
+}
+
+interface DesktopFeedChartSlotProps {
+  isActive: boolean;
+  symbol: string;
+  timeframe: Timeframe;
+  sector: string;
+  assetType: AssetType;
+  lastClose: number;
+  changePct: number;
+  candles: CandleBar[];
+  indicators: MiniIndicatorSeries[];
+  theme: ResolvedTheme;
+}
+
+export function DesktopFeedChartSlot({
+  isActive,
+  symbol,
+  timeframe,
+  sector,
+  assetType,
+  lastClose,
+  changePct,
+  candles,
+  indicators,
+  theme,
+}: DesktopFeedChartSlotProps) {
+  const slotRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(false);
+
+  useEffect(() => {
+    const node = slotRef.current;
+    if (!node || !isActive) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.some((entry) => entry.isIntersecting);
+        setInView(visible);
+      },
+      { rootMargin: '400px 0px' },
+    );
+
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [isActive]);
+
+  const shouldMount = isActive && inView;
+
+  return (
+    <div ref={slotRef} className="desktop-tv-slot">
+      {shouldMount ? (
+        <FeedTradingViewChart
+          variant="desktop"
+          symbol={symbol}
+          timeframe={timeframe}
+          sector={sector}
+          assetType={assetType}
+          lastClose={lastClose}
+          changePct={changePct}
+          candles={candles}
+          indicators={indicators}
+          theme={theme}
+        />
+      ) : (
+        <div
+          className="desktop-tv-stage is-placeholder"
+          data-theme={theme}
+          aria-label={`${symbol} ${timeframe} chart placeholder`}
+        />
+      )}
     </div>
   );
 }

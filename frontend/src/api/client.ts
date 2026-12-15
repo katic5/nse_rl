@@ -6,6 +6,7 @@ import type {
   FeedbackDeleteResponse,
   FeedbackListResponse,
   FeedbackSnapshot,
+  ForYouItem,
   ForYouMode,
   ForYouResponse,
   HealthResponse,
@@ -220,6 +221,48 @@ export const api = {
       offset: String(offset),
     });
     return request<ForYouResponse>(`/for-you?${query.toString()}`, { signal });
+  },
+
+  async getFeedItem(
+    symbol: string,
+    timeframe: Timeframe,
+    template?: Partial<ForYouItem> | null,
+    signal?: AbortSignal,
+  ): Promise<ForYouItem | null> {
+    if (IS_STATIC_MODE) {
+      return staticApi.getFeedItem(symbol, timeframe, template);
+    }
+    try {
+      const chart = await this.getChart(symbol, timeframe, [], 65, signal);
+      if (chart.asset_type !== 'stock' || chart.symbol.toUpperCase() === 'GOLDBEES') {
+        return null;
+      }
+      return {
+        symbol: chart.symbol,
+        name: chart.name,
+        sector: chart.sector,
+        asset_type: chart.asset_type,
+        timeframe: chart.timeframe,
+        window_end: chart.window_end,
+        affinity_score: template?.affinity_score ?? 75,
+        recommendation_type: template?.recommendation_type ?? 'cold_start',
+        cluster_id: template?.cluster_id ?? null,
+        cluster_label: template?.cluster_label ?? 'Selected setup',
+        probe_hypothesis: template?.probe_hypothesis ?? null,
+        explanation:
+          template?.explanation ?? `Showing ${chart.symbol} on the ${chart.timeframe} timeframe.`,
+        reasons: template?.reasons ?? [],
+        factor_scores: template?.factor_scores ?? {},
+        last_close: chart.stats.last_close,
+        change_pct: chart.stats.change_pct,
+        near_52w_high_pct: chart.stats.near_52w_high_pct,
+        mini_candles: chart.candles.slice(-65),
+        mini_indicators: [],
+        current_feedback: chart.current_feedback,
+      };
+    } catch {
+      return null;
+    }
   },
 
   async listLayouts(signal?: AbortSignal): Promise<LayoutListResponse> {

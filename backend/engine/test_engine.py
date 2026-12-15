@@ -1162,6 +1162,59 @@ def test_full_universe_pagination_covers_all_symbols_in_descending_confidence():
             assert all(it["recommendation_type"] == "explore" for it in collected)
 
 
+def test_feed_excludes_indices_and_goldbees_across_all_modes():
+    """Feed strictly returns stocks only (0 indices and 0 GOLDBEES) across cold_start, all, exploit, and explore."""
+    entries = [
+        UniverseEntry("NIFTY 50", "Nifty 50", "Benchmark Index", "Index", "index", _pattern_ma20_breakout(25000.0, vol_surge_mult=3.5)),
+        UniverseEntry("NIFTY BANK", "Nifty Bank", "Benchmark Index", "Index", "index", _pattern_tight_base_near_52w(64000.0)),
+        UniverseEntry("SENSEX", "Sensex", "Benchmark Index", "Index", "index", _pattern_ma20_breakout(84000.0, vol_surge_mult=3.4)),
+        UniverseEntry("NIFTY IT", "Nifty IT", "Sector Index", "Index", "index", _pattern_ma50_support(34000.0, True)),
+        UniverseEntry("GOLDBEES", "Goldbees", "Gold ETF", "Gold ETF", "stock", _pattern_ma20_breakout(104.0, vol_surge_mult=3.6)),
+        UniverseEntry("GOLDETF_ALT", "Other Gold ETF", "Gold ETF", "Gold ETF", "stock", _pattern_tight_base_near_52w(90.0)),
+        UniverseEntry("RELIANCE", "Reliance", "Energy", "Oil & Gas", "stock", _pattern_ma20_breakout(1400.0, vol_surge_mult=3.2)),
+        UniverseEntry("TCS", "TCS", "IT", "IT Services", "stock", _pattern_tight_base_near_52w(3900.0)),
+        UniverseEntry("HDFCBANK", "HDFC Bank", "Financial Services", "Banks", "stock", _pattern_ma50_support(1700.0, True)),
+        UniverseEntry("INFY", "Infosys", "IT", "IT Services", "stock", _pattern_rsi_neutral(1600.0)),
+        UniverseEntry("SBIN", "SBI", "Financial Services", "Banks", "stock", _pattern_downtrend_crash(800.0)),
+    ]
+    cache = UniverseFeatureCache()
+    cache.build_timeframe("1D", entries)
+
+    # 1. Cold start excludes all 4 indices + GOLDBEES + Gold ETF -> strictly 5 stocks
+    cold = recommend_for_you(feedback_snapshots=[], timeframe="1D", limit=24, offset=0, cache=cache)
+    assert cold["total_eligible"] == 5
+    assert len(cold["items"]) == 5
+    assert all(
+        it["asset_type"] == "stock" and it["symbol"] != "GOLDBEES" and it["sector"] != "Gold ETF"
+        for it in cold["items"]
+    )
+    assert {it["symbol"] for it in cold["items"]} == {"RELIANCE", "TCS", "HDFCBANK", "INFY", "SBIN"}
+
+    # 2. Personalized modes (all, exploit, explore) even when user liked an index snapshot -> still 0 indices in Feed!
+    fb = [
+        _make_feedback("NIFTY 50", entries[0].df, "like", fb_id="idx_like"),
+        _make_feedback("SBIN", entries[-1].df, "dislike", fb_id="stk_dis"),
+    ]
+    for mode in ("all", "exploit", "explore"):
+        res = recommend_for_you(
+            feedback_snapshots=fb,
+            timeframe="1D",
+            limit=24,
+            mode=mode,
+            offset=0,
+            cache=cache,
+        )
+        # SBIN rated -> 4 unrated stocks remain, 0 indices, 0 GOLDBEES
+        assert res["total_eligible"] == 4
+        assert len(res["items"]) == 4
+        assert all(
+            it["asset_type"] == "stock" and it["symbol"] != "GOLDBEES" and it["sector"] != "Gold ETF"
+            for it in res["items"]
+        )
+        assert {it["symbol"] for it in res["items"]} == {"RELIANCE", "TCS", "HDFCBANK", "INFY"}
+
+
+
 
 
 

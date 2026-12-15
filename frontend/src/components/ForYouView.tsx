@@ -17,12 +17,12 @@ import type {
 } from '../types/api';
 import type { ResolvedTheme } from '../lib/theme';
 import { format52wProximity, formatPct, formatPrice, formatScore } from '../lib/format';
-import { MiniCandleChart } from './MiniCandleChart';
-import { MobileFeedChart } from './MobileFeedChart';
+import { DesktopFeedChartSlot, FeedTradingViewChart } from './FeedTradingViewChart';
 
 const SESSION_NUDGE_KEY = 'niftypulse_feed_swipe_nudge_seen';
 
 interface ForYouViewProps {
+  isActive: boolean;
   data: ForYouResponse | null;
   loading: boolean;
   loadingMore: boolean;
@@ -33,7 +33,11 @@ interface ForYouViewProps {
   timeframe: Timeframe;
   mode: ForYouMode;
   theme: ResolvedTheme;
-  onChangeTimeframe: (tf: Timeframe) => void;
+  onChangeTimeframe: (
+    tf: Timeframe,
+    pinnedSymbol?: string | null,
+    pinnedTemplate?: ForYouItem | null,
+  ) => void;
   onChangeMode: (mode: ForYouMode) => void;
   onRefresh: () => void;
   onLoadMore: () => void;
@@ -65,6 +69,7 @@ function useIsMobileFeed(): boolean {
 }
 
 export function ForYouView({
+  isActive,
   data,
   loading,
   loadingMore,
@@ -91,6 +96,7 @@ export function ForYouView({
   const [tasteSheetOpen, setTasteSheetOpen] = useState(false);
   const [activeSlideIndex, setActiveSlideIndex] = useState(0);
 
+  const desktopGridRef = useRef<HTMLDivElement | null>(null);
   const desktopSentinelRef = useRef<HTMLDivElement | null>(null);
   const mobileScrollerRef = useRef<HTMLDivElement | null>(null);
   const nudgeTargetRef = useRef<HTMLDivElement | null>(null);
@@ -98,6 +104,7 @@ export function ForYouView({
   const tasteTitleId = useId();
   const scrollRafRef = useRef<number | null>(null);
   const autoAdvanceTimerRef = useRef<number | null>(null);
+  const savedMobileScrollTopRef = useRef<number>(0);
 
   const profile = data?.taste_profile ?? null;
   const totalFeedback = (profile?.total_likes ?? 0) + (profile?.total_dislikes ?? 0);
@@ -129,9 +136,33 @@ export function ForYouView({
   const safeSlideIdx =
     visibleItems.length > 0 ? Math.min(activeSlideIndex, visibleItems.length - 1) : 0;
 
+  const safeSlideIdxRef = useRef(safeSlideIdx);
+  useEffect(() => {
+    safeSlideIdxRef.current = safeSlideIdx;
+  }, [safeSlideIdx]);
+
+  // Restore exact mobile snap slide scroll position only when Feed becomes active again
+  const wasActiveRef = useRef(isActive);
+  useEffect(() => {
+    const becameActive = isActive && !wasActiveRef.current;
+    wasActiveRef.current = isActive;
+    if (!becameActive || !isMobile) return;
+    const rafId = requestAnimationFrame(() => {
+      const scroller = mobileScrollerRef.current;
+      if (!scroller) return;
+      const slides = scroller.querySelectorAll<HTMLElement>('.feed-snap-slide');
+      const targetTop =
+        slides[safeSlideIdxRef.current]?.offsetTop ?? savedMobileScrollTopRef.current;
+      if (Math.abs(scroller.scrollTop - targetTop) > 1) {
+        scroller.scrollTo({ top: targetTop, behavior: 'auto' });
+      }
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [isActive, isMobile]);
+
   // Desktop infinite scroll observer
   useEffect(() => {
-    if (isMobile) return;
+    if (!isActive || isMobile) return;
     const node = desktopSentinelRef.current;
     if (!node) return;
     if (!hasMore || loadingMore || loading) return;
@@ -147,17 +178,17 @@ export function ForYouView({
 
     observer.observe(node);
     return () => observer.disconnect();
-  }, [isMobile, hasMore, loadingMore, loading, onLoadMore, loadedItems.length]);
+  }, [isActive, isMobile, hasMore, loadingMore, loading, onLoadMore, loadedItems.length]);
 
   // Mobile auto-prefetch whenever user approaches within 5 slides of loaded items
   useEffect(() => {
-    if (!isMobile) return;
+    if (!isActive || !isMobile) return;
     if (!hasMore || loadingMore || loading) return;
     if (visibleItems.length === 0) return;
     if (safeSlideIdx >= visibleItems.length - 5) {
       onLoadMore();
     }
-  }, [isMobile, safeSlideIdx, visibleItems.length, hasMore, loadingMore, loading, onLoadMore]);
+  }, [isActive, isMobile, safeSlideIdx, visibleItems.length, hasMore, loadingMore, loading, onLoadMore]);
 
   // Native <dialog> sync for mobile Taste Profile sheet
   useEffect(() => {
@@ -219,9 +250,9 @@ export function ForYouView({
     };
   }, []);
 
-  // First-open session swipe-up peek nudge on mobile Feed
+  // First-open session swipe-up peek nudge on mobile Feed (only when Feed tab is actively visible)
   useEffect(() => {
-    if (!isMobile || visibleItems.length < 2) return;
+    if (!isActive || !isMobile || visibleItems.length < 2 || safeSlideIdx > 0) return;
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 
     let alreadySeen = false;
@@ -315,10 +346,11 @@ export function ForYouView({
       scroller.removeEventListener('wheel', onUserInteract);
       stopNudge(false);
     };
-  }, [isMobile, visibleItems.length]);
+  }, [isActive, isMobile, visibleItems.length, safeSlideIdx]);
 
   const resetMobileScroll = () => {
     clearAutoAdvance();
+    savedMobileScrollTopRef.current = 0;
     setActiveSlideIndex(0);
     mobileScrollerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
   };
@@ -326,8 +358,6 @@ export function ForYouView({
   const handleMobileFeedback = (item: ForYouItem, action: FeedbackAction, idx: number) => {
     clearAutoAdvance();
     onFeedback(item, action);
-
-    if (action !== 'like') return;
 
     if (idx + 1 >= visibleItems.length - 5 && hasMore && !loadingMore && !loading) {
       onLoadMore();
@@ -364,9 +394,42 @@ export function ForYouView({
     onChangeMode(nextMode);
   };
 
+  const findDesktopPinnedItem = (): ForYouItem | null => {
+    if (visibleItems.length === 0) return null;
+    const grid = desktopGridRef.current;
+    if (!grid) return visibleItems[0];
+    const cards = Array.from(grid.querySelectorAll<HTMLElement>('.feed-card[data-symbol]'));
+    let bestSymbol: string | null = null;
+    let bestScore = Infinity;
+    for (const card of cards) {
+      const rect = card.getBoundingClientRect();
+      if (rect.bottom <= 84 || rect.top >= window.innerHeight) continue;
+      const dist = Math.abs(rect.top - 88);
+      if (dist < bestScore) {
+        bestScore = dist;
+        bestSymbol = card.dataset.symbol ?? null;
+      }
+    }
+    if (bestSymbol) {
+      const match = visibleItems.find((item) => item.symbol === bestSymbol);
+      if (match) return match;
+    }
+    return visibleItems[0];
+  };
+
   const handleTimeframeChange = (nextTf: Timeframe) => {
-    resetMobileScroll();
-    onChangeTimeframe(nextTf);
+    if (nextTf === timeframe) return;
+    const pinnedItem = isMobile ? (visibleItems[safeSlideIdx] ?? null) : findDesktopPinnedItem();
+    setSelectedClusterId(null);
+    if (isMobile) {
+      resetMobileScroll();
+    } else if (window.scrollY > 420) {
+      const gridTop = desktopGridRef.current
+        ? Math.max(0, desktopGridRef.current.getBoundingClientRect().top + window.scrollY - 88)
+        : 0;
+      window.scrollTo({ top: gridTop, behavior: 'auto' });
+    }
+    onChangeTimeframe(nextTf, pinnedItem?.symbol ?? null, pinnedItem);
   };
 
   const handleRefreshClick = () => {
@@ -375,6 +438,7 @@ export function ForYouView({
   };
 
   const handleMobileScroll = () => {
+    if (!isActive) return;
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = null;
@@ -382,6 +446,7 @@ export function ForYouView({
       if (!scroller) return;
       const slideHeight = scroller.clientHeight;
       if (slideHeight <= 0) return;
+      savedMobileScrollTopRef.current = scroller.scrollTop;
       const nextIdx = Math.max(
         0,
         Math.min(visibleItems.length - 1, Math.round(scroller.scrollTop / slideHeight)),
@@ -576,7 +641,7 @@ export function ForYouView({
                 const liked = item.current_feedback?.action === 'like';
                 const disliked = item.current_feedback?.action === 'dislike';
                 const busy = pendingFeedbackKey === `${item.symbol}:${item.timeframe}`;
-                const shouldMountChart = Math.abs(idx - safeSlideIdx) <= 1;
+                const shouldMountChart = isActive && Math.abs(idx - safeSlideIdx) <= 1;
                 const isUp = item.change_pct >= 0;
                 const sectorTag = (
                   item.asset_type === 'index' ? 'INDICES' : item.sector || 'NSE'
@@ -586,10 +651,12 @@ export function ForYouView({
                   <section
                     key={`${item.symbol}-${item.timeframe}-${item.window_end}`}
                     className="feed-snap-slide"
+                    data-symbol={item.symbol}
                     aria-label={`${item.symbol} setup ${idx + 1} of ${displayTotal}`}
                   >
                     {shouldMountChart ? (
-                      <MobileFeedChart
+                      <FeedTradingViewChart
+                        variant="mobile"
                         symbol={item.symbol}
                         timeframe={item.timeframe}
                         sector={item.sector}
@@ -768,7 +835,7 @@ export function ForYouView({
   }
 
   // -------------------------------------------------------------------------
-  // Desktop View (>= 769px): Spacious Visual-First Ranked Infinite Scroll Feed
+  // Desktop View (>= 769px): Spacious Visual-First Ranked TradingView Feed
   // -------------------------------------------------------------------------
   return (
     <div className="page-container feed-page">
@@ -776,7 +843,7 @@ export function ForYouView({
         <div className="view-title-block">
           <h1 className="view-title">Feed</h1>
           <p className="view-subtitle">
-            Full-universe Nifty 500 setups ranked by your saved visual structure preferences and
+            Full-universe Nifty 500 stocks ranked by your saved visual structure preferences and
             active exploration probes.
           </p>
         </div>
@@ -915,8 +982,8 @@ export function ForYouView({
         <div className="feed-status-bar">
           <span className="num">
             {selectedClusterId
-              ? `Showing ${visibleItems.length} filtered setups (${loadedItems.length} of ${effectiveTotal} loaded)`
-              : `Showing ${loadedItems.length} of ${effectiveTotal} setups`}
+              ? `Showing ${visibleItems.length} filtered stocks (${loadedItems.length} of ${effectiveTotal} loaded)`
+              : `Showing ${loadedItems.length} of ${effectiveTotal} stocks`}
           </span>
 
           {dirty && (
@@ -950,7 +1017,7 @@ export function ForYouView({
           {[0, 1, 2, 3, 4, 5].map((idx) => (
             <div key={idx} className="feed-card">
               <div className="skeleton-bar" style={{ inlineSize: '55%' }} />
-              <div className="skeleton-chart" style={{ blockSize: '168px' }} />
+              <div className="skeleton-chart" style={{ blockSize: '224px' }} />
               <div className="skeleton-bar" style={{ inlineSize: '82%' }} />
               <div className="skeleton-bar" style={{ inlineSize: '44%' }} />
             </div>
@@ -987,7 +1054,7 @@ export function ForYouView({
       )}
 
       {visibleItems.length > 0 && (
-        <div className="card-grid feed-grid">
+        <div ref={desktopGridRef} className="card-grid feed-grid">
           {visibleItems.map((item) => {
             const isUp = item.change_pct >= 0;
             const isExplore = item.recommendation_type === 'explore';
@@ -1000,6 +1067,7 @@ export function ForYouView({
               <article
                 key={`${item.symbol}-${item.timeframe}-${item.window_end}`}
                 className={`feed-card${isExplore ? ' is-explore' : ''}`}
+                data-symbol={item.symbol}
               >
                 <div className="feed-card-signal">
                   {isExplore ? (
@@ -1061,22 +1129,18 @@ export function ForYouView({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  className="mini-chart-frame is-feed"
-                  aria-label={`Open ${item.symbol} and find similar setups`}
-                  title={`Click to open ${item.symbol} on the main chart`}
-                  onClick={() => onOpenAndFindSimilar(item)}
-                >
-                  <MiniCandleChart
-                    symbol={item.symbol}
-                    candles={item.mini_candles}
-                    indicators={item.mini_indicators}
-                    theme={theme}
-                    height={168}
-                    showPriceGuides
-                  />
-                </button>
+                <DesktopFeedChartSlot
+                  isActive={isActive}
+                  symbol={item.symbol}
+                  timeframe={item.timeframe}
+                  sector={item.sector}
+                  assetType={item.asset_type}
+                  lastClose={item.last_close}
+                  changePct={item.change_pct}
+                  candles={item.mini_candles}
+                  indicators={item.mini_indicators}
+                  theme={theme}
+                />
 
                 <p className="feed-explanation">{item.explanation}</p>
 
@@ -1140,13 +1204,13 @@ export function ForYouView({
         <div className="feed-scroll-footer">
           <div ref={desktopSentinelRef} className="feed-sentinel" aria-hidden="true" />
           {loadingMore ? (
-            <span className="num">Loading more setups...</span>
+            <span className="num">Loading more stocks...</span>
           ) : hasMore ? (
             <button type="button" className="btn-subtle" onClick={onLoadMore}>
-              Load more setups ({loadedItems.length} of {effectiveTotal})
+              Load more stocks ({loadedItems.length} of {effectiveTotal})
             </button>
           ) : (
-            <span className="num">All {effectiveTotal} ranked setups loaded</span>
+            <span className="num">All {effectiveTotal} ranked stocks loaded</span>
           )}
         </div>
       )}

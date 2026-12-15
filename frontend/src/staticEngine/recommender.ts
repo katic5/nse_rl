@@ -41,6 +41,13 @@ function compareStr(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function isFeedEligibleStock(entry: LoadedSymbolData): boolean {
+  if (entry.assetType !== 'stock') return false;
+  if (entry.symbol.trim().toUpperCase() === 'GOLDBEES') return false;
+  if ((entry.sector || '').trim().toLowerCase() === 'gold etf') return false;
+  return true;
+}
+
 const ACRONYM_RE = /\b(?:52w|ma\d*|ema\d*|rsi|macd|bb|ath)\b/gi;
 
 function lowercasePreservingAcronyms(text: string): string {
@@ -988,12 +995,13 @@ export function runStaticForYou(
   const resolvedOffset = Math.max(0, Math.floor(offset));
   const resolvedLimit = Math.max(1, Math.floor(limit));
 
-  // Exclude ONLY exact already-rated (symbol, timeframe, window_end) snapshots (NEVER ticker bans)
+  // Exclude indices, Gold ETF, and exact already-rated (symbol, timeframe, window_end) snapshots
   const ratedKeys = new Set(parsed.map((s) => `${s.symbol}|${s.timeframe}|${s.windowEnd}`));
   const n = bundle.entries.length;
   const eligible: number[] = [];
   for (let i = 0; i < n; i += 1) {
     const e = bundle.entries[i];
+    if (!isFeedEligibleStock(e)) continue;
     if (!ratedKeys.has(`${e.symbol}|${timeframe}|${e.windowEnd}`)) {
       eligible.push(i);
     }
@@ -1536,4 +1544,34 @@ export function runStaticForYou(
     taste_profile: tasteProfile,
     compute_ms: roundDec(performance.now() - t0, 2),
   };
+}
+
+export function buildStaticFeedItemForSymbol(
+  bundle: LoadedTimeframeBundle,
+  canonicalSymbol: string,
+  feedbackSnapshots: FeedbackSnapshot[],
+  template?: Partial<ForYouItem> | null,
+): ForYouItem | null {
+  const idx = bundle.symbolToIdx.get(canonicalSymbol);
+  if (idx === undefined) return null;
+  const entry = bundle.entries[idx];
+  if (!isFeedEligibleStock(entry)) return null;
+
+  const previewIndicators = resolvePreviewIndicators(feedbackSnapshots);
+  const recType: RecommendationType = template?.recommendation_type ?? 'cold_start';
+  const affinity = template?.affinity_score ?? 75.0;
+  const clusterId = template?.cluster_id ?? null;
+  const clusterLabel = template?.cluster_label ?? 'Selected setup';
+  const probeHypothesis = template?.probe_hypothesis ?? null;
+
+  return buildForYouItem(
+    entry,
+    bundle.timeframe,
+    affinity,
+    recType,
+    previewIndicators,
+    clusterId,
+    clusterLabel,
+    probeHypothesis,
+  );
 }

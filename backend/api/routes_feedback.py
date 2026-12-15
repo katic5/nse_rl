@@ -10,7 +10,6 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Query, Request, status
 
 from backend.api.routes_charts import (
-    MINI_BARS_DEFAULT,
     SNAPSHOT_BARS_DEFAULT,
     MarketRuntime,
     _normalize_indicator_configs,
@@ -39,6 +38,7 @@ from backend.engine.features import extract_snapshot_features
 from backend.engine.recommender import get_taste_profile, recommend_for_you
 
 router = APIRouter(prefix="/api", tags=["feedback"])
+FEED_MINI_BARS = 65
 
 
 def _utc_now_iso() -> str:
@@ -160,11 +160,11 @@ def _build_for_you_response(
         sym = str(raw["symbol"])
         df = runtime.get_ohlcv(sym, timeframe)
         if df is not None and not df.empty:
-            mini_candles = df_to_candles(df, timeframe=timeframe, tail_bars=MINI_BARS_DEFAULT)
+            mini_candles = df_to_candles(df, timeframe=timeframe, tail_bars=FEED_MINI_BARS)
             mini_indicators = compute_mini_indicators(
                 df,
                 active_indicators=preview_indicators,
-                tail_bars=MINI_BARS_DEFAULT,
+                tail_bars=FEED_MINI_BARS,
             )
         else:
             mini_candles = []

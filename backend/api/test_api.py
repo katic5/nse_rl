@@ -576,7 +576,7 @@ def test_feed_full_universe_pagination_and_12_index_strip(client: TestClient) ->
         assert r_chart.status_code == 200
         assert len(r_chart.json()["candles"]) >= 40
 
-    # Paginate across the entire eligible universe via GET /api/feed with zero duplicates
+    # Paginate across the entire eligible stock-only universe via GET /api/feed with zero duplicates
     seen: list[str] = []
     offset = 0
     page_size = 150
@@ -590,15 +590,20 @@ def test_feed_full_universe_pagination_and_12_index_strip(client: TestClient) ->
         page = r_page.json()
         if total_eligible is None:
             total_eligible = page["total_eligible"]
-            assert total_eligible >= 510
+            assert total_eligible == 500
+            assert len(page["items"][0]["mini_candles"]) == 65
         assert page["offset"] == offset
         assert page["total_eligible"] == total_eligible
+        for item in page["items"]:
+            assert item["asset_type"] == "stock"
+            assert item["symbol"] != "GOLDBEES"
+            assert item["sector"] != "Gold ETF"
         seen.extend(item["symbol"] for item in page["items"])
         offset += len(page["items"])
         if not page["has_more"]:
             break
-    assert len(seen) == total_eligible
-    assert len(set(seen)) == total_eligible
+    assert len(seen) == total_eligible == 500
+    assert len(set(seen)) == 500
 
     # Out-of-bounds offset returns empty slice cleanly
     r_oob = client.get("/api/for-you", params={"timeframe": "1D", "limit": 24, "offset": 9999})
