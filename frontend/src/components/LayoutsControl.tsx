@@ -112,7 +112,7 @@ export function LayoutsControl({
 
       <button
         type="button"
-        className="btn-subtle"
+        className="btn-subtle save-layout-toolbar-btn"
         title="Save the current timeframe and active indicators as a layout"
         onClick={() => setSaveOpen(true)}
       >
@@ -137,7 +137,8 @@ export function LayoutsControl({
               setSaveOpen(true);
             }}
           >
-            Save current
+            <Bookmark size={14} aria-hidden="true" />
+            <span>Save current layout</span>
           </button>
         </div>
 

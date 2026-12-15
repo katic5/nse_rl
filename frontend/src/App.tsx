@@ -52,6 +52,7 @@ import { IndicatorsPopover } from './components/IndicatorsPopover';
 import { LayoutsControl } from './components/LayoutsControl';
 import { ForYouView } from './components/ForYouView';
 import { SavedSnapshotsView } from './components/SavedSnapshotsView';
+import { BrandLogo } from './components/BrandLogo';
 import { AccountMenu } from './components/AccountMenu';
 import { AuthModal } from './components/AuthModal';
 import { useAuth } from './firebase/useAuth';
@@ -863,15 +864,7 @@ export function App() {
             aria-label="NiftyPulse chart workspace"
             title="Return to main chart workspace"
           >
-            <span className="brand-mark" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-                <line x1="4" y1="2" x2="4" y2="14" stroke="var(--bear)" strokeWidth="1.5" />
-                <rect x="2.5" y="5" width="3" height="5" fill="var(--bear)" rx="0.6" />
-                <line x1="11.5" y1="1.5" x2="11.5" y2="13.5" stroke="var(--bull)" strokeWidth="1.5" />
-                <rect x="10" y="3.5" width="3" height="6.5" fill="var(--bull)" rx="0.6" />
-              </svg>
-            </span>
-            <span className="brand-name">NiftyPulse</span>
+            <BrandLogo />
           </button>
 
           <nav aria-label="Workspace">
@@ -1074,8 +1067,12 @@ export function App() {
                         <div className="price-readout">
                           <span className="price-value">{formatPrice(mainStats.last_close)}</span>
                           <span className={`price-change ${mainIsUp ? 'text-bull' : 'text-bear'}`}>
-                            {mainStats.change >= 0 ? '+' : ''}
-                            {mainStats.change.toFixed(2)} ({formatPct(mainStats.change_pct)})
+                            <span className="price-change-abs">
+                              {mainStats.change >= 0 ? '+' : ''}
+                              {mainStats.change.toFixed(2)} (
+                            </span>
+                            <span>{formatPct(mainStats.change_pct)}</span>
+                            <span className="price-change-abs">)</span>
                           </span>
                         </div>
                       )}
@@ -1284,6 +1281,49 @@ export function App() {
                   theme={resolvedTheme}
                   loading={chartLoading}
                 />
+
+                {/* Compact Mobile Action Row directly below the candlestick chart */}
+                <div className="chart-mobile-actions" aria-label="Chart actions">
+                  <button
+                    type="button"
+                    className="feedback-btn dislike"
+                    aria-pressed={mainDisliked}
+                    disabled={mainFeedbackBusy || !chartData}
+                    onClick={() => handleMainFeedback('dislike')}
+                    title="Save this chart pattern as a setup to avoid"
+                  >
+                    <ThumbsDown size={15} aria-hidden="true" />
+                    <span>{mainDisliked ? 'Disliked' : 'Dislike'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="feedback-btn like"
+                    aria-pressed={mainLiked}
+                    disabled={mainFeedbackBusy || !chartData}
+                    onClick={() => handleMainFeedback('like')}
+                    title="Save this chart pattern as a setup you like"
+                  >
+                    <ThumbsUp size={15} aria-hidden="true" />
+                    <span>{mainLiked ? 'Liked' : 'Like'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    title="Jump to similar Nifty 500 setups"
+                    onClick={() => {
+                      setSimilarRefreshNonce((n) => n + 1);
+                      similarAnchorRef.current?.scrollIntoView({
+                        behavior: 'smooth',
+                        block: 'start',
+                      });
+                    }}
+                  >
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>Similar</span>
+                  </button>
+                </div>
               </section>
 
               {/* Right Rail: Similar Setups */}

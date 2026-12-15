@@ -109,6 +109,21 @@ function sortAndDedupeCandles(bars: CandleBar[]): CandleBar[] {
     .map(([, bar]) => bar);
 }
 
+const MOBILE_CHART_BREAKPOINT_PX = 640;
+const MOBILE_DEFAULT_VISIBLE_BARS = 42;
+
+function applyDefaultTimeRange(chart: IChartApi, hostWidth: number, totalBars: number): void {
+  if (totalBars === 0) return;
+  if (hostWidth <= MOBILE_CHART_BREAKPOINT_PX && totalBars > MOBILE_DEFAULT_VISIBLE_BARS) {
+    chart.timeScale().setVisibleLogicalRange({
+      from: totalBars - MOBILE_DEFAULT_VISIBLE_BARS - 0.5,
+      to: totalBars + 3,
+    });
+  } else {
+    chart.timeScale().fitContent();
+  }
+}
+
 export function TradingViewChart({
   ref,
   symbol,
@@ -216,7 +231,8 @@ export function TradingViewChart({
         for (let i = 0; i < paneCount; i += 1) {
           chart.priceScale('right', i).setAutoScale(true);
         }
-        chart.timeScale().fitContent();
+        const hostWidth = containerRef.current?.clientWidth ?? 900;
+        applyDefaultTimeRange(chart, hostWidth, candleCountRef.current);
       },
     }),
     [],
@@ -270,7 +286,7 @@ export function TradingViewChart({
         borderColor: palette.border,
         timeVisible: timeframe === '1H',
         secondsVisible: false,
-        rightOffset: 12,
+        rightOffset: initialWidth <= MOBILE_CHART_BREAKPOINT_PX ? 4 : 12,
         barSpacing: timeframe === '1W' ? 10 : 8,
         minBarSpacing: 0.5,
         fixLeftEdge: false,
@@ -575,7 +591,18 @@ export function TradingViewChart({
       }
     }
 
-    chart.timeScale().fitContent();
+    host.dataset.barCount = String(sortedCandles.length);
+    applyDefaultTimeRange(chart, initialWidth, sortedCandles.length);
+
+    const updateRangeAttrs = () => {
+      const range = chart.timeScale().getVisibleLogicalRange();
+      if (range) {
+        host.dataset.rangeFrom = range.from.toFixed(2);
+        host.dataset.rangeTo = range.to.toFixed(2);
+      }
+    };
+    updateRangeAttrs();
+    chart.timeScale().subscribeVisibleLogicalRangeChange(updateRangeAttrs);
 
     // 5. True 2D vertical drag on main candlestick canvas (Pane 0) alongside native horizontal drag
     interface VerticalDragState {
@@ -684,7 +711,7 @@ export function TradingViewChart({
       for (let i = 0; i < activePanes.length; i += 1) {
         chart.priceScale('right', i).setAutoScale(true);
       }
-      chart.timeScale().fitContent();
+      applyDefaultTimeRange(chart, host.clientWidth, sortedCandles.length);
     };
 
     host.addEventListener('pointerdown', onHostPointerDown);
@@ -705,6 +732,7 @@ export function TradingViewChart({
       endDrag();
       host.removeEventListener('pointerdown', onHostPointerDown);
       host.removeEventListener('dblclick', onHostDoubleClick);
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(updateRangeAttrs);
       observer.disconnect();
       chart.remove();
       chartRef.current = null;

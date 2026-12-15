@@ -74,7 +74,8 @@ const FEED_TV_PALETTE = {
 } as const;
 
 const MOBILE_HISTORY_BARS = 180;
-const DEFAULT_VISIBLE_BARS = 65;
+const MOBILE_DEFAULT_VISIBLE_BARS = 45;
+const DESKTOP_DEFAULT_VISIBLE_BARS = 65;
 const mobileHistoryCache = new Map<string, CandleBar[]>();
 
 function toChartTime(t: number | string): Time {
@@ -218,9 +219,10 @@ function buildRsiData(
 }
 
 function frameLatestWindow(chart: IChartApi, totalBars: number, isMobile: boolean): void {
-  const visibleCount = Math.min(DEFAULT_VISIBLE_BARS, totalBars);
+  const targetBars = isMobile ? MOBILE_DEFAULT_VISIBLE_BARS : DESKTOP_DEFAULT_VISIBLE_BARS;
+  const visibleCount = Math.min(targetBars, totalBars);
   const from = Math.max(0, totalBars - visibleCount) - 0.5;
-  const to = totalBars + (isMobile ? 2.5 : 1.2);
+  const to = totalBars + (isMobile ? 3 : 1.2);
   chart.timeScale().setVisibleLogicalRange({ from, to });
 }
 
@@ -327,6 +329,7 @@ export function FeedTradingViewChart({
         timeVisible: timeframe === '1H',
         secondsVisible: false,
         rightOffset: isMobileVariant ? 4 : 2,
+        barSpacing: isMobileVariant ? 7.2 : 6,
         minBarSpacing: 0.5,
         fixLeftEdge: false,
         fixRightEdge: false,
@@ -523,6 +526,7 @@ export function FeedTradingViewChart({
     };
 
     // Double-tap on mobile plot area triggers Like + auto-scroll (guarded against pans, swipes, pinches, and axis taps)
+    let userInteracted = false;
     const activePointers = new Set<number>();
     let activeTap: { pointerId: number; startX: number; startY: number; moved: boolean } | null =
       null;
@@ -530,6 +534,7 @@ export function FeedTradingViewChart({
 
     const onPointerDown = (e: PointerEvent) => {
       if (!isMobileVariant) return;
+      userInteracted = true;
       activePointers.add(e.pointerId);
       if (activePointers.size > 1 || !e.isPrimary) {
         activeTap = null;
@@ -599,7 +604,9 @@ export function FeedTradingViewChart({
     let axisTouch: AxisTouchState | null = null;
 
     const onTouchStart = (e: TouchEvent) => {
-      if (!isMobileVariant || e.touches.length !== 1) {
+      if (!isMobileVariant) return;
+      userInteracted = true;
+      if (e.touches.length !== 1) {
         axisTouch = null;
         return;
       }
@@ -701,7 +708,7 @@ export function FeedTradingViewChart({
             }
           }
 
-          if (prevRange) {
+          if (userInteracted && prevRange) {
             chart.timeScale().setVisibleLogicalRange({
               from: prevRange.from + delta,
               to: prevRange.to + delta,
@@ -723,6 +730,10 @@ export function FeedTradingViewChart({
         width: Math.floor(rect.width),
         height: Math.floor(rect.height),
       });
+      if (isMobileVariant && !userInteracted) {
+        frameLatestWindow(chart, currentBarCount, true);
+        updateRangeAttrs();
+      }
     });
     observer.observe(host);
 
