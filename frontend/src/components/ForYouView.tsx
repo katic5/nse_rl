@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  ChevronsUp,
   Compass,
   RefreshCw,
   SlidersHorizontal,
@@ -18,8 +19,6 @@ import type {
 import type { ResolvedTheme } from '../lib/theme';
 import { format52wProximity, formatPct, formatPrice, formatScore } from '../lib/format';
 import { DesktopFeedChartSlot, FeedTradingViewChart } from './FeedTradingViewChart';
-
-const SESSION_NUDGE_KEY = 'niftypulse_feed_swipe_nudge_seen';
 
 interface ForYouViewProps {
   isActive: boolean;
@@ -98,6 +97,7 @@ export function ForYouView({
 
   const desktopGridRef = useRef<HTMLDivElement | null>(null);
   const desktopSentinelRef = useRef<HTMLDivElement | null>(null);
+  const mobileShellRef = useRef<HTMLDivElement | null>(null);
   const mobileScrollerRef = useRef<HTMLDivElement | null>(null);
   const nudgeTargetRef = useRef<HTMLDivElement | null>(null);
   const tasteDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -105,6 +105,8 @@ export function ForYouView({
   const scrollRafRef = useRef<number | null>(null);
   const autoAdvanceTimerRef = useRef<number | null>(null);
   const savedMobileScrollTopRef = useRef<number>(0);
+  const playedSwipeHintForVisitRef = useRef<boolean>(false);
+  const cancelSwipeHintRef = useRef<(() => void) | null>(null);
 
   const profile = data?.taste_profile ?? null;
   const totalFeedback = (profile?.total_likes ?? 0) + (profile?.total_dislikes ?? 0);
@@ -250,36 +252,37 @@ export function ForYouView({
     };
   }, []);
 
-  // First-open session swipe-up peek nudge on mobile Feed (only when Feed tab is actively visible)
+  const hasNextMobileSlide = visibleItems.length > safeSlideIdx + 1;
+
+  // Every-visit 2.4s Instagram Reels / YouTube Shorts style upward drag-peek swipe gesture on mobile Feed
   useEffect(() => {
-    if (!isActive || !isMobile || visibleItems.length < 2 || safeSlideIdx > 0) return;
+    if (!isActive) {
+      playedSwipeHintForVisitRef.current = false;
+      cancelSwipeHintRef.current?.();
+      return;
+    }
+    if (!isMobile || !hasNextMobileSlide) return;
+    if (playedSwipeHintForVisitRef.current) return;
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 
-    let alreadySeen = false;
-    try {
-      alreadySeen = window.sessionStorage.getItem(SESSION_NUDGE_KEY) === '1';
-    } catch {
-      alreadySeen = false;
-    }
-    if (alreadySeen) return;
-
+    const shell = mobileShellRef.current;
     const scroller = mobileScrollerRef.current;
     const target = nudgeTargetRef.current;
-    if (!scroller || !target) return;
+    if (!shell || !scroller || !target) return;
+
+    playedSwipeHintForVisitRef.current = true;
 
     let cancelled = false;
     let activeAnim: Animation | null = null;
     let timerId: number | null = null;
+    let scrollAttached = false;
 
-    const markSeen = () => {
-      try {
-        window.sessionStorage.setItem(SESSION_NUDGE_KEY, '1');
-      } catch {
-        // ignore storage restrictions
-      }
+    const cleanupVisuals = () => {
+      delete target.dataset.nudgeActive;
+      delete shell.dataset.swipeHint;
     };
 
-    const stopNudge = (markAsSeen: boolean) => {
+    const stopHint = () => {
       cancelled = true;
       if (timerId !== null) {
         window.clearTimeout(timerId);
@@ -289,20 +292,30 @@ export function ForYouView({
         activeAnim.cancel();
         activeAnim = null;
       }
-      delete target.dataset.nudgeActive;
-      if (markAsSeen) markSeen();
+      if (scrollAttached) {
+        scroller.removeEventListener('scroll', onUserInteract);
+        scrollAttached = false;
+      }
+      cleanupVisuals();
+      cancelSwipeHintRef.current = null;
     };
 
-    const onUserInteract = () => stopNudge(true);
+    const onUserInteract = () => stopHint();
+    cancelSwipeHintRef.current = stopHint;
+
     scroller.addEventListener('touchstart', onUserInteract, { passive: true, once: true });
     scroller.addEventListener('pointerdown', onUserInteract, { passive: true, once: true });
     scroller.addEventListener('wheel', onUserInteract, { passive: true, once: true });
 
     timerId = window.setTimeout(() => {
       timerId = null;
-      if (cancelled || scroller.scrollTop > 10) return;
-      markSeen();
+      if (cancelled) return;
+
+      scroller.addEventListener('scroll', onUserInteract, { passive: true, once: true });
+      scrollAttached = true;
+
       target.dataset.nudgeActive = 'true';
+      shell.dataset.swipeHint = 'true';
 
       if (typeof target.animate === 'function') {
         activeAnim = target.animate(
@@ -313,13 +326,18 @@ export function ForYouView({
               easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
             },
             {
-              transform: 'translateY(-56px)',
-              offset: 0.42,
-              easing: 'linear',
+              transform: 'translateY(-84px)',
+              offset: 0.24,
+              easing: 'ease-in-out',
             },
             {
-              transform: 'translateY(-56px)',
-              offset: 0.58,
+              transform: 'translateY(-90px)',
+              offset: 0.48,
+              easing: 'ease-in-out',
+            },
+            {
+              transform: 'translateY(-84px)',
+              offset: 0.72,
               easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
             },
             {
@@ -327,28 +345,34 @@ export function ForYouView({
               offset: 1,
             },
           ],
-          { duration: 1020, fill: 'none' },
+          { duration: 2400, fill: 'none' },
         );
-        const clearFlag = () => {
+        const onDone = () => {
           activeAnim = null;
-          delete target.dataset.nudgeActive;
+          if (scrollAttached) {
+            scroller.removeEventListener('scroll', onUserInteract);
+            scrollAttached = false;
+          }
+          cleanupVisuals();
+          cancelSwipeHintRef.current = null;
         };
-        activeAnim.onfinish = clearFlag;
-        activeAnim.oncancel = clearFlag;
+        activeAnim.onfinish = onDone;
+        activeAnim.oncancel = onDone;
       } else {
-        delete target.dataset.nudgeActive;
+        cleanupVisuals();
       }
-    }, 550);
+    }, 250);
 
     return () => {
       scroller.removeEventListener('touchstart', onUserInteract);
       scroller.removeEventListener('pointerdown', onUserInteract);
       scroller.removeEventListener('wheel', onUserInteract);
-      stopNudge(false);
+      stopHint();
     };
-  }, [isActive, isMobile, visibleItems.length, safeSlideIdx]);
+  }, [isActive, isMobile, hasNextMobileSlide]);
 
   const resetMobileScroll = () => {
+    cancelSwipeHintRef.current?.();
     clearAutoAdvance();
     savedMobileScrollTopRef.current = 0;
     setActiveSlideIndex(0);
@@ -356,6 +380,7 @@ export function ForYouView({
   };
 
   const handleMobileFeedback = (item: ForYouItem, action: FeedbackAction, idx: number) => {
+    cancelSwipeHintRef.current?.();
     clearAutoAdvance();
     onFeedback(item, action);
 
@@ -522,7 +547,7 @@ export function ForYouView({
     const displayTotal = selectedClusterId ? visibleItems.length : effectiveTotal;
 
     return (
-      <div className="feed-mobile-shell" aria-label="Feed">
+      <div ref={mobileShellRef} className="feed-mobile-shell" aria-label="Feed">
         <h1 className="visually-hidden">Feed</h1>
 
         <div className="feed-mobile-topbar">
@@ -724,6 +749,13 @@ export function ForYouView({
             </div>
           </div>
         )}
+
+        {/* Minimal animated upward double-chevron swipe indicator active only during the 2.4s drag-peek */}
+        <div className="feed-swipe-cue" aria-hidden="true">
+          <span className="feed-swipe-cue-pill">
+            <ChevronsUp size={20} />
+          </span>
+        </div>
 
         {/* Native Taste Profile Sheet Dialog */}
         <dialog
