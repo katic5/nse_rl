@@ -950,8 +950,8 @@ function buildForYouItem(
     last_close: roundDec(entry.lastClose, 4),
     change_pct: roundDec(entry.changePct, 3),
     near_52w_high_pct: roundDec(entry.near52wHighPct, 3),
-    mini_candles: extractCandleBars(entry, 45),
-    mini_indicators: buildMiniIndicators(entry, previewIndicators, 45),
+    mini_candles: extractCandleBars(entry, 65),
+    mini_indicators: buildMiniIndicators(entry, previewIndicators, 65),
     current_feedback: isCloudSessionActive()
       ? lookupCloudFeedback(entry.symbol, timeframe, entry.windowEnd)
       : lookupCurrentFeedback(entry.symbol, timeframe, entry.windowEnd),

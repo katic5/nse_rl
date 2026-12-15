@@ -1564,29 +1564,17 @@
     flex-shrink: 0;
   }
 
+  .feed-mobile-refresh-btn {
+    min-block-size: 32px;
+    min-inline-size: 32px;
+    padding: 0;
+  }
+
   .feed-mobile-counter {
     font-size: var(--text-sm);
     font-weight: 600;
     color: var(--text-muted);
     white-space: nowrap;
-  }
-
-  .feed-mobile-dirty-bar {
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 5px 12px;
-    background-color: var(--accent-primary-bg);
-    border-block-end: 1px solid var(--accent-primary-border);
-    font-size: var(--text-sm);
-    color: var(--text-primary);
-  }
-
-  .feed-mobile-dirty-bar .btn-subtle {
-    min-block-size: 26px;
-    padding: 0 9px;
   }
 
   .feed-snap-scroller {
@@ -1600,6 +1588,11 @@
     -webkit-overflow-scrolling: touch;
   }
 
+  .feed-snap-inner {
+    block-size: 100%;
+    will-change: transform;
+  }
+
   .feed-snap-slide {
     block-size: 100%;
     min-block-size: 100%;
@@ -1607,119 +1600,125 @@
     scroll-snap-stop: always;
     display: flex;
     flex-direction: column;
-    padding: 10px 10px 12px;
+    padding: 0;
+    background-color: var(--bg-surface);
   }
 
-  .feed-mobile-card {
+  /* Full-Bleed TradingView Mobile Feed Chart Stage */
+  .mobile-tv-stage {
+    position: relative;
     flex: 1;
     min-block-size: 0;
-    min-inline-size: 0;
+    inline-size: 100%;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 12px 13px 13px;
-    background-color: var(--bg-surface);
-    border: 1px solid var(--border-hairline);
-    border-radius: var(--radius-xl);
-    box-shadow: var(--shadow-soft);
-  }
-
-  .feed-mobile-card.is-explore {
-    border-block-start: 3px solid var(--accent-warm);
-  }
-
-  .feed-mobile-badge-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    min-inline-size: 0;
-  }
-
-  .feed-mobile-badge-left {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-inline-size: 0;
     overflow: hidden;
-    font-size: var(--text-sm);
   }
 
-  .feed-mobile-badge-label {
+  .mobile-tv-stage[data-theme='dark'] {
+    background-color: #131722;
+  }
+
+  .mobile-tv-stage[data-theme='light'] {
+    background-color: #ffffff;
+  }
+
+  .mobile-tv-stage.is-placeholder {
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mobile-tv-canvas-host {
+    flex: 1;
+    inline-size: 100%;
+    block-size: 100%;
+    min-block-size: 0;
+    pointer-events: none;
+  }
+
+  .mobile-tv-corner {
+    position: absolute;
+    inset-block-start: 10px;
+    inset-inline-start: 12px;
+    z-index: 2;
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-inline-size: calc(100% - 124px);
+  }
+
+  .mobile-tv-symbol-line {
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: 0.015em;
+    color: var(--text-secondary);
+    white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .mobile-tv-stage[data-theme='dark'] .mobile-tv-symbol-line {
+    color: #c7d0dd;
+  }
+
+  .mobile-tv-stage[data-theme='light'] .mobile-tv-symbol-line {
+    color: #2f3b4c;
+  }
+
+  .mobile-tv-price-line {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    line-height: 1.25;
     white-space: nowrap;
   }
 
-  .feed-mobile-badge-right {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-shrink: 0;
+  .mobile-tv-price-line.is-bull {
+    color: #089981;
   }
 
-  .feed-mobile-open-btn {
-    min-block-size: 28px;
-    padding: 0 9px;
-    gap: 4px;
+  .mobile-tv-price-line.is-bear {
+    color: #e03e4b;
   }
 
-  .feed-mobile-symbol-row {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 10px;
-    min-inline-size: 0;
+  .mobile-tv-stage[data-theme='dark'] .mobile-tv-price-line.is-bear {
+    color: #f23645;
   }
 
-  .feed-mobile-symbol {
-    font-size: 1.125rem;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    line-height: 1.2;
-    color: var(--text-primary);
-  }
-
-  .feed-mobile-chart-wrap {
-    flex: 1;
-    min-block-size: 260px;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .mini-chart-frame.is-hero {
-    flex: 1;
-    min-block-size: 260px;
-    display: flex;
-    flex-direction: column;
-    padding: 8px 6px;
-  }
-
-  .feed-mobile-insight {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-
-  .feed-mobile-explanation {
-    font-size: var(--text-sm);
+  .mobile-tv-open-btn {
+    position: absolute;
+    inset-block-start: 8px;
+    inset-inline-end: 78px;
+    z-index: 3;
+    display: inline-grid;
+    place-items: center;
+    inline-size: 30px;
+    block-size: 30px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-hairline);
+    background-color: color-mix(in srgb, var(--bg-surface) 84%, transparent);
     color: var(--text-secondary);
-    line-height: 1.4;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
+    backdrop-filter: blur(6px);
+    transition: background-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out);
   }
 
-  .feed-swipe-hint {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    font-size: var(--text-sm);
-    color: var(--text-muted);
-    flex-shrink: 0;
+  .mobile-tv-stage[data-theme='dark'] .mobile-tv-open-btn {
+    background-color: rgba(26, 32, 44, 0.78);
+    border-color: rgba(255, 255, 255, 0.14);
+    color: #b4c0d2;
+  }
+
+  .mobile-tv-open-btn:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
   }
 
   .feed-mobile-actions {
@@ -1727,6 +1726,9 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
     flex-shrink: 0;
+    padding: 10px 12px max(12px, env(safe-area-inset-bottom));
+    background-color: var(--bg-surface);
+    border-block-start: 1px solid var(--border-hairline);
   }
 
   .feed-mobile-action-btn {
@@ -2471,7 +2473,8 @@
     }
 
     .app-shell.is-feed-tab .toast-region {
-      inset-block-end: 86px;
+      inset-block-start: 10px;
+      inset-block-end: auto;
       inset-inline: 12px;
       align-items: center;
     }

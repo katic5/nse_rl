@@ -1,7 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
-  ChevronUp,
   Compass,
   RefreshCw,
   SlidersHorizontal,
@@ -19,6 +18,9 @@ import type {
 import type { ResolvedTheme } from '../lib/theme';
 import { format52wProximity, formatPct, formatPrice, formatScore } from '../lib/format';
 import { MiniCandleChart } from './MiniCandleChart';
+import { MobileFeedChart } from './MobileFeedChart';
+
+const SESSION_NUDGE_KEY = 'niftypulse_feed_swipe_nudge_seen';
 
 interface ForYouViewProps {
   data: ForYouResponse | null;
@@ -88,10 +90,10 @@ export function ForYouView({
   // Mobile vertical snap feed state
   const [tasteSheetOpen, setTasteSheetOpen] = useState(false);
   const [activeSlideIndex, setActiveSlideIndex] = useState(0);
-  const [hasScrolledPastFirst, setHasScrolledPastFirst] = useState(false);
 
   const desktopSentinelRef = useRef<HTMLDivElement | null>(null);
   const mobileScrollerRef = useRef<HTMLDivElement | null>(null);
+  const nudgeTargetRef = useRef<HTMLDivElement | null>(null);
   const tasteDialogRef = useRef<HTMLDialogElement | null>(null);
   const tasteTitleId = useId();
   const scrollRafRef = useRef<number | null>(null);
@@ -217,10 +219,107 @@ export function ForYouView({
     };
   }, []);
 
+  // First-open session swipe-up peek nudge on mobile Feed
+  useEffect(() => {
+    if (!isMobile || visibleItems.length < 2) return;
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+
+    let alreadySeen = false;
+    try {
+      alreadySeen = window.sessionStorage.getItem(SESSION_NUDGE_KEY) === '1';
+    } catch {
+      alreadySeen = false;
+    }
+    if (alreadySeen) return;
+
+    const scroller = mobileScrollerRef.current;
+    const target = nudgeTargetRef.current;
+    if (!scroller || !target) return;
+
+    let cancelled = false;
+    let activeAnim: Animation | null = null;
+    let timerId: number | null = null;
+
+    const markSeen = () => {
+      try {
+        window.sessionStorage.setItem(SESSION_NUDGE_KEY, '1');
+      } catch {
+        // ignore storage restrictions
+      }
+    };
+
+    const stopNudge = (markAsSeen: boolean) => {
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      if (activeAnim) {
+        activeAnim.cancel();
+        activeAnim = null;
+      }
+      delete target.dataset.nudgeActive;
+      if (markAsSeen) markSeen();
+    };
+
+    const onUserInteract = () => stopNudge(true);
+    scroller.addEventListener('touchstart', onUserInteract, { passive: true, once: true });
+    scroller.addEventListener('pointerdown', onUserInteract, { passive: true, once: true });
+    scroller.addEventListener('wheel', onUserInteract, { passive: true, once: true });
+
+    timerId = window.setTimeout(() => {
+      timerId = null;
+      if (cancelled || scroller.scrollTop > 10) return;
+      markSeen();
+      target.dataset.nudgeActive = 'true';
+
+      if (typeof target.animate === 'function') {
+        activeAnim = target.animate(
+          [
+            {
+              transform: 'translateY(0px)',
+              offset: 0,
+              easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            },
+            {
+              transform: 'translateY(-56px)',
+              offset: 0.42,
+              easing: 'linear',
+            },
+            {
+              transform: 'translateY(-56px)',
+              offset: 0.58,
+              easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            },
+            {
+              transform: 'translateY(0px)',
+              offset: 1,
+            },
+          ],
+          { duration: 1020, fill: 'none' },
+        );
+        const clearFlag = () => {
+          activeAnim = null;
+          delete target.dataset.nudgeActive;
+        };
+        activeAnim.onfinish = clearFlag;
+        activeAnim.oncancel = clearFlag;
+      } else {
+        delete target.dataset.nudgeActive;
+      }
+    }, 550);
+
+    return () => {
+      scroller.removeEventListener('touchstart', onUserInteract);
+      scroller.removeEventListener('pointerdown', onUserInteract);
+      scroller.removeEventListener('wheel', onUserInteract);
+      stopNudge(false);
+    };
+  }, [isMobile, visibleItems.length]);
+
   const resetMobileScroll = () => {
     clearAutoAdvance();
     setActiveSlideIndex(0);
-    setHasScrolledPastFirst(false);
     mobileScrollerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
   };
 
@@ -288,9 +387,6 @@ export function ForYouView({
         Math.min(visibleItems.length - 1, Math.round(scroller.scrollTop / slideHeight)),
       );
       setActiveSlideIndex(nextIdx);
-      if (nextIdx > 0) {
-        setHasScrolledPastFirst(true);
-      }
       if (nextIdx >= visibleItems.length - 5 && hasMore && !loadingMore && !loading) {
         onLoadMore();
       }
@@ -355,10 +451,9 @@ export function ForYouView({
   );
 
   // -------------------------------------------------------------------------
-  // Mobile View (<= 768px): Instagram-Style Full-Screen Vertical Snap Feed
+  // Mobile View (<= 768px): Full-Bleed TradingView Vertical Snap Feed
   // -------------------------------------------------------------------------
   if (isMobile) {
-    const activeCluster = profile?.clusters.find((c) => c.id === selectedClusterId) ?? null;
     const displayTotal = selectedClusterId ? visibleItems.length : effectiveTotal;
 
     return (
@@ -392,6 +487,19 @@ export function ForYouView({
           </select>
 
           <div className="feed-mobile-topbar-right">
+            {dirty && (
+              <button
+                type="button"
+                className="btn-subtle feed-mobile-refresh-btn is-active"
+                onClick={handleRefreshClick}
+                disabled={loading}
+                aria-label="Refresh feed order"
+                title="Refresh feed order"
+              >
+                <RefreshCw size={14} aria-hidden="true" />
+              </button>
+            )}
+
             <button
               type="button"
               className={`btn-subtle feed-taste-btn${selectedClusterId ? ' is-active' : ''}`}
@@ -410,39 +518,6 @@ export function ForYouView({
           </div>
         </div>
 
-        {(dirty || activeCluster) && (
-          <div className="feed-mobile-dirty-bar">
-            <span>
-              {activeCluster ? `Style: ${activeCluster.label}` : 'Order updated from your rating'}
-            </span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              {activeCluster && (
-                <button
-                  type="button"
-                  className="btn-subtle"
-                  onClick={() => {
-                    setSelectedClusterId(null);
-                    resetMobileScroll();
-                  }}
-                >
-                  All styles
-                </button>
-              )}
-              {dirty && (
-                <button
-                  type="button"
-                  className="btn-subtle"
-                  onClick={handleRefreshClick}
-                  disabled={loading}
-                >
-                  <RefreshCw size={13} aria-hidden="true" />
-                  <span>Refresh</span>
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
         {error && (
           <div style={{ padding: '10px' }}>
             <div className="error-banner" role="alert">
@@ -456,11 +531,11 @@ export function ForYouView({
 
         {loading && loadedItems.length === 0 ? (
           <div className="feed-snap-scroller" role="progressbar" aria-label="Loading Feed">
-            <div className="feed-snap-slide">
-              <div className="feed-mobile-card">
-                <div className="skeleton-bar" style={{ inlineSize: '58%' }} />
-                <div className="skeleton-chart" style={{ flex: 1, minBlockSize: '260px' }} />
-                <div className="skeleton-bar" style={{ inlineSize: '84%' }} />
+            <div className="feed-snap-inner">
+              <div className="feed-snap-slide">
+                <div className="mobile-tv-stage is-placeholder" data-theme={theme}>
+                  <div className="skeleton-chart" style={{ flex: 1, borderRadius: 0 }} />
+                </div>
                 <div className="feed-mobile-actions">
                   <div className="skeleton-bar" style={{ blockSize: '48px', borderRadius: '14px' }} />
                   <div className="skeleton-bar" style={{ blockSize: '48px', borderRadius: '14px' }} />
@@ -496,124 +571,49 @@ export function ForYouView({
             onScroll={handleMobileScroll}
             aria-label="Ranked setups feed"
           >
-            {visibleItems.map((item, idx) => {
-              const isUp = item.change_pct >= 0;
-              const isExplore = item.recommendation_type === 'explore';
-              const isCold = item.recommendation_type === 'cold_start';
-              const liked = item.current_feedback?.action === 'like';
-              const disliked = item.current_feedback?.action === 'dislike';
-              const busy = pendingFeedbackKey === `${item.symbol}:${item.timeframe}`;
+            <div ref={nudgeTargetRef} className="feed-snap-inner">
+              {visibleItems.map((item, idx) => {
+                const liked = item.current_feedback?.action === 'like';
+                const disliked = item.current_feedback?.action === 'dislike';
+                const busy = pendingFeedbackKey === `${item.symbol}:${item.timeframe}`;
+                const shouldMountChart = Math.abs(idx - safeSlideIdx) <= 1;
+                const isUp = item.change_pct >= 0;
+                const sectorTag = (
+                  item.asset_type === 'index' ? 'INDICES' : item.sector || 'NSE'
+                ).toUpperCase();
 
-              return (
-                <section
-                  key={`${item.symbol}-${item.timeframe}-${item.window_end}`}
-                  className="feed-snap-slide"
-                  aria-label={`${item.symbol} setup ${idx + 1} of ${displayTotal}`}
-                >
-                  <article className={`feed-mobile-card${isExplore ? ' is-explore' : ''}`}>
-                    <div className="feed-mobile-badge-row">
-                      <div className="feed-mobile-badge-left">
-                        {isExplore ? (
-                          <span
-                            className="signal-explore feed-mobile-badge-label"
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                          >
-                            <Compass size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
-                            <span className="feed-mobile-badge-label">
-                              {item.cluster_label ?? 'Exploring setup'}
+                return (
+                  <section
+                    key={`${item.symbol}-${item.timeframe}-${item.window_end}`}
+                    className="feed-snap-slide"
+                    aria-label={`${item.symbol} setup ${idx + 1} of ${displayTotal}`}
+                  >
+                    {shouldMountChart ? (
+                      <MobileFeedChart
+                        symbol={item.symbol}
+                        timeframe={item.timeframe}
+                        sector={item.sector}
+                        assetType={item.asset_type}
+                        lastClose={item.last_close}
+                        changePct={item.change_pct}
+                        candles={item.mini_candles}
+                        indicators={item.mini_indicators}
+                        theme={theme}
+                        onOpenChart={() => onOpenAndFindSimilar(item)}
+                      />
+                    ) : (
+                      <div className="mobile-tv-stage is-placeholder" data-theme={theme}>
+                        <div className="mobile-tv-corner">
+                          <div className="mobile-tv-symbol-line">
+                            <span>
+                              {item.symbol} · {item.timeframe} · {sectorTag}
                             </span>
-                          </span>
-                        ) : isCold ? (
-                          <span className="signal-cold feed-mobile-badge-label">
-                            {item.cluster_label ?? 'Nifty 500 archetype'}
-                          </span>
-                        ) : (
-                          <span className="signal-exploit feed-mobile-badge-label">
-                            {item.cluster_label ?? 'Matches liked style'}
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="feed-mobile-badge-right">
-                        <span className="num text-muted" style={{ fontSize: 'var(--text-sm)', fontWeight: 600 }}>
-                          {formatScore(item.affinity_score)}
-                        </span>
-                        <button
-                          type="button"
-                          className="btn-subtle feed-mobile-open-btn"
-                          title={`Open ${item.symbol} on the main chart`}
-                          onClick={() => onOpenAndFindSimilar(item)}
-                        >
-                          <span>Open</span>
-                          <ArrowUpRight size={13} aria-hidden="true" />
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="feed-mobile-symbol-row">
-                      <button
-                        type="button"
-                        className="setup-open-btn"
-                        title={`Open ${item.symbol} chart`}
-                        onClick={() => onOpenAndFindSimilar(item)}
-                      >
-                        <span className="feed-mobile-symbol">{item.symbol}</span>
-                        <span className="setup-sector">
-                          {item.name} · {item.sector}
-                        </span>
-                      </button>
-
-                      <div className="setup-price-block">
-                        <span className="mono" style={{ fontSize: 'var(--text-body)', fontWeight: 600 }}>
-                          {formatPrice(item.last_close)}
-                        </span>
-                        <span
-                          className={`mono ${isUp ? 'text-bull' : 'text-bear'}`}
-                          style={{ fontSize: 'var(--text-sm)', fontWeight: 500 }}
-                        >
-                          {formatPct(item.change_pct)}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="feed-mobile-chart-wrap">
-                      <button
-                        type="button"
-                        className="mini-chart-frame is-hero"
-                        aria-label={`Open ${item.symbol} interactive chart`}
-                        title={`Tap to open ${item.symbol} on the main chart`}
-                        onClick={() => onOpenAndFindSimilar(item)}
-                      >
-                        <MiniCandleChart
-                          symbol={item.symbol}
-                          candles={item.mini_candles}
-                          indicators={item.mini_indicators}
-                          theme={theme}
-                          fillContainer
-                          showPriceGuides
-                        />
-                      </button>
-                    </div>
-
-                    <div className="feed-mobile-insight">
-                      <p className="feed-mobile-explanation">{item.explanation}</p>
-                      <div className="reason-line">
-                        <span className="num">{format52wProximity(item.near_52w_high_pct)}</span>
-                        {item.reasons
-                          .filter((reason) => !/52w\s+high/i.test(reason))
-                          .slice(0, 2)
-                          .map((reason) => (
-                            <span key={reason} className="reason-item">
-                              · {reason}
-                            </span>
-                          ))}
-                      </div>
-                    </div>
-
-                    {idx === 0 && !hasScrolledPastFirst && visibleItems.length > 1 && (
-                      <div className="feed-swipe-hint" aria-hidden="true">
-                        <ChevronUp size={14} />
-                        <span>Swipe up for next setup</span>
+                          </div>
+                          <div className={`mobile-tv-price-line num ${isUp ? 'is-bull' : 'is-bear'}`}>
+                            <span>{formatPrice(item.last_close)}</span>
+                            <span>({formatPct(item.change_pct)})</span>
+                          </div>
+                        </div>
                       </div>
                     )}
 
@@ -642,18 +642,18 @@ export function ForYouView({
                         <span>{liked ? 'Liked' : 'Like'}</span>
                       </button>
                     </div>
-                  </article>
-                </section>
-              );
-            })}
+                  </section>
+                );
+              })}
 
-            {loadingMore && (
-              <div className="feed-snap-slide" aria-live="polite">
-                <div className="feed-mobile-card" style={{ justifyContent: 'center', alignItems: 'center' }}>
-                  <p className="text-muted">Loading next setups...</p>
+              {loadingMore && (
+                <div className="feed-snap-slide" aria-live="polite">
+                  <div className="mobile-tv-stage is-placeholder" data-theme={theme}>
+                    <p className="text-muted">Loading next setups...</p>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         )}
 
