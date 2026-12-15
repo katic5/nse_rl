@@ -134,8 +134,9 @@ export function App() {
   const [similarError, setSimilarError] = useState<string | null>(null);
   const [similarRefreshNonce, setSimilarRefreshNonce] = useState(0);
 
-  // Feed state (full-universe paginated stocks-only ranking)
+  // Feed state (full-universe paginated stocks-only ranking; defaults to pure candlesticks with 0 indicators)
   const [forYouTimeframe, setForYouTimeframe] = useState<Timeframe>(initialRoute.feedTimeframe);
+  const [feedIndicators, setFeedIndicators] = useState<IndicatorConfig[]>([]);
   const [forYouData, setForYouData] = useState<ForYouResponse | null>(null);
   const [forYouLoading, setForYouLoading] = useState(false);
   const [forYouLoadingMore, setForYouLoadingMore] = useState(false);
@@ -592,6 +593,31 @@ export function App() {
     setActiveIndicators([]);
   }, []);
 
+  const handleToggleFeedIndicatorPreset = useCallback((preset: IndicatorConfig) => {
+    setFeedIndicators((prev) => {
+      const presetId = getCanonicalIndicatorId(preset);
+      const exists = prev.some((i) => getCanonicalIndicatorId(i) === presetId);
+      if (exists) {
+        return prev.filter((i) => getCanonicalIndicatorId(i) !== presetId);
+      }
+      return [...prev, normalizeIndicator(preset, prev.length)];
+    });
+  }, []);
+
+  const handleAddCustomFeedIndicator = useCallback(
+    (indicator: IndicatorConfig) => {
+      const id = getCanonicalIndicatorId(indicator);
+      setFeedIndicators((prev) => {
+        if (prev.some((i) => getCanonicalIndicatorId(i) === id)) {
+          pushToast(`${getIndicatorLabel(indicator)} is already active on Feed`, 'info');
+          return prev;
+        }
+        return [...prev, normalizeIndicator(indicator, prev.length)];
+      });
+    },
+    [pushToast],
+  );
+
   const handleApplyLayout = useCallback(
     (layout: ChartLayout) => {
       setActiveIndicators(layout.indicators.map((ind, idx) => normalizeIndicator(ind, idx)));
@@ -739,9 +765,16 @@ export function App() {
 
   const handleForYouFeedback = useCallback(
     (item: ForYouItem, action: FeedbackAction) => {
-      void submitFeedback(item.symbol, item.timeframe, action, [], item.window_end, true);
+      void submitFeedback(
+        item.symbol,
+        item.timeframe,
+        action,
+        feedIndicators,
+        item.window_end,
+        true,
+      );
     },
-    [submitFeedback],
+    [submitFeedback, feedIndicators],
   );
 
   const handleDeleteSnapshot = useCallback(
@@ -1357,8 +1390,11 @@ export function App() {
             dirty={forYouDirty}
             error={forYouError}
             timeframe={forYouTimeframe}
+            activeIndicators={feedIndicators}
             theme={resolvedTheme}
             onChangeTimeframe={handleFeedTimeframeChange}
+            onToggleIndicatorPreset={handleToggleFeedIndicatorPreset}
+            onAddCustomIndicator={handleAddCustomFeedIndicator}
             onRefresh={() => setForYouRefreshNonce((n) => n + 1)}
             onLoadMore={handleLoadMoreFeed}
             onOpenAndFindSimilar={handleOpenFromForYou}

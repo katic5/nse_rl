@@ -29,7 +29,6 @@ from backend.api.schemas import (
     ForYouMode,
     ForYouRequest,
     ForYouResponse,
-    IndicatorConfig,
     TasteProfile,
     TasteProfileRequest,
     Timeframe,
@@ -47,16 +46,6 @@ def _utc_now_iso() -> str:
 
 def _get_runtime(request: Request) -> MarketRuntime:
     return request.app.state.runtime
-
-
-def _resolve_preview_indicators(
-    snapshots: list[FeedbackSnapshot],
-) -> list[IndicatorConfig]:
-    """Use the most recently liked snapshot's indicators for For You previews if any."""
-    for snap in snapshots:
-        if snap.action == "like" and snap.active_indicators:
-            return _normalize_indicator_configs(snap.active_indicators)
-    return []
 
 
 def _build_feedback_snapshot(
@@ -153,22 +142,15 @@ def _build_for_you_response(
         offset=offset,
     )
 
-    preview_indicators = _resolve_preview_indicators(snapshots)
-
     items: list[ForYouItem] = []
     for raw in result.get("items", []):
         sym = str(raw["symbol"])
         df = runtime.get_ohlcv(sym, timeframe)
-        if df is not None and not df.empty:
-            mini_candles = df_to_candles(df, timeframe=timeframe, tail_bars=FEED_MINI_BARS)
-            mini_indicators = compute_mini_indicators(
-                df,
-                active_indicators=preview_indicators,
-                tail_bars=FEED_MINI_BARS,
-            )
-        else:
-            mini_candles = []
-            mini_indicators = []
+        mini_candles = (
+            df_to_candles(df, timeframe=timeframe, tail_bars=FEED_MINI_BARS)
+            if df is not None and not df.empty
+            else []
+        )
 
         cand_window_end = str(raw["window_end"])
         items.append(
@@ -193,7 +175,7 @@ def _build_for_you_response(
                 change_pct=float(raw["change_pct"]),
                 near_52w_high_pct=float(raw["near_52w_high_pct"]),
                 mini_candles=mini_candles,
-                mini_indicators=mini_indicators,
+                mini_indicators=[],
                 current_feedback=feedback_map.get((sym, timeframe, cand_window_end)),
             )
         )

@@ -455,8 +455,8 @@ def test_feedback_snapshots_and_for_you_updates(client: TestClient) -> None:
     # Exact rated (symbol, timeframe, window_end) snapshots are suppressed
     returned_keys = {(item["symbol"], item["timeframe"], item["window_end"]) for item in fy["items"]}
     assert (liked_sym, "1D", snap["window_end"]) not in returned_keys
-    # Preview indicators inherit from liked snapshot's active indicators
-    assert len(fy["items"][0]["mini_indicators"]) == 2
+    # Feed charts default to pure candlesticks without auto-inheriting liked indicators
+    assert fy["items"][0]["mini_indicators"] == []
 
     # Mode filters: exploit only and explore only
     r_exp = client.get("/api/for-you", params={"timeframe": "1D", "limit": 6, "mode": "exploit"})

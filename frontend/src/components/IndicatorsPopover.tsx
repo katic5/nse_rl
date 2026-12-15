@@ -11,12 +11,18 @@ interface IndicatorsPopoverProps {
   activeIndicators: IndicatorConfig[];
   onTogglePreset: (preset: IndicatorConfig) => void;
   onAddCustom: (indicator: IndicatorConfig) => void;
+  subtitle?: string;
+  compact?: boolean;
+  onTriggerClick?: () => void;
 }
 
 export function IndicatorsPopover({
   activeIndicators,
   onTogglePreset,
   onAddCustom,
+  subtitle = 'Updates similarity weights',
+  compact = false,
+  onTriggerClick,
 }: IndicatorsPopoverProps) {
   const popoverId = useId();
   const typeSelectId = useId();
@@ -53,15 +59,28 @@ export function IndicatorsPopover({
     <>
       <button
         type="button"
-        className={`btn-subtle${activeIndicators.length > 0 ? ' is-active' : ''}`}
+        className={`btn-subtle${compact ? ' feed-ind-btn' : ''}${activeIndicators.length > 0 ? ' is-active' : ''}`}
         style={{ anchorName } as React.CSSProperties}
         popoverTarget={popoverId}
+        data-indicators-trigger="true"
+        aria-label={
+          activeIndicators.length > 0
+            ? `Indicators (${activeIndicators.length} active)`
+            : 'Indicators'
+        }
         title="Add or remove technical indicators and customize periods"
+        onClick={onTriggerClick}
       >
-        <SlidersHorizontal size={15} aria-hidden="true" />
-        <span className="num">
-          Indicators{activeIndicators.length > 0 ? ` (${activeIndicators.length})` : ''}
-        </span>
+        <SlidersHorizontal size={compact ? 14 : 15} aria-hidden="true" />
+        {compact ? (
+          activeIndicators.length > 0 && (
+            <span className="num feed-ind-count">{activeIndicators.length}</span>
+          )
+        ) : (
+          <span className="num">
+            Indicators{activeIndicators.length > 0 ? ` (${activeIndicators.length})` : ''}
+          </span>
+        )}
       </button>
 
       <div
@@ -73,7 +92,7 @@ export function IndicatorsPopover({
         <div className="popover-header">
           <h2 className="popover-title">Technical indicators</h2>
           <span className="text-muted" style={{ fontSize: 'var(--text-sm)' }}>
-            Updates similarity weights
+            {subtitle}
           </span>
         </div>
 

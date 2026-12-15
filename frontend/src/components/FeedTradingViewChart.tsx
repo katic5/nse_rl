@@ -4,22 +4,24 @@ import {
   CandlestickSeries,
   ColorType,
   CrosshairMode,
+  HistogramSeries,
   LineSeries,
   LineStyle,
   createChart,
   type BaselineData,
   type CandlestickData,
+  type HistogramData,
   type IChartApi,
-  type ISeriesApi,
   type LineData,
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { Maximize2, ThumbsUp } from 'lucide-react';
 import { api } from '../api/client';
-import type { AssetType, CandleBar, MiniIndicatorSeries, Timeframe } from '../types/api';
+import type { AssetType, CandleBar, IndicatorConfig, Timeframe } from '../types/api';
 import type { ResolvedTheme } from '../lib/theme';
 import { formatPct, formatPrice } from '../lib/format';
+import { getIndicatorColor } from '../lib/indicators';
 
 export interface FeedTradingViewChartProps {
   variant: 'mobile' | 'desktop';
@@ -30,7 +32,7 @@ export interface FeedTradingViewChartProps {
   lastClose: number;
   changePct: number;
   candles: CandleBar[];
-  indicators: MiniIndicatorSeries[];
+  activeIndicators?: IndicatorConfig[];
   theme: ResolvedTheme;
   onOpenChart?: () => void;
   onDoubleTapLike?: () => void;
@@ -47,12 +49,18 @@ const FEED_TV_PALETTE = {
     crosshairLabel: '#293244',
     bull: '#089981',
     bear: '#f23645',
-    fastMa: '#2962ff',
-    slowMa: '#ab47bc',
-    rsiLine: '#8465d8',
-    rsiBandFill: 'rgba(132, 101, 216, 0.11)',
+    bbMid: 'rgba(139, 149, 167, 0.55)',
+    volUp: 'rgba(8, 153, 129, 0.28)',
+    volDown: 'rgba(242, 54, 69, 0.26)',
+    volMa: 'rgba(148, 163, 184, 0.55)',
+    rsiBandFill: 'rgba(207, 149, 69, 0.09)',
     rsiGuide: 'rgba(148, 163, 184, 0.34)',
     rsiMidGuide: 'rgba(148, 163, 184, 0.2)',
+    rsi80Guide: 'rgba(242, 54, 69, 0.42)',
+    macdSignal: '#cf9545',
+    macdPos: 'rgba(8, 153, 129, 0.52)',
+    macdNeg: 'rgba(242, 54, 69, 0.48)',
+    macdZero: 'rgba(148, 163, 184, 0.26)',
   },
   light: {
     bg: '#ffffff',
@@ -64,15 +72,24 @@ const FEED_TV_PALETTE = {
     crosshairLabel: '#3b4c61',
     bull: '#089981',
     bear: '#e03e4b',
-    fastMa: '#2962ff',
-    slowMa: '#9c27b0',
-    rsiLine: '#6d4aff',
-    rsiBandFill: 'rgba(109, 74, 255, 0.075)',
+    bbMid: 'rgba(92, 106, 125, 0.55)',
+    volUp: 'rgba(8, 153, 129, 0.24)',
+    volDown: 'rgba(224, 62, 75, 0.22)',
+    volMa: 'rgba(92, 106, 125, 0.52)',
+    rsiBandFill: 'rgba(207, 149, 69, 0.08)',
     rsiGuide: 'rgba(92, 106, 125, 0.3)',
     rsiMidGuide: 'rgba(92, 106, 125, 0.18)',
+    rsi80Guide: 'rgba(224, 62, 75, 0.38)',
+    macdSignal: '#c4832c',
+    macdPos: 'rgba(8, 153, 129, 0.46)',
+    macdNeg: 'rgba(224, 62, 75, 0.42)',
+    macdZero: 'rgba(92, 106, 125, 0.24)',
   },
 } as const;
 
+type FeedPalette = (typeof FEED_TV_PALETTE)[ResolvedTheme];
+
+const EMPTY_INDICATORS: IndicatorConfig[] = [];
 const MOBILE_HISTORY_BARS = 180;
 const MOBILE_DEFAULT_VISIBLE_BARS = 45;
 const DESKTOP_DEFAULT_VISIBLE_BARS = 65;
@@ -99,123 +116,196 @@ function sortAndDedupeCandles(bars: CandleBar[]): CandleBar[] {
     .map(([, bar]) => bar);
 }
 
-function computeSmoothEma(candles: CandleBar[], period: number, seedWindow: number): LineData<Time>[] {
-  const n = candles.length;
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+function computeSmaSeries(bars: CandleBar[], period: number): LineData<Time>[] {
+  const n = bars.length;
+  const p = Math.max(2, Math.round(period));
   if (n === 0) return [];
-  const seedLen = Math.max(1, Math.min(seedWindow, n));
-  let seedSum = 0;
-  for (let i = 0; i < seedLen; i += 1) seedSum += candles[i].close;
-  let ema = seedSum / seedLen;
-  const alpha = 2 / (period + 1);
+  const progressiveFallback = n < p;
   const out: LineData<Time>[] = [];
+  let sum = 0;
   for (let i = 0; i < n; i += 1) {
-    if (i > 0) ema = alpha * candles[i].close + (1 - alpha) * ema;
-    out.push({ time: toChartTime(candles[i].time), value: Math.round(ema * 100) / 100 });
+    sum += bars[i].close;
+    if (i >= p) sum -= bars[i - p].close;
+    if (i >= p - 1) {
+      out.push({ time: toChartTime(bars[i].time), value: round2(sum / p) });
+    } else if (progressiveFallback) {
+      out.push({ time: toChartTime(bars[i].time), value: round2(sum / (i + 1)) });
+    }
   }
   return out;
 }
 
-function computeWilderRsi(candles: CandleBar[], period = 14): LineData<Time>[] {
-  const n = candles.length;
-  if (n < 2) return [];
-  const alpha = 1 / period;
-
-  const seedLen = Math.min(period, n - 1);
-  let seedGains = 0;
-  let seedLosses = 0;
-  for (let i = 1; i <= seedLen; i += 1) {
-    const diff = candles[i].close - candles[i - 1].close;
-    if (diff > 0) seedGains += diff;
-    else if (diff < 0) seedLosses += -diff;
+function computeEmaSeries(bars: CandleBar[], period: number): LineData<Time>[] {
+  const n = bars.length;
+  const p = Math.max(2, Math.round(period));
+  if (n === 0) return [];
+  const alpha = 2 / (p + 1);
+  const oneMinus = 1 - alpha;
+  const progressiveFallback = n < p;
+  let ema = bars[0].close;
+  const out: LineData<Time>[] = [];
+  if (progressiveFallback) {
+    out.push({ time: toChartTime(bars[0].time), value: round2(ema) });
   }
-  let avgGain = seedGains / seedLen;
-  let avgLoss = seedLosses / seedLen;
+  for (let i = 1; i < n; i += 1) {
+    ema = alpha * bars[i].close + oneMinus * ema;
+    if (i >= p - 1 || progressiveFallback) {
+      out.push({ time: toChartTime(bars[i].time), value: round2(ema) });
+    }
+  }
+  return out;
+}
+
+function computeBollingerSeries(
+  bars: CandleBar[],
+  period: number,
+  stdDev: number,
+): { upper: LineData<Time>[]; middle: LineData<Time>[]; lower: LineData<Time>[] } {
+  const n = bars.length;
+  const p = Math.max(2, Math.min(Math.round(period), Math.max(2, n)));
+  const upper: LineData<Time>[] = [];
+  const middle: LineData<Time>[] = [];
+  const lower: LineData<Time>[] = [];
+  if (n < 2) return { upper, middle, lower };
+
+  for (let i = p - 1; i < n; i += 1) {
+    let sum = 0;
+    for (let j = i - p + 1; j <= i; j += 1) sum += bars[j].close;
+    const mid = sum / p;
+    let varSum = 0;
+    for (let j = i - p + 1; j <= i; j += 1) {
+      const d = bars[j].close - mid;
+      varSum += d * d;
+    }
+    const sd = Math.sqrt(varSum / p);
+    const t = toChartTime(bars[i].time);
+    upper.push({ time: t, value: round2(mid + stdDev * sd) });
+    middle.push({ time: t, value: round2(mid) });
+    lower.push({ time: t, value: round2(mid - stdDev * sd) });
+  }
+  return { upper, middle, lower };
+}
+
+function computeVolumeSeries(
+  bars: CandleBar[],
+  maPeriod: number,
+  palette: FeedPalette,
+): { hist: HistogramData<Time>[]; ma: LineData<Time>[] } {
+  const p = Math.max(2, Math.round(maPeriod));
+  const hist: HistogramData<Time>[] = [];
+  const ma: LineData<Time>[] = [];
+  let sum = 0;
+  for (let i = 0; i < bars.length; i += 1) {
+    const bar = bars[i];
+    const vol = Number.isFinite(bar.volume) ? Math.max(0, bar.volume) : 0;
+    const t = toChartTime(bar.time);
+    hist.push({
+      time: t,
+      value: vol,
+      color: bar.close >= bar.open ? palette.volUp : palette.volDown,
+    });
+    sum += vol;
+    if (i >= p) {
+      const prevVol = bars[i - p].volume;
+      sum -= Number.isFinite(prevVol) ? Math.max(0, prevVol) : 0;
+    }
+    const denom = Math.min(i + 1, p);
+    ma.push({ time: t, value: Math.round(sum / denom) });
+  }
+  return { hist, ma };
+}
+
+function computeRsiSeries(bars: CandleBar[], period = 14): LineData<Time>[] {
+  const n = bars.length;
+  const p = Math.max(2, Math.round(period));
+  if (n < 2) return [];
+  const alpha = 1 / p;
+  const oneMinus = 1 - alpha;
+  const progressiveFallback = n <= p;
+
+  let avgGain = Math.max(0, bars[1].close - bars[0].close);
+  let avgLoss = Math.max(0, bars[0].close - bars[1].close);
 
   const toRsi = (g: number, l: number): number => {
     if (g <= 1e-9 && l <= 1e-9) return 50;
-    if (l <= 1e-9) return 85;
-    const raw = 100 - 100 / (1 + g / l);
-    return Math.round(Math.max(5, Math.min(95, raw)) * 100) / 100;
+    if (l <= 1e-9) return 100;
+    return round2(Math.max(0, Math.min(100, 100 - 100 / (1 + g / l))));
   };
 
-  const out: LineData<Time>[] = [
-    { time: toChartTime(candles[0].time), value: toRsi(avgGain, avgLoss) },
-  ];
-  for (let i = 1; i < n; i += 1) {
-    const diff = candles[i].close - candles[i - 1].close;
-    const gain = diff > 0 ? diff : 0;
-    const loss = diff < 0 ? -diff : 0;
-    avgGain = alpha * gain + (1 - alpha) * avgGain;
-    avgLoss = alpha * loss + (1 - alpha) * avgLoss;
-    out.push({
-      time: toChartTime(candles[i].time),
-      value: toRsi(avgGain, avgLoss),
-    });
+  const out: LineData<Time>[] = [];
+  if (progressiveFallback) {
+    out.push({ time: toChartTime(bars[1].time), value: toRsi(avgGain, avgLoss) });
+  }
+  for (let i = 2; i < n; i += 1) {
+    const delta = bars[i].close - bars[i - 1].close;
+    const gain = delta > 0 ? delta : 0;
+    const loss = delta < 0 ? -delta : 0;
+    avgGain = alpha * gain + oneMinus * avgGain;
+    avgLoss = alpha * loss + oneMinus * avgLoss;
+    if (i >= p || progressiveFallback) {
+      out.push({ time: toChartTime(bars[i].time), value: toRsi(avgGain, avgLoss) });
+    }
   }
   return out;
 }
 
-function buildOverlayLines(
+function computeMacdSeries(
   bars: CandleBar[],
-  indicators: MiniIndicatorSeries[],
-  palette: (typeof FEED_TV_PALETTE)[ResolvedTheme],
-): Array<{ color: string; data: LineData<Time>[] }> {
-  const overlayLines: Array<{ color: string; data: LineData<Time>[] }> = [];
-  for (const ind of indicators) {
-    if (ind.type !== 'sma' && ind.type !== 'ema') continue;
-    const vals = ind.values;
-    if (!vals || vals.length === 0) continue;
-    const offset = Math.max(0, bars.length - vals.length);
-    const pts: LineData<Time>[] = [];
-    for (let i = 0; i < vals.length; i += 1) {
-      const v = vals[i];
-      const bar = bars[offset + i];
-      if (v !== null && v !== undefined && Number.isFinite(v) && bar) {
-        pts.push({ time: toChartTime(bar.time), value: v });
+  fast: number,
+  slow: number,
+  signal: number,
+  palette: FeedPalette,
+): { macd: LineData<Time>[]; signal: LineData<Time>[]; hist: HistogramData<Time>[] } {
+  const n = bars.length;
+  const fP = Math.max(2, Math.round(fast));
+  const sP = Math.max(fP + 1, Math.round(slow));
+  const sigP = Math.max(2, Math.round(signal));
+  const macd: LineData<Time>[] = [];
+  const sig: LineData<Time>[] = [];
+  const hist: HistogramData<Time>[] = [];
+  if (n < 2) return { macd, signal: sig, hist };
+
+  const aFast = 2 / (fP + 1);
+  const aSlow = 2 / (sP + 1);
+  const aSig = 2 / (sigP + 1);
+  const progressiveFallback = n < sP + sigP;
+
+  let emaF = bars[0].close;
+  let emaS = bars[0].close;
+  let sigVal = 0;
+  let sigCount = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    if (i > 0) {
+      emaF = aFast * bars[i].close + (1 - aFast) * emaF;
+      emaS = aSlow * bars[i].close + (1 - aSlow) * emaS;
+    }
+    if (i >= sP - 1 || progressiveFallback) {
+      const m = emaF - emaS;
+      const t = toChartTime(bars[i].time);
+      macd.push({ time: t, value: round2(m) });
+      if (sigCount === 0) {
+        sigVal = m;
+      } else {
+        sigVal = aSig * m + (1 - aSig) * sigVal;
+      }
+      sigCount += 1;
+      if (sigCount >= sigP || progressiveFallback) {
+        const h = m - sigVal;
+        sig.push({ time: t, value: round2(sigVal) });
+        hist.push({
+          time: t,
+          value: round2(h),
+          color: h >= 0 ? palette.macdPos : palette.macdNeg,
+        });
       }
     }
-    if (pts.length >= 2) {
-      overlayLines.push({
-        color:
-          overlayLines.length === 0
-            ? palette.fastMa
-            : overlayLines.length === 1
-              ? palette.slowMa
-              : (ind.color ?? palette.fastMa),
-        data: pts,
-      });
-    }
   }
-
-  if (overlayLines.length < 2) {
-    overlayLines.length = 0;
-    overlayLines.push(
-      { color: palette.fastMa, data: computeSmoothEma(bars, 20, 3) },
-      { color: palette.slowMa, data: computeSmoothEma(bars, 50, 12) },
-    );
-  }
-  return overlayLines.slice(0, 3);
-}
-
-function buildRsiData(
-  bars: CandleBar[],
-  indicators: MiniIndicatorSeries[],
-  alwaysCompute: boolean,
-): LineData<Time>[] {
-  const rsiInd = indicators.find((ind) => ind.type === 'rsi');
-  if (rsiInd && rsiInd.values.length > 0 && bars.length <= rsiInd.values.length + 2) {
-    const out: LineData<Time>[] = [];
-    const offset = Math.max(0, bars.length - rsiInd.values.length);
-    for (let i = 0; i < rsiInd.values.length; i += 1) {
-      const v = rsiInd.values[i];
-      const bar = bars[offset + i];
-      if (v !== null && v !== undefined && Number.isFinite(v) && bar) {
-        out.push({ time: toChartTime(bar.time), value: v });
-      }
-    }
-    if (out.length >= 2) return out;
-  }
-  return alwaysCompute ? computeWilderRsi(bars, 14) : [];
+  return { macd, signal: sig, hist };
 }
 
 function frameLatestWindow(chart: IChartApi, totalBars: number, isMobile: boolean): void {
@@ -235,7 +325,7 @@ export function FeedTradingViewChart({
   lastClose,
   changePct,
   candles,
-  indicators,
+  activeIndicators = EMPTY_INDICATORS,
   theme,
   onOpenChart,
   onDoubleTapLike,
@@ -247,6 +337,17 @@ export function FeedTradingViewChart({
   const [likePulseVisible, setLikePulseVisible] = useState(false);
   const palette = FEED_TV_PALETTE[theme];
   const isMobileVariant = variant === 'mobile';
+
+  const visibleIndicators = useMemo(
+    () => activeIndicators.filter((ind) => ind.visible !== false),
+    [activeIndicators],
+  );
+  const expectedPaneCount = useMemo(() => {
+    let panes = 1;
+    if (visibleIndicators.some((ind) => ind.type === 'rsi')) panes += 1;
+    if (visibleIndicators.some((ind) => ind.type === 'macd')) panes += 1;
+    return panes;
+  }, [visibleIndicators]);
 
   useEffect(() => {
     onDoubleTapLikeRef.current = onDoubleTapLike;
@@ -356,7 +457,7 @@ export function FeedTradingViewChart({
 
     chartRef.current = chart;
 
-    // Pane 0: Main Candlesticks
+    // Pane 0: Pure Candlesticks (always rendered)
     const candleSeries = chart.addSeries(
       CandlestickSeries,
       {
@@ -385,36 +486,122 @@ export function FeedTradingViewChart({
     };
     setCandleSeriesData(activeBars);
 
-    // Pane 0: Moving Average Overlays
-    const initialOverlays = buildOverlayLines(activeBars, indicators, palette);
-    const maSeriesList: Array<ISeriesApi<'Line'>> = [];
-    for (const overlay of initialOverlays) {
-      const series = chart.addSeries(
-        LineSeries,
+    // Optional explicitly enabled indicators ONLY (0 overlays & 0 sub-panes by default)
+    const indicatorUpdaters: Array<(bars: CandleBar[]) => void> = [];
+
+    // 1. Price overlays (SMA, EMA, Bollinger Bands) on Pane 0
+    visibleIndicators.forEach((ind, idx) => {
+      const color = getIndicatorColor(ind, idx);
+      if (ind.type === 'sma' || ind.type === 'ema') {
+        const period = Math.max(2, Math.round(Number(ind.params.period ?? 20)));
+        const series = chart.addSeries(
+          LineSeries,
+          {
+            color,
+            lineWidth: isMobileVariant ? 2 : 1,
+            priceLineVisible: false,
+            lastValueVisible: isMobileVariant,
+            crosshairMarkerVisible: true,
+          },
+          0,
+        );
+        indicatorUpdaters.push((bars) => {
+          const data =
+            ind.type === 'sma' ? computeSmaSeries(bars, period) : computeEmaSeries(bars, period);
+          series.setData(data);
+        });
+      } else if (ind.type === 'bb') {
+        const period = Math.max(2, Math.round(Number(ind.params.period ?? 20)));
+        const std = Number(ind.params.std ?? 2);
+        const upperSeries = chart.addSeries(
+          LineSeries,
+          {
+            color,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+          },
+          0,
+        );
+        const midSeries = chart.addSeries(
+          LineSeries,
+          {
+            color: palette.bbMid,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+          },
+          0,
+        );
+        const lowerSeries = chart.addSeries(
+          LineSeries,
+          {
+            color,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+          },
+          0,
+        );
+        indicatorUpdaters.push((bars) => {
+          const bb = computeBollingerSeries(bars, period, Number.isFinite(std) ? std : 2);
+          upperSeries.setData(bb.upper);
+          midSeries.setData(bb.middle);
+          lowerSeries.setData(bb.lower);
+        });
+      }
+    });
+
+    // 2. Volume overlay on Pane 0 (only when explicitly enabled)
+    const volumeInd = visibleIndicators.find((ind) => ind.type === 'volume');
+    if (volumeInd) {
+      const maPeriod = Math.max(2, Math.round(Number(volumeInd.params.ma_period ?? 20)));
+      const volHist = chart.addSeries(
+        HistogramSeries,
         {
-          color: overlay.color,
-          lineWidth: isMobileVariant ? 2 : 1,
+          priceFormat: { type: 'volume' },
+          priceScaleId: 'volume',
           priceLineVisible: false,
-          lastValueVisible: isMobileVariant,
-          crosshairMarkerVisible: true,
+          lastValueVisible: false,
         },
         0,
       );
-      series.setData(overlay.data);
-      maSeriesList.push(series);
+      chart.priceScale('volume', 0).applyOptions({
+        scaleMargins: { top: 0.8, bottom: 0 },
+      });
+      const volMaSeries = chart.addSeries(
+        LineSeries,
+        {
+          color: palette.volMa,
+          lineWidth: 1,
+          priceScaleId: 'volume',
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        },
+        0,
+      );
+      indicatorUpdaters.push((bars) => {
+        const vol = computeVolumeSeries(bars, maPeriod, palette);
+        volHist.setData(vol.hist);
+        volMaSeries.setData(vol.ma);
+      });
     }
 
-    // Pane 1: Synced RSI(14) — always on Mobile; on Desktop when indicators include RSI
-    const initialRsi = buildRsiData(activeBars, indicators, isMobileVariant);
-    let rsiBandSeries: ISeriesApi<'Baseline'> | null = null;
-    let rsiLineSeries: ISeriesApi<'Line'> | null = null;
+    // 3. Lower synced panes (created ONLY when RSI or MACD is explicitly enabled)
+    let nextPane = 1;
+    const rsiIndicators = visibleIndicators.filter((ind) => ind.type === 'rsi');
+    if (rsiIndicators.length > 0) {
+      const rsiPaneIndex = nextPane;
+      nextPane += 1;
 
-    if (initialRsi.length >= 2) {
-      const bandData: BaselineData<Time>[] = activeBars.map((bar) => ({
-        time: toChartTime(bar.time),
-        value: 70,
-      }));
-      rsiBandSeries = chart.addSeries(
+      const rsiBandSeries = chart.addSeries(
         BaselineSeries,
         {
           baseValue: { type: 'price', price: 30 },
@@ -433,58 +620,158 @@ export function FeedTradingViewChart({
             priceRange: { minValue: 16, maxValue: 86 },
           }),
         },
-        1,
+        rsiPaneIndex,
       );
-      rsiBandSeries.setData(bandData);
-
-      rsiLineSeries = chart.addSeries(
-        LineSeries,
-        {
-          color: palette.rsiLine,
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-          crosshairMarkerVisible: true,
-          autoscaleInfoProvider: () => ({
-            priceRange: { minValue: 16, maxValue: 86 },
-          }),
-        },
-        1,
-      );
-      rsiLineSeries.setData(initialRsi);
-
-      rsiLineSeries.createPriceLine({
-        price: 50,
-        color: palette.rsiMidGuide,
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: false,
-        title: '',
-      });
-      rsiLineSeries.createPriceLine({
-        price: 30,
-        color: palette.rsiGuide,
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: false,
-        title: '',
+      indicatorUpdaters.push((bars) => {
+        const bandData: BaselineData<Time>[] = bars.map((bar) => ({
+          time: toChartTime(bar.time),
+          value: 70,
+        }));
+        rsiBandSeries.setData(bandData);
       });
 
-      chart.priceScale('right', 1).applyOptions({
+      let guidesAdded = false;
+      rsiIndicators.forEach((rsiInd, idx) => {
+        const period = Math.max(2, Math.round(Number(rsiInd.params.period ?? 14)));
+        const rsiLineSeries = chart.addSeries(
+          LineSeries,
+          {
+            color: getIndicatorColor(rsiInd, idx),
+            lineWidth: isMobileVariant ? 2 : 1,
+            priceLineVisible: false,
+            lastValueVisible: isMobileVariant,
+            crosshairMarkerVisible: true,
+            autoscaleInfoProvider: () => ({
+              priceRange: { minValue: 16, maxValue: 86 },
+            }),
+          },
+          rsiPaneIndex,
+        );
+        if (!guidesAdded) {
+          guidesAdded = true;
+          rsiLineSeries.createPriceLine({
+            price: 80,
+            color: palette.rsi80Guide,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: false,
+            title: '',
+          });
+          rsiLineSeries.createPriceLine({
+            price: 50,
+            color: palette.rsiMidGuide,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: false,
+            title: '',
+          });
+          rsiLineSeries.createPriceLine({
+            price: 30,
+            color: palette.rsiGuide,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: false,
+            title: '',
+          });
+        }
+        indicatorUpdaters.push((bars) => {
+          rsiLineSeries.setData(computeRsiSeries(bars, period));
+        });
+      });
+
+      chart.priceScale('right', rsiPaneIndex).applyOptions({
         borderVisible: true,
         borderColor: palette.border,
         scaleMargins: { top: 0.08, bottom: 0.08 },
       });
     }
 
+    const macdIndicators = visibleIndicators.filter((ind) => ind.type === 'macd');
+    if (macdIndicators.length > 0) {
+      const macdPaneIndex = nextPane;
+      nextPane += 1;
+
+      macdIndicators.forEach((macdInd, idx) => {
+        const fast = Math.max(2, Math.round(Number(macdInd.params.fast ?? 12)));
+        const slow = Math.max(fast + 1, Math.round(Number(macdInd.params.slow ?? 26)));
+        const sig = Math.max(2, Math.round(Number(macdInd.params.signal ?? 9)));
+
+        const histSeries = chart.addSeries(
+          HistogramSeries,
+          {
+            priceLineVisible: false,
+            lastValueVisible: false,
+          },
+          macdPaneIndex,
+        );
+        const macdLine = chart.addSeries(
+          LineSeries,
+          {
+            color: getIndicatorColor(macdInd, idx),
+            lineWidth: isMobileVariant ? 2 : 1,
+            priceLineVisible: false,
+            lastValueVisible: isMobileVariant,
+            crosshairMarkerVisible: true,
+          },
+          macdPaneIndex,
+        );
+        const sigLine = chart.addSeries(
+          LineSeries,
+          {
+            color: palette.macdSignal,
+            lineWidth: 1,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+          },
+          macdPaneIndex,
+        );
+        if (idx === 0) {
+          macdLine.createPriceLine({
+            price: 0,
+            color: palette.macdZero,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: false,
+            title: '',
+          });
+        }
+        indicatorUpdaters.push((bars) => {
+          const data = computeMacdSeries(bars, fast, slow, sig, palette);
+          histSeries.setData(data.hist);
+          macdLine.setData(data.macd);
+          sigLine.setData(data.signal);
+        });
+      });
+
+      chart.priceScale('right', macdPaneIndex).applyOptions({
+        borderVisible: true,
+        borderColor: palette.border,
+        scaleMargins: { top: 0.12, bottom: 0.12 },
+      });
+    }
+
+    const applyIndicatorData = (bars: CandleBar[]) => {
+      for (const update of indicatorUpdaters) {
+        update(bars);
+      }
+    };
+    applyIndicatorData(activeBars);
+
     const panes = chart.panes();
-    if (panes.length >= 2) {
-      panes[0].setStretchFactor(0.75);
-      panes[1].setStretchFactor(0.25);
+    if (panes.length === 2) {
+      panes[0].setStretchFactor(isMobileVariant ? 0.74 : 0.68);
+      panes[1].setStretchFactor(isMobileVariant ? 0.26 : 0.32);
+    } else if (panes.length >= 3) {
+      panes[0].setStretchFactor(0.56);
+      panes[1].setStretchFactor(0.22);
+      panes[2].setStretchFactor(0.22);
     }
 
     let currentBarCount = activeBars.length;
     host.dataset.barCount = String(currentBarCount);
+    host.dataset.indicatorCount = String(visibleIndicators.length);
+    host.dataset.paneCount = String(panes.length);
     frameLatestWindow(chart, currentBarCount, isMobileVariant);
 
     // Expose lightweight debug telemetry on DOM host for QA checks without altering UI
@@ -694,19 +981,7 @@ export function FeedTradingViewChart({
           host.dataset.barCount = String(currentBarCount);
 
           setCandleSeriesData(extended);
-          const nextOverlays = buildOverlayLines(extended, [], palette);
-          for (let i = 0; i < maSeriesList.length && i < nextOverlays.length; i += 1) {
-            maSeriesList[i].setData(nextOverlays[i].data);
-          }
-          if (rsiBandSeries && rsiLineSeries) {
-            const nextRsi = computeWilderRsi(extended, 14);
-            if (nextRsi.length >= 2) {
-              rsiBandSeries.setData(
-                extended.map((bar) => ({ time: toChartTime(bar.time), value: 70 })),
-              );
-              rsiLineSeries.setData(nextRsi);
-            }
-          }
+          applyIndicatorData(extended);
 
           if (userInteracted && prevRange) {
             chart.timeScale().setVisibleLogicalRange({
@@ -754,7 +1029,7 @@ export function FeedTradingViewChart({
       chart.remove();
       chartRef.current = null;
     };
-  }, [sortedCandles, indicators, palette, symbol, timeframe, isMobileVariant]);
+  }, [sortedCandles, visibleIndicators, palette, symbol, timeframe, isMobileVariant]);
 
   if (!isMobileVariant) {
     return (
@@ -762,6 +1037,8 @@ export function FeedTradingViewChart({
         <div
           ref={hostRef}
           className="desktop-tv-canvas-host"
+          data-indicator-count={visibleIndicators.length}
+          data-pane-count={expectedPaneCount}
           aria-label={`${symbol} ${timeframe} interactive candlestick chart`}
         />
       </div>
@@ -803,6 +1080,8 @@ export function FeedTradingViewChart({
       <div
         ref={hostRef}
         className="mobile-tv-canvas-host"
+        data-indicator-count={visibleIndicators.length}
+        data-pane-count={expectedPaneCount}
         aria-label={`${symbol} ${timeframe} interactive candlestick chart`}
       />
 
@@ -824,7 +1103,7 @@ interface DesktopFeedChartSlotProps {
   lastClose: number;
   changePct: number;
   candles: CandleBar[];
-  indicators: MiniIndicatorSeries[];
+  activeIndicators?: IndicatorConfig[];
   theme: ResolvedTheme;
 }
 
@@ -837,7 +1116,7 @@ export function DesktopFeedChartSlot({
   lastClose,
   changePct,
   candles,
-  indicators,
+  activeIndicators = EMPTY_INDICATORS,
   theme,
 }: DesktopFeedChartSlotProps) {
   const slotRef = useRef<HTMLDivElement | null>(null);
@@ -873,7 +1152,7 @@ export function DesktopFeedChartSlot({
           lastClose={lastClose}
           changePct={changePct}
           candles={candles}
-          indicators={indicators}
+          activeIndicators={activeIndicators}
           theme={theme}
         />
       ) : (

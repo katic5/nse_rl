@@ -1064,6 +1064,22 @@
     }
   }
 
+  @media (max-width: 768px) {
+    [popover].toolbar-popover {
+      inline-size: calc(100vw - 24px);
+      max-inline-size: 392px;
+    }
+
+    @supports (top: anchor(bottom)) {
+      [popover].toolbar-popover {
+        position-area: none;
+        inset: auto 12px auto 12px;
+        top: calc(anchor(bottom) + 8px);
+        margin: 0 auto;
+      }
+    }
+  }
+
   .popover-header {
     display: flex;
     align-items: center;
@@ -1641,8 +1657,21 @@
   .feed-mobile-topbar-right {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     flex-shrink: 0;
+  }
+
+  .feed-ind-btn {
+    min-block-size: 32px;
+    min-inline-size: 32px;
+    padding: 0 8px;
+    gap: 4px;
+  }
+
+  .feed-ind-count {
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
   }
 
   .feed-taste-btn {

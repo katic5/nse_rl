@@ -12,7 +12,6 @@ import type {
   TasteProfile,
   Timeframe,
 } from '../types/api';
-import { normalizeIndicator } from '../lib/indicators';
 import {
   EPS,
   FACTOR_KEYS,
@@ -907,14 +906,9 @@ function explainRecommendation(
   return { explanation, reasons: reasons.slice(0, 4) };
 }
 
-function resolvePreviewIndicators(snapshots: FeedbackSnapshot[]): IndicatorConfig[] {
-  for (const snap of snapshots) {
-    if (snap.action === 'like' && snap.active_indicators.length > 0) {
-      return snap.active_indicators
-        .filter((i) => i.visible !== false)
-        .map((i, idx) => normalizeIndicator(i, idx));
-    }
-  }
+function resolvePreviewIndicators(_snapshots: FeedbackSnapshot[]): IndicatorConfig[] {
+  // Feed charts always default to pure candlesticks; never auto-inherit indicators from past Chart likes.
+  void _snapshots;
   return [];
 }
 

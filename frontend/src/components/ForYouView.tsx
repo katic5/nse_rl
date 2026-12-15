@@ -4,7 +4,6 @@ import {
   ChevronsUp,
   Compass,
   RefreshCw,
-  SlidersHorizontal,
   ThumbsDown,
   ThumbsUp,
   X,
@@ -13,11 +12,13 @@ import type {
   FeedbackAction,
   ForYouItem,
   ForYouResponse,
+  IndicatorConfig,
   Timeframe,
 } from '../types/api';
 import type { ResolvedTheme } from '../lib/theme';
 import { format52wProximity, formatPct, formatPrice, formatScore } from '../lib/format';
 import { DesktopFeedChartSlot, FeedTradingViewChart } from './FeedTradingViewChart';
+import { IndicatorsPopover } from './IndicatorsPopover';
 
 interface ForYouViewProps {
   isActive: boolean;
@@ -29,12 +30,15 @@ interface ForYouViewProps {
   dirty: boolean;
   error: string | null;
   timeframe: Timeframe;
+  activeIndicators: IndicatorConfig[];
   theme: ResolvedTheme;
   onChangeTimeframe: (
     tf: Timeframe,
     pinnedSymbol?: string | null,
     pinnedTemplate?: ForYouItem | null,
   ) => void;
+  onToggleIndicatorPreset: (preset: IndicatorConfig) => void;
+  onAddCustomIndicator: (indicator: IndicatorConfig) => void;
   onRefresh: () => void;
   onLoadMore: () => void;
   onOpenAndFindSimilar: (item: ForYouItem) => void;
@@ -77,8 +81,11 @@ export function ForYouView({
   dirty,
   error,
   timeframe,
+  activeIndicators,
   theme,
   onChangeTimeframe,
+  onToggleIndicatorPreset,
+  onAddCustomIndicator,
   onRefresh,
   onLoadMore,
   onOpenAndFindSimilar,
@@ -585,14 +592,26 @@ export function ForYouView({
               </button>
             )}
 
+            <IndicatorsPopover
+              activeIndicators={activeIndicators}
+              onTogglePreset={onToggleIndicatorPreset}
+              onAddCustom={onAddCustomIndicator}
+              subtitle="Overlays on Feed charts"
+              compact
+              onTriggerClick={() => cancelSwipeHintRef.current?.()}
+            />
+
             <button
               type="button"
               className={`btn-subtle feed-taste-btn${selectedClusterId ? ' is-active' : ''}`}
-              onClick={() => setTasteSheetOpen(true)}
+              onClick={() => {
+                cancelSwipeHintRef.current?.();
+                setTasteSheetOpen(true);
+              }}
               aria-label="Open Taste profile"
               title="View your Taste profile and factor affinities"
             >
-              <SlidersHorizontal size={14} aria-hidden="true" />
+              <Compass size={14} aria-hidden="true" />
               <span>Taste</span>
               {totalFeedback > 0 && <span className="feed-taste-dot" aria-hidden="true" />}
             </button>
@@ -684,7 +703,7 @@ export function ForYouView({
                         lastClose={item.last_close}
                         changePct={item.change_pct}
                         candles={item.mini_candles}
-                        indicators={item.mini_indicators}
+                        activeIndicators={activeIndicators}
                         theme={theme}
                         onOpenChart={() => onOpenAndFindSimilar(item)}
                         onDoubleTapLike={() => handleMobileFeedback(item, 'like', idx)}
@@ -890,6 +909,13 @@ export function ForYouView({
               </button>
             ))}
           </div>
+
+          <IndicatorsPopover
+            activeIndicators={activeIndicators}
+            onTogglePreset={onToggleIndicatorPreset}
+            onAddCustom={onAddCustomIndicator}
+            subtitle="Overlays on Feed charts"
+          />
 
           <button
             type="button"
@@ -1146,7 +1172,7 @@ export function ForYouView({
                   lastClose={item.last_close}
                   changePct={item.change_pct}
                   candles={item.mini_candles}
-                  indicators={item.mini_indicators}
+                  activeIndicators={activeIndicators}
                   theme={theme}
                 />
 
