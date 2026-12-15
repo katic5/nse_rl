@@ -540,6 +540,12 @@
     animation: index-marquee 42s linear infinite;
   }
 
+  @media (hover: hover) and (pointer: fine) {
+    .index-marquee-bar:hover .index-marquee-track {
+      animation-play-state: paused;
+    }
+  }
+
   .index-marquee-group {
     display: flex;
     align-items: center;
