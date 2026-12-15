@@ -52,6 +52,9 @@ const STAGE_LABEL: Record<string, string> = {
   multi_modal: 'Multi-modal taste clusters active',
 };
 
+const SWIPE_HINT_START_DELAY_MS = 1000;
+const SWIPE_HINT_SCROLL_ARM_MS = 180;
+
 function useIsMobileFeed(): boolean {
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 768px)').matches : false,
@@ -275,6 +278,7 @@ export function ForYouView({
     let cancelled = false;
     let activeAnim: Animation | null = null;
     let timerId: number | null = null;
+    let scrollArmTimerId: number | null = null;
     let scrollAttached = false;
 
     const cleanupVisuals = () => {
@@ -287,6 +291,10 @@ export function ForYouView({
       if (timerId !== null) {
         window.clearTimeout(timerId);
         timerId = null;
+      }
+      if (scrollArmTimerId !== null) {
+        window.clearTimeout(scrollArmTimerId);
+        scrollArmTimerId = null;
       }
       if (activeAnim) {
         activeAnim.cancel();
@@ -307,12 +315,21 @@ export function ForYouView({
     scroller.addEventListener('pointerdown', onUserInteract, { passive: true, once: true });
     scroller.addEventListener('wheel', onUserInteract, { passive: true, once: true });
 
+    scrollArmTimerId = window.setTimeout(() => {
+      scrollArmTimerId = null;
+      if (cancelled || scrollAttached) return;
+      scroller.addEventListener('scroll', onUserInteract, { passive: true, once: true });
+      scrollAttached = true;
+    }, SWIPE_HINT_SCROLL_ARM_MS);
+
     timerId = window.setTimeout(() => {
       timerId = null;
       if (cancelled) return;
 
-      scroller.addEventListener('scroll', onUserInteract, { passive: true, once: true });
-      scrollAttached = true;
+      if (!scrollAttached) {
+        scroller.addEventListener('scroll', onUserInteract, { passive: true, once: true });
+        scrollAttached = true;
+      }
 
       target.dataset.nudgeActive = 'true';
       shell.dataset.swipeHint = 'true';
@@ -361,7 +378,7 @@ export function ForYouView({
       } else {
         cleanupVisuals();
       }
-    }, 250);
+    }, SWIPE_HINT_START_DELAY_MS);
 
     return () => {
       scroller.removeEventListener('touchstart', onUserInteract);
