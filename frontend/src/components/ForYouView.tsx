@@ -12,7 +12,6 @@ import {
 import type {
   FeedbackAction,
   ForYouItem,
-  ForYouMode,
   ForYouResponse,
   Timeframe,
 } from '../types/api';
@@ -30,14 +29,12 @@ interface ForYouViewProps {
   dirty: boolean;
   error: string | null;
   timeframe: Timeframe;
-  mode: ForYouMode;
   theme: ResolvedTheme;
   onChangeTimeframe: (
     tf: Timeframe,
     pinnedSymbol?: string | null,
     pinnedTemplate?: ForYouItem | null,
   ) => void;
-  onChangeMode: (mode: ForYouMode) => void;
   onRefresh: () => void;
   onLoadMore: () => void;
   onOpenAndFindSimilar: (item: ForYouItem) => void;
@@ -80,10 +77,8 @@ export function ForYouView({
   dirty,
   error,
   timeframe,
-  mode,
   theme,
   onChangeTimeframe,
-  onChangeMode,
   onRefresh,
   onLoadMore,
   onOpenAndFindSimilar,
@@ -430,12 +425,6 @@ export function ForYouView({
     }, 280);
   };
 
-  const handleModeChange = (nextMode: ForYouMode) => {
-    setSelectedClusterId(null);
-    resetMobileScroll();
-    onChangeMode(nextMode);
-  };
-
   const findDesktopPinnedItem = (): ForYouItem | null => {
     if (visibleItems.length === 0) return null;
     const grid = desktopGridRef.current;
@@ -582,17 +571,6 @@ export function ForYouView({
             ))}
           </div>
 
-          <select
-            className="feed-mobile-select"
-            aria-label="Feed recommendation mode"
-            value={mode}
-            onChange={(e) => handleModeChange(e.target.value as ForYouMode)}
-          >
-            <option value="all">All</option>
-            <option value="exploit">Matches</option>
-            <option value="explore">Explore</option>
-          </select>
-
           <div className="feed-mobile-topbar-right">
             {dirty && (
               <button
@@ -653,7 +631,7 @@ export function ForYouView({
         ) : visibleItems.length === 0 ? (
           <div className="feed-mobile-empty">
             <h2 className="section-heading">No setups match this filter</h2>
-            <p>Switch to All styles or another mode to browse Nifty 500 setups.</p>
+            <p>Switch to All styles to browse Nifty 500 setups.</p>
             {selectedClusterId ? (
               <button
                 type="button"
@@ -899,26 +877,6 @@ export function ForYouView({
         </div>
 
         <div className="view-controls">
-          <div className="segmented" role="group" aria-label="Feed filter">
-            {(
-              [
-                ['all', 'All'],
-                ['exploit', 'Best matches'],
-                ['explore', 'Exploring'],
-              ] as const
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                className="segmented-item"
-                aria-pressed={mode === value}
-                onClick={() => handleModeChange(value)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
           <div className="segmented" role="group" aria-label="Feed timeframe">
             {(['1H', '1D', '1W'] as const).map((tf) => (
               <button

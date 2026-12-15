@@ -20,7 +20,6 @@ import type {
   FeedbackAction,
   FeedbackSnapshot,
   ForYouItem,
-  ForYouMode,
   ForYouResponse,
   HealthResponse,
   IndicatorConfig,
@@ -137,7 +136,6 @@ export function App() {
 
   // Feed state (full-universe paginated stocks-only ranking)
   const [forYouTimeframe, setForYouTimeframe] = useState<Timeframe>(initialRoute.feedTimeframe);
-  const [forYouMode, setForYouMode] = useState<ForYouMode>('all');
   const [forYouData, setForYouData] = useState<ForYouResponse | null>(null);
   const [forYouLoading, setForYouLoading] = useState(false);
   const [forYouLoadingMore, setForYouLoadingMore] = useState(false);
@@ -449,7 +447,7 @@ export function App() {
       try {
         const res = await api.getForYou(
           forYouTimeframe,
-          forYouMode,
+          'all',
           FEED_PAGE_SIZE,
           0,
           controller.signal,
@@ -494,7 +492,7 @@ export function App() {
     })();
 
     return () => controller.abort();
-  }, [forYouTimeframe, forYouMode, forYouRefreshNonce]);
+  }, [forYouTimeframe, forYouRefreshNonce]);
 
   const handleLoadMoreFeed = useCallback(() => {
     if (!forYouData || forYouLoading || feedLoadMoreLockRef.current) return;
@@ -508,7 +506,7 @@ export function App() {
     setForYouLoadingMore(true);
 
     api
-      .getForYou(forYouTimeframe, forYouMode, FEED_PAGE_SIZE, nextOffset)
+      .getForYou(forYouTimeframe, 'all', FEED_PAGE_SIZE, nextOffset)
       .then((res) => {
         if (feedSessionRef.current !== sessionId) return;
         const advancedOffset = nextOffset + res.items.length;
@@ -547,7 +545,7 @@ export function App() {
           setForYouLoadingMore(false);
         }
       });
-  }, [forYouData, forYouLoading, forYouTimeframe, forYouMode, pushToast]);
+  }, [forYouData, forYouLoading, forYouTimeframe, pushToast]);
 
   const universeBySymbol = useMemo(() => {
     const map = new Map<string, UniverseItem>();
@@ -1359,10 +1357,8 @@ export function App() {
             dirty={forYouDirty}
             error={forYouError}
             timeframe={forYouTimeframe}
-            mode={forYouMode}
             theme={resolvedTheme}
             onChangeTimeframe={handleFeedTimeframeChange}
-            onChangeMode={setForYouMode}
             onRefresh={() => setForYouRefreshNonce((n) => n + 1)}
             onLoadMore={handleLoadMoreFeed}
             onOpenAndFindSimilar={handleOpenFromForYou}

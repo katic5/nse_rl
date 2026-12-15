@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -14,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.api.db import AppStateDB
-from backend.api.main import create_app
+from backend.api.main import create_app, next_bhavcopy_sync_ist
 from backend.api.routes_charts import MarketRuntime
 
 
@@ -777,3 +779,32 @@ def test_refresh_bhavcopy_endpoint(tmp_path: Path) -> None:
 
         health = tc.get("/api/health").json()
         assert health["bhavcopy_last_sync"] == "2026-12-14T10:30:00Z"
+
+
+def test_next_bhavcopy_sync_ist_schedule() -> None:
+    """Verify next_bhavcopy_sync_ist computes the next weekday 19:30 IST across edge cases."""
+    ist = ZoneInfo("Asia/Kolkata")
+
+    # Weekday before 19:30 IST -> same day at 19:30 IST (Wed 2026-12-16)
+    wed_afternoon = datetime(2026, 12, 16, 15, 45, tzinfo=ist)
+    assert next_bhavcopy_sync_ist(wed_afternoon) == datetime(2026, 12, 16, 19, 30, tzinfo=ist)
+
+    # Weekday at or after 19:30 IST -> next weekday at 19:30 IST (Thu 2026-12-17)
+    wed_exact = datetime(2026, 12, 16, 19, 30, tzinfo=ist)
+    wed_late = datetime(2026, 12, 16, 21, 5, tzinfo=ist)
+    assert next_bhavcopy_sync_ist(wed_exact) == datetime(2026, 12, 17, 19, 30, tzinfo=ist)
+    assert next_bhavcopy_sync_ist(wed_late) == datetime(2026, 12, 17, 19, 30, tzinfo=ist)
+
+    # Friday evening -> Monday 19:30 IST (Fri 2026-12-18 -> Mon 2026-12-21)
+    fri_evening = datetime(2026, 12, 18, 20, 0, tzinfo=ist)
+    assert next_bhavcopy_sync_ist(fri_evening) == datetime(2026, 12, 21, 19, 30, tzinfo=ist)
+
+    # Saturday and Sunday -> Monday 19:30 IST
+    sat_morning = datetime(2026, 12, 19, 10, 0, tzinfo=ist)
+    sun_evening = datetime(2026, 12, 20, 22, 0, tzinfo=ist)
+    assert next_bhavcopy_sync_ist(sat_morning) == datetime(2026, 12, 21, 19, 30, tzinfo=ist)
+    assert next_bhavcopy_sync_ist(sun_evening) == datetime(2026, 12, 21, 19, 30, tzinfo=ist)
+
+    # UTC input converts accurately to IST (Wed 13:00 UTC == Wed 18:30 IST)
+    wed_utc = datetime(2026, 12, 16, 13, 0, tzinfo=UTC)
+    assert next_bhavcopy_sync_ist(wed_utc) == datetime(2026, 12, 16, 19, 30, tzinfo=ist)

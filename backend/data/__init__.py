@@ -1,11 +1,17 @@
 """Market data storage, NSE Bhavcopy ingestion, static export, and technical indicators."""
 
 from .bhavcopy import (
+    IST,
     NSEBhavcopyFetcher,
     build_legacy_url,
     build_udiff_url,
+    is_eod_finalized_ist,
+    list_missing_weekdays,
+    now_ist,
     parse_bhavcopy_bytes,
     sync_latest_bhavcopy,
+    sync_recent_hourly,
+    today_ist,
 )
 from .indicators import (
     atr,
@@ -50,6 +56,7 @@ __all__ = [
     "INDEX_STRIP_DEFINITIONS",
     "INDEX_STRIP_SYMBOLS",
     "INDEX_SYMBOLS",
+    "IST",
     "OHLCV_COLUMNS",
     "SUPPORTED_TIMEFRAMES",
     "MarketDataStore",
@@ -69,13 +76,18 @@ __all__ = [
     "format_candle_time",
     "get_store",
     "high_52w_metrics",
+    "is_eod_finalized_ist",
+    "list_missing_weekdays",
     "macd",
     "normalize_indicator_type",
     "normalize_symbol",
+    "now_ist",
     "parse_bhavcopy_bytes",
     "resample_weekly",
     "rsi",
     "sma",
     "sync_latest_bhavcopy",
+    "sync_recent_hourly",
+    "today_ist",
     "volume_metrics",
 ]

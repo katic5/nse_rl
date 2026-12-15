@@ -1621,8 +1621,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    padding: 6px 10px;
+    gap: 8px;
+    padding: 6px 12px;
     background-color: var(--bg-surface);
     border-block-end: 1px solid var(--border-hairline);
     min-inline-size: 0;
@@ -1635,25 +1635,13 @@
 
   .feed-mobile-topbar .segmented-item {
     min-block-size: 28px;
-    padding: 0 8px;
-  }
-
-  .feed-mobile-select {
-    min-block-size: 32px;
-    padding: 0 8px;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--border-hairline);
-    background-color: var(--bg-subtle);
-    color: var(--text-primary);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    min-inline-size: 0;
+    padding: 0 9px;
   }
 
   .feed-mobile-topbar-right {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     flex-shrink: 0;
   }
 

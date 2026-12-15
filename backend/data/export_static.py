@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from .bhavcopy import sync_latest_bhavcopy
+from .bhavcopy import sync_latest_bhavcopy, sync_recent_hourly
 from .storage import (
     DEFAULT_DB_DIR,
     INDEX_STRIP_SYMBOLS,
@@ -255,6 +255,8 @@ def export_static_bundle(
     out_dir: Path | str,
     db_dir: Path | str | None = None,
     refresh_bhavcopy: bool = False,
+    refresh_hourly: bool = False,
+    summary_json: Path | str | None = None,
     bars_1d: int = DEFAULT_BAR_LIMITS["1D"],
     bars_1w: int = DEFAULT_BAR_LIMITS["1W"],
     bars_1h: int = DEFAULT_BAR_LIMITS["1H"],
@@ -266,22 +268,44 @@ def export_static_bundle(
 
     store = MarketDataStore(db_dir=db_dir if db_dir is not None else DEFAULT_DB_DIR)
     bhavcopy_summary: dict[str, Any] | None = None
+    hourly_summary: dict[str, Any] | None = None
 
     if refresh_bhavcopy:
         try:
-            bhavcopy_summary = sync_latest_bhavcopy(store=store, max_lookback_days=7)
+            bhavcopy_summary = sync_latest_bhavcopy(store=store, max_lookback_days=14)
             if bhavcopy_summary.get("status") == "error":
                 logger.warning(
                     "Bhavcopy refresh did not update data (continuing with existing DB): %s",
                     bhavcopy_summary.get("message"),
                 )
             else:
-                logger.info("Bhavcopy refresh succeeded: %s", bhavcopy_summary.get("message"))
+                logger.info("Bhavcopy refresh: %s", bhavcopy_summary.get("message"))
         except (OSError, RuntimeError, ValueError, KeyError, TimeoutError) as exc:
             logger.warning(
                 "Bhavcopy refresh failed (continuing with existing DB): %s", exc
             )
-            bhavcopy_summary = {"status": "skipped_on_error", "message": str(exc)}
+            bhavcopy_summary = {
+                "status": "skipped_on_error",
+                "source": "none",
+                "already_up_to_date": False,
+                "updated_symbols": 0,
+                "rows_upserted": 0,
+                "latest_date": store.get_health_summary().get("latest_date"),
+                "message": str(exc),
+            }
+
+    if refresh_hourly:
+        try:
+            hourly_summary = sync_recent_hourly(store=store, period="5d")
+            logger.info("Hourly refresh: %s", hourly_summary.get("message"))
+        except (OSError, RuntimeError, ValueError, KeyError, TimeoutError) as exc:
+            logger.warning("Hourly refresh failed (continuing with existing 1H cache): %s", exc)
+            hourly_summary = {
+                "status": "skipped_on_error",
+                "updated_symbols": 0,
+                "new_bars": 0,
+                "message": str(exc),
+            }
 
     factor_keys, factor_labels, extract_base_features = _import_feature_extractor()
 
@@ -356,10 +380,14 @@ def export_static_bundle(
     total_gzip = sum(v["gzip_bytes"] for v in file_stats.values())
     elapsed = round(time.perf_counter() - t0, 2)
 
-    return {
+    summary: dict[str, Any] = {
         "out_dir": str(target_out),
         "elapsed_seconds": elapsed,
+        "latest_date": health_payload["latest_date"],
+        "updated_symbols": int((bhavcopy_summary or {}).get("updated_symbols", 0)),
+        "already_up_to_date": bool((bhavcopy_summary or {}).get("already_up_to_date", False)),
         "bhavcopy": bhavcopy_summary,
+        "hourly": hourly_summary,
         "timeframes": tf_summaries,
         "files": file_stats,
         "total_raw_bytes": total_raw,
@@ -367,6 +395,13 @@ def export_static_bundle(
         "total_raw_mb": round(total_raw / (1024 * 1024), 3),
         "total_gzip_mb": round(total_gzip / (1024 * 1024), 3),
     }
+
+    if summary_json is not None:
+        summary_path = Path(summary_json)
+        summary_bytes = json.dumps(summary, indent=2, ensure_ascii=False).encode("utf-8")
+        _write_bytes_atomic(summary_path, summary_bytes)
+
+    return summary
 
 
 def main() -> None:
@@ -392,6 +427,16 @@ def main() -> None:
         action="store_true",
         help="Attempt NSE Bhavcopy refresh before exporting (warns without failing if blocked).",
     )
+    parser.add_argument(
+        "--refresh-hourly",
+        action="store_true",
+        help="Attempt recent 1H bar refresh before exporting (non-fatal on rate limits).",
+    )
+    parser.add_argument(
+        "--summary-json",
+        default=None,
+        help="Optional path to write a structured JSON export and sync summary.",
+    )
     parser.add_argument("--bars-1d", type=int, default=DEFAULT_BAR_LIMITS["1D"])
     parser.add_argument("--bars-1w", type=int, default=DEFAULT_BAR_LIMITS["1W"])
     parser.add_argument("--bars-1h", type=int, default=DEFAULT_BAR_LIMITS["1H"])
@@ -401,6 +446,8 @@ def main() -> None:
         out_dir=args.out,
         db_dir=args.db_dir,
         refresh_bhavcopy=args.refresh_bhavcopy,
+        refresh_hourly=args.refresh_hourly,
+        summary_json=args.summary_json,
         bars_1d=args.bars_1d,
         bars_1w=args.bars_1w,
         bars_1h=args.bars_1h,

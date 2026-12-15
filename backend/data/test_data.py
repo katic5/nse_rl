@@ -6,19 +6,27 @@ import io
 import json
 import time
 import zipfile
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from . import bhavcopy as bhavcopy_mod
 from . import export_static as export_static_mod
 from .bhavcopy import (
+    IST,
     build_legacy_url,
     build_udiff_url,
+    is_eod_finalized_ist,
+    list_missing_weekdays,
     parse_bhavcopy_bytes,
+    sync_latest_bhavcopy,
+    sync_recent_hourly,
+    today_ist,
 )
 from .export_static import (
     CANDLE_TAG_KEYS,
@@ -387,22 +395,39 @@ class TestStaticExport:
         store.save_daily_dataset({"NIFTY 50": df_1d, "RELIANCE": df_1d})
         store.save_hourly_dataset({"NIFTY 50": df_1h, "RELIANCE": df_1h})
 
-        # Verify --refresh-bhavcopy warns cleanly without failing on network block
-        with patch.object(
-            export_static_mod,
-            "sync_latest_bhavcopy",
-            side_effect=OSError("NSE blocked runner IP"),
+        # Verify --refresh-bhavcopy, --refresh-hourly, and --summary-json resilience
+        summary_file = tmp_path / "export_summary.json"
+        with (
+            patch.object(
+                export_static_mod,
+                "sync_latest_bhavcopy",
+                side_effect=OSError("NSE blocked runner IP"),
+            ),
+            patch.object(
+                export_static_mod,
+                "sync_recent_hourly",
+                side_effect=OSError("yfinance rate limited"),
+            ),
         ):
             summary = export_static_bundle(
                 out_dir=out_dir,
                 db_dir=db_dir,
                 refresh_bhavcopy=True,
+                refresh_hourly=True,
+                summary_json=summary_file,
                 bars_1d=252,
                 bars_1w=104,
                 bars_1h=68,
             )
 
         assert summary["bhavcopy"]["status"] == "skipped_on_error"
+        assert summary["hourly"]["status"] == "skipped_on_error"
+        assert summary_file.exists()
+        written_summary = json.loads(summary_file.read_text())
+        assert written_summary["latest_date"] == summary["latest_date"]
+        assert written_summary["updated_symbols"] == 0
+        assert written_summary["already_up_to_date"] is False
+        assert written_summary["bhavcopy"]["status"] == "skipped_on_error"
         meta = json.loads((out_dir / "meta.json").read_text())
         assert meta["health"]["static_mode"] is True
         assert meta["health"]["cache_ready"] is True
@@ -491,3 +516,364 @@ class TestStaticExport:
             f32 = np.frombuffer((static_dir / f"ohlcv_{tf_lower}.bin").read_bytes(), dtype="<f4")
             last_close_bin = float(f32[(nifty["offset"] + nifty["count"] - 1) * 5 + 3])
             assert last_close_bin == pytest.approx(nifty["last_close"], rel=1e-3)
+
+
+def _make_mini_store(tmp_path: Path, last_date: str = "2026-12-08") -> MarketDataStore:
+    store = MarketDataStore(db_dir=tmp_path / "db")
+    store.save_universe_symbols(
+        [
+            {
+                "symbol": "NIFTY 50",
+                "name": "Nifty 50",
+                "sector": "Benchmark Index",
+                "industry": "Benchmark Index",
+                "asset_type": "index",
+                "yf_ticker": "^NSEI",
+            },
+            {
+                "symbol": "SENSEX",
+                "name": "BSE SENSEX",
+                "sector": "Benchmark Index",
+                "industry": "Benchmark Index",
+                "asset_type": "index",
+                "yf_ticker": "^BSESN",
+            },
+            {
+                "symbol": "RELIANCE",
+                "name": "Reliance Industries Ltd.",
+                "sector": "Oil Gas & Consumable Fuels",
+                "industry": "Oil Gas & Consumable Fuels",
+                "asset_type": "stock",
+                "yf_ticker": "RELIANCE.NS",
+            },
+            {
+                "symbol": "GOLDBEES",
+                "name": "Nippon India ETF Gold BeES",
+                "sector": "Gold ETF",
+                "industry": "Gold ETF",
+                "asset_type": "stock",
+                "yf_ticker": "GOLDBEES.NS",
+            },
+        ]
+    )
+    dates = pd.bdate_range(end=last_date, periods=10)
+    base_df = pd.DataFrame(
+        {
+            "timestamp": dates,
+            "open": [100.0 + i for i in range(10)],
+            "high": [102.0 + i for i in range(10)],
+            "low": [99.0 + i for i in range(10)],
+            "close": [101.0 + i for i in range(10)],
+            "volume": [1_000_000.0] * 10,
+        }
+    )
+    store.save_daily_dataset(
+        {
+            "NIFTY 50": base_df,
+            "SENSEX": base_df,
+            "RELIANCE": base_df,
+            "GOLDBEES": base_df,
+        }
+    )
+    return store
+
+
+class TestDailyBhavcopySync:
+    def test_ist_calendar_and_eod_finalization(self) -> None:
+        # 2026-12-15 20:00 UTC == 2026-12-16 01:30 IST (next calendar day in India)
+        utc_late = datetime(2026, 12, 15, 20, 0, tzinfo=UTC)
+        assert today_ist(utc_late) == date(2026, 12, 16)
+
+        # Intraday before 15:35 IST must NOT finalize today's bar, but past dates are finalized
+        intraday_ist = datetime(2026, 12, 15, 15, 30, tzinfo=IST)
+        after_close_ist = datetime(2026, 12, 15, 15, 35, tzinfo=IST)
+        assert is_eod_finalized_ist(date(2026, 12, 14), intraday_ist) is True
+        assert is_eod_finalized_ist(date(2026, 12, 15), intraday_ist) is False
+        assert is_eod_finalized_ist(date(2026, 12, 15), after_close_ist) is True
+        assert is_eod_finalized_ist(date(2026, 12, 16), after_close_ist) is False
+
+        # Missing weekdays skip weekends and respect lookback cap
+        missing = list_missing_weekdays(date(2026, 12, 11), date(2026, 12, 15))
+        assert missing == [date(2026, 12, 14), date(2026, 12, 15)]
+        assert list_missing_weekdays(date(2026, 12, 11), date(2026, 12, 13)) == []
+        assert list_missing_weekdays(date(2026, 12, 15), date(2026, 12, 15)) == []
+        capped = list_missing_weekdays(date(2026, 11, 1), date(2026, 12, 15), max_lookback_days=7)
+        assert capped[0] >= date(2026, 12, 8)
+
+    def test_multiday_gap_backfill_and_idempotent_noop(self, tmp_path: Path) -> None:
+        # Store has data through Tue 2026-12-08; Wed/Thu/Fri (9, 10, 11) are missing
+        store = _make_mini_store(tmp_path, last_date="2026-12-08")
+        fetched_dates: list[date] = []
+
+        def fake_fetch_date(d: date, symbols_filter: set[str] | None = None) -> pd.DataFrame:
+            fetched_dates.append(d)
+            day_offset = (d - date(2026, 12, 8)).days
+            rows = [
+                {
+                    "symbol": sym,
+                    "timestamp": pd.Timestamp(d),
+                    "open": 120.0 + day_offset,
+                    "high": 122.0 + day_offset,
+                    "low": 119.0 + day_offset,
+                    "close": 121.0 + day_offset,
+                    "volume": 2_000_000.0,
+                }
+                for sym in ("RELIANCE", "GOLDBEES")
+                if symbols_filter is None or sym in symbols_filter
+            ]
+            return pd.DataFrame(rows, columns=["symbol", *OHLCV_COLUMNS])
+
+        def fake_index_history(
+            nse_index_name: str, start_d: date, end_d: date
+        ) -> pd.DataFrame:
+            assert nse_index_name == "NIFTY 50"
+            days = [date(2026, 12, 9), date(2026, 12, 10), date(2026, 12, 11)]
+            return pd.DataFrame(
+                [
+                    {
+                        "timestamp": pd.Timestamp(d),
+                        "open": 25000.0 + i * 50,
+                        "high": 25100.0 + i * 50,
+                        "low": 24950.0 + i * 50,
+                        "close": 25050.0 + i * 50,
+                        "volume": 0.0,
+                    }
+                    for i, d in enumerate(days)
+                    if start_d <= d <= end_d
+                ],
+                columns=OHLCV_COLUMNS,
+            )
+
+        def fake_yf_indices(
+            _store: MarketDataStore, symbols: list[str], **_kwargs: object
+        ) -> pd.DataFrame:
+            assert "SENSEX" in symbols
+            return pd.DataFrame(
+                [
+                    {
+                        "symbol": "SENSEX",
+                        "timestamp": pd.Timestamp(d),
+                        "open": 84000.0 + i * 100,
+                        "high": 84200.0 + i * 100,
+                        "low": 83900.0 + i * 100,
+                        "close": 84100.0 + i * 100,
+                        "volume": 0.0,
+                    }
+                    for i, d in enumerate((date(2026, 12, 9), date(2026, 12, 10), date(2026, 12, 11)))
+                ],
+                columns=["symbol", *OHLCV_COLUMNS],
+            )
+
+        mock_fetcher = MagicMock()
+        mock_fetcher.fetch_date.side_effect = fake_fetch_date
+        mock_fetcher.fetch_nse_index_history.side_effect = fake_index_history
+        mock_fetcher.fetch_nse_indices_latest.return_value = pd.DataFrame(
+            columns=["symbol", *OHLCV_COLUMNS]
+        )
+
+        fri_evening = datetime(2026, 12, 11, 19, 30, tzinfo=ZoneInfo("Asia/Kolkata"))
+        with patch.object(
+            bhavcopy_mod, "_fetch_recent_indices_yfinance", side_effect=fake_yf_indices
+        ):
+            res = sync_latest_bhavcopy(store=store, now=fri_evening, fetcher=mock_fetcher)
+
+        assert res["status"] == "ok"
+        assert res["source"] == "nse_bhavcopy"
+        assert res["already_up_to_date"] is False
+        assert res["updated_symbols"] == 4
+        assert res["latest_date"] == "2026-12-11"
+        assert res["synced_dates"] == ["2026-12-09", "2026-12-10", "2026-12-11"]
+        assert fetched_dates == [date(2026, 12, 9), date(2026, 12, 10), date(2026, 12, 11)]
+        assert len(store.get_ohlcv("RELIANCE", "1D")) == 13
+        assert len(store.get_ohlcv("GOLDBEES", "1D")) == 13
+        assert len(store.get_ohlcv("NIFTY 50", "1D")) == 13
+        assert len(store.get_ohlcv("SENSEX", "1D")) == 13
+
+        # Idempotent 9:00 PM IST retry and weekend run must do zero fetches & zero DB writes
+        mock_fetcher.fetch_date.reset_mock()
+        mtime_before = store.ohlcv_1d_path.stat().st_mtime_ns
+        retry_res = sync_latest_bhavcopy(
+            store=store,
+            now=datetime(2026, 12, 11, 21, 0, tzinfo=IST),
+            fetcher=mock_fetcher,
+        )
+        assert retry_res["status"] == "ok"
+        assert retry_res["already_up_to_date"] is True
+        assert retry_res["updated_symbols"] == 0
+        assert retry_res["source"] == "none"
+        mock_fetcher.fetch_date.assert_not_called()
+        assert store.ohlcv_1d_path.stat().st_mtime_ns == mtime_before
+
+        sat_res = sync_latest_bhavcopy(
+            store=store,
+            now=datetime(2026, 12, 12, 11, 0, tzinfo=IST),
+            fetcher=mock_fetcher,
+        )
+        assert sat_res["already_up_to_date"] is True
+        assert sat_res["updated_symbols"] == 0
+
+    def test_yfinance_equity_fallback_and_intraday_guard(self, tmp_path: Path) -> None:
+        store = _make_mini_store(tmp_path, last_date="2026-12-14")
+        empty_bars = pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
+
+        mock_fetcher = MagicMock()
+        mock_fetcher.fetch_date.return_value = empty_bars
+        mock_fetcher.fetch_nse_indices_latest.return_value = empty_bars
+        mock_fetcher.fetch_nse_index_history.return_value = pd.DataFrame(columns=OHLCV_COLUMNS)
+
+        # Fake yfinance returning 2026-12-14 (already stored) and 2026-12-15 (today)
+        idx_dates = pd.to_datetime(["2026-12-14", "2026-12-15"])
+
+        def fake_yf_download(tickers: object, **_kwargs: object) -> pd.DataFrame:
+            if isinstance(tickers, list):
+                cols = pd.MultiIndex.from_product(
+                    [tickers, ["Open", "High", "Low", "Close", "Volume"]]
+                )
+                data = []
+                for row_i in range(2):
+                    vals: list[float] = []
+                    for _ in tickers:
+                        vals.extend(
+                            [150.0 + row_i, 155.0 + row_i, 149.0 + row_i, 154.0 + row_i, 500_000.0]
+                        )
+                    data.append(vals)
+                return pd.DataFrame(data, index=idx_dates, columns=cols)
+            return pd.DataFrame(
+                {
+                    "Open": [26000.0, 26100.0],
+                    "High": [26150.0, 26250.0],
+                    "Low": [25950.0, 26050.0],
+                    "Close": [26100.0, 26200.0],
+                    "Volume": [0.0, 0.0],
+                },
+                index=idx_dates,
+            )
+
+        with patch("yfinance.download", side_effect=fake_yf_download):
+            # Before 15:35 IST: partial intraday bar for 2026-12-15 must NOT be saved
+            pre_close = sync_latest_bhavcopy(
+                store=store,
+                now=datetime(2026, 12, 15, 13, 0, tzinfo=IST),
+                fetcher=mock_fetcher,
+            )
+            assert pre_close["already_up_to_date"] is True
+            assert pre_close["updated_symbols"] == 0
+            assert store.get_symbol_info("RELIANCE").latest_date == "2026-12-14"
+
+            # After 15:35 IST: finalized EOD bar for 2026-12-15 IS saved via yfinance fallback
+            post_close = sync_latest_bhavcopy(
+                store=store,
+                now=datetime(2026, 12, 15, 19, 30, tzinfo=IST),
+                fetcher=mock_fetcher,
+            )
+            assert post_close["status"] == "ok"
+            assert post_close["source"] == "yfinance_fallback"
+            assert post_close["already_up_to_date"] is False
+            assert post_close["updated_symbols"] == 4
+            assert post_close["latest_date"] == "2026-12-15"
+            assert store.get_symbol_info("RELIANCE").latest_date == "2026-12-15"
+            assert store.get_symbol_info("GOLDBEES").latest_date == "2026-12-15"
+
+    def test_market_holiday_noop_does_not_dirty_db(self, tmp_path: Path) -> None:
+        store = _make_mini_store(tmp_path, last_date="2026-12-14")
+        empty_bars = pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
+        mon_only_indices = pd.DataFrame(
+            [
+                {
+                    "symbol": "NIFTY 50",
+                    "timestamp": pd.Timestamp("2026-12-14"),
+                    "open": 26000.0,
+                    "high": 26100.0,
+                    "low": 25900.0,
+                    "close": 26050.0,
+                    "volume": 0.0,
+                }
+            ],
+            columns=["symbol", *OHLCV_COLUMNS],
+        )
+
+        mock_fetcher = MagicMock()
+        mock_fetcher.fetch_date.return_value = empty_bars
+        mock_fetcher.fetch_nse_indices_latest.return_value = mon_only_indices
+        mock_fetcher.fetch_nse_index_history.return_value = pd.DataFrame(columns=OHLCV_COLUMNS)
+
+        mon_idx = pd.to_datetime(["2026-12-14"])
+
+        def fake_holiday_yf(tickers: object, **_kwargs: object) -> pd.DataFrame:
+            if isinstance(tickers, list):
+                cols = pd.MultiIndex.from_product(
+                    [tickers, ["Open", "High", "Low", "Close", "Volume"]]
+                )
+                vals: list[float] = []
+                for _ in tickers:
+                    vals.extend([150.0, 155.0, 149.0, 154.0, 500_000.0])
+                return pd.DataFrame([vals], index=mon_idx, columns=cols)
+            return pd.DataFrame(
+                {"Open": [84000.0], "High": [84200.0], "Low": [83900.0], "Close": [84100.0], "Volume": [0.0]},
+                index=mon_idx,
+            )
+
+        mtime_before = store.ohlcv_1d_path.stat().st_mtime_ns
+        with patch("yfinance.download", side_effect=fake_holiday_yf):
+            res = sync_latest_bhavcopy(
+                store=store,
+                now=datetime(2026, 12, 15, 19, 30, tzinfo=IST),
+                fetcher=mock_fetcher,
+            )
+
+        assert res["status"] == "ok"
+        assert res["already_up_to_date"] is True
+        assert res["updated_symbols"] == 0
+        assert res["rows_upserted"] == 0
+        assert res["source"] == "none"
+        assert store.ohlcv_1d_path.stat().st_mtime_ns == mtime_before
+
+    def test_sync_recent_hourly_appends_only_new_bars(self, tmp_path: Path) -> None:
+        store = _make_mini_store(tmp_path, last_date="2026-12-14")
+        h_init = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2026-12-14 09:15:00", periods=3, freq="h"),
+                "open": [100.0, 101.0, 102.0],
+                "high": [101.0, 102.0, 103.0],
+                "low": [99.0, 100.0, 101.0],
+                "close": [100.5, 101.5, 102.5],
+                "volume": [1000.0, 1000.0, 1000.0],
+            }
+        )
+        store.save_hourly_dataset(
+            {"NIFTY 50": h_init, "SENSEX": h_init, "RELIANCE": h_init, "GOLDBEES": h_init}
+        )
+
+        # Returning same timestamps -> no-op, parquet untouched
+        same_idx = pd.date_range("2026-12-14 09:15:00", periods=3, freq="h")
+
+        def make_batch(ts_idx: pd.DatetimeIndex):
+            def _dl(tickers: list[str], **_kwargs: object) -> pd.DataFrame:
+                cols = pd.MultiIndex.from_product(
+                    [tickers, ["Open", "High", "Low", "Close", "Volume"]]
+                )
+                rows = []
+                for i in range(len(ts_idx)):
+                    vals: list[float] = []
+                    for _ in tickers:
+                        vals.extend([100.0 + i, 102.0 + i, 99.0 + i, 101.0 + i, 5000.0])
+                    rows.append(vals)
+                return pd.DataFrame(rows, index=ts_idx, columns=cols)
+
+            return _dl
+
+        mtime_before = store.ohlcv_1h_path.stat().st_mtime_ns
+        with patch("yfinance.download", side_effect=make_batch(same_idx)):
+            r1 = sync_recent_hourly(store=store, period="5d")
+        assert r1["status"] == "ok"
+        assert r1["new_bars"] == 0
+        assert store.ohlcv_1h_path.stat().st_mtime_ns == mtime_before
+
+        # Returning 2 newer bars -> appends cleanly
+        newer_idx = pd.date_range("2026-12-14 11:15:00", periods=3, freq="h")
+        with patch("yfinance.download", side_effect=make_batch(newer_idx)):
+            r2 = sync_recent_hourly(store=store, period="5d")
+        assert r2["status"] == "ok"
+        assert r2["updated_symbols"] == 4
+        assert r2["new_bars"] == 8
+        assert len(store.get_ohlcv("RELIANCE", "1H", fetch_if_missing=False)) == 5

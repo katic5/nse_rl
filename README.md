@@ -10,7 +10,7 @@ The hosted site at [https://katic5.github.io/nse_rl/](https://katic5.github.io/n
 
 - **Precomputed Market Bundles:** The workflow exports compact OHLCV binary buffers and structural chart features from `backend/db/` into `frontend/public/static-data/` during CI builds.
 - **Client-Side Similarity and Learning:** The browser computes indicators, indicator-aware candlestick similarity, multi-modal clusters, and exploration probes locally in TypeScript. Guest feedback snapshots and saved layouts persist in `localStorage`.
-- **Automated Weekday Updates:** `.github/workflows/deploy-pages.yml` rebuilds and deploys on every push to `main`, on manual dispatch, and every Monday through Friday at `13:30 UTC` (`7:00 PM IST`) with `--refresh-bhavcopy` enabled.
+- **Automated Weekday Updates:** `.github/workflows/deploy-pages.yml` rebuilds and deploys on every push to `main`, on manual dispatch, and every Monday through Friday at `14:00 UTC` (`7:30 PM IST`) and `15:30 UTC` (`9:00 PM IST` safety retry) with `--refresh-bhavcopy --refresh-hourly`. When market data updates, the workflow commits the refreshed `backend/db/` files back to `main` (`[skip ci]`) and deploys the updated site. Local FastAPI servers also run a background weekday `19:30 IST` Bhavcopy sync (`NIFTY_DAILY_BHAVCOPY_SYNC=0` disables it).
 
 ## Firebase Authentication and Cloud Firestore
 
