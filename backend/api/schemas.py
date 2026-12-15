@@ -382,21 +382,25 @@ class ForYouItem(BaseModel):
 
 
 class ForYouResponse(BaseModel):
-    """Response payload for GET /api/for-you and POST /api/for-you."""
+    """Response payload for GET/POST /api/for-you and /api/feed."""
 
     timeframe: Timeframe
     mode: ForYouMode
     items: list[ForYouItem]
+    total_eligible: int = 0
+    offset: int = 0
+    has_more: bool = False
     taste_profile: TasteProfile
     compute_ms: float
 
 
 class ForYouRequest(BaseModel):
-    """Stateless request payload for POST /api/for-you using external snapshots."""
+    """Stateless request payload for POST /api/for-you and POST /api/feed."""
 
     timeframe: Timeframe = "1D"
     mode: ForYouMode = "all"
-    limit: int = Field(default=18, ge=1, le=50)
+    limit: int = Field(default=24, ge=1, le=600)
+    offset: int = Field(default=0, ge=0)
     feedback_snapshots: list[FeedbackSnapshot] = Field(default_factory=list)
 
 

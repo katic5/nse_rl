@@ -1073,5 +1073,95 @@ def test_legacy_10_factor_snapshots_backward_compatible():
     assert rec["items"][0]["symbol"] == "NEW_BO"
 
 
+def test_full_universe_pagination_covers_all_symbols_in_descending_confidence():
+    """Paginating Feed across cold-start, all, exploit, and explore covers 100% of universe with 0 duplicates."""
+    rng = np.random.default_rng(123)
+    entries: list[UniverseEntry] = []
+    for i in range(75):
+        if i % 5 == 0:
+            df = _pattern_ma20_breakout(base_price=150.0 + i * 10.0, vol_surge_mult=2.0 + (i % 4) * 0.5)
+        elif i % 5 == 1:
+            df = _pattern_tight_base_near_52w(base_price=200.0 + i * 8.0)
+        elif i % 5 == 2:
+            df = _pattern_ma50_support(base_price=300.0 + i * 6.0, bullish_ma_align=True)
+        else:
+            steps = rng.normal(0.0, 0.016, size=120)
+            df = _make_df((100.0 + i * 5.0) * np.exp(np.cumsum(steps)))
+        entries.append(UniverseEntry(f"SYM{i:03d}", f"Stock {i}", "IT", "IT", "stock", df))
+
+    cache = UniverseFeatureCache()
+    cache.build_timeframe("1D", entries)
+
+    # 1. Cold start full-universe pagination
+    cold_syms: list[str] = []
+    offset = 0
+    while True:
+        page = recommend_for_you(feedback_snapshots=[], timeframe="1D", limit=24, offset=offset, cache=cache)
+        assert page["total_eligible"] == 75
+        assert page["offset"] == offset
+        cold_syms.extend(it["symbol"] for it in page["items"])
+        if not page["has_more"]:
+            break
+        offset += len(page["items"])
+    assert len(cold_syms) == 75
+    assert len(set(cold_syms)) == 75
+
+    # Out-of-bounds offset returns empty page cleanly
+    empty_page = recommend_for_you(feedback_snapshots=[], timeframe="1D", limit=24, offset=200, cache=cache)
+    assert empty_page["items"] == []
+    assert empty_page["has_more"] is False
+    assert empty_page["total_eligible"] == 75
+
+    # 2. Personalized multi-modal feedback across modes: all, exploit, explore
+    feedback = [
+        _make_feedback("SYM000", entries[0].df, "like", fb_id="p1"),
+        _make_feedback("SYM001", entries[1].df, "like", fb_id="p2"),
+        _make_feedback("SYM003", entries[3].df, "dislike", fb_id="p3"),
+    ]
+    expected_eligible = 75 - 3  # 72 unrated snapshots
+
+    for mode in ("all", "exploit", "explore"):
+        collected: list[dict] = []
+        offset = 0
+        while True:
+            page = recommend_for_you(
+                feedback_snapshots=feedback,
+                timeframe="1D",
+                limit=24,
+                mode=mode,
+                offset=offset,
+                cache=cache,
+            )
+            assert page["total_eligible"] == expected_eligible
+            assert page["offset"] == offset
+            collected.extend(page["items"])
+            if not page["has_more"]:
+                break
+            offset += len(page["items"])
+
+        syms = [it["symbol"] for it in collected]
+        assert len(syms) == expected_eligible
+        assert len(set(syms)) == expected_eligible
+        assert not (set(syms) & {"SYM000", "SYM001", "SYM003"})
+
+        if mode == "all":
+            exploit_scores = [it["affinity_score"] for it in collected if it["recommendation_type"] == "exploit"]
+            explore_positions = [idx for idx, it in enumerate(collected) if it["recommendation_type"] == "explore"]
+            assert len(explore_positions) >= 6
+            # Explore probes interleaved inside the top window (~48 cards)
+            assert max(explore_positions) < 48
+            # Every Exploit card across ALL pages follows strictly non-increasing confidence order
+            assert exploit_scores == sorted(exploit_scores, reverse=True)
+            # Remainder after top window is pure Exploit in descending order
+            assert all(it["recommendation_type"] == "exploit" for it in collected[48:])
+        elif mode == "exploit":
+            assert all(it["recommendation_type"] == "exploit" for it in collected)
+            scores = [it["affinity_score"] for it in collected]
+            assert scores == sorted(scores, reverse=True)
+        else:
+            assert all(it["recommendation_type"] == "explore" for it in collected)
+
+
+
 
 

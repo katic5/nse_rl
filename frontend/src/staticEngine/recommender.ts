@@ -35,6 +35,11 @@ const CONTRASTIVE_NOISE_VAR = 0.3;
 const MAX_CONTRASTIVE_LIKES_PER_DISLIKE = 3;
 const FACTOR_DIM_SCALE = 10.0 / FACTOR_KEYS.length;
 const EXPLORE_RATIO = 0.28;
+const EXPLORE_TOP_WINDOW = 48;
+
+function compareStr(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 const ACRONYM_RE = /\b(?:52w|ma\d*|ema\d*|rsi|macd|bb|ath)\b/gi;
 
@@ -954,20 +959,34 @@ function buildForYouItem(
 }
 
 // ---------------------------------------------------------------------------
-// Public Static For You Recommender
+// Public Static Feed Recommender (Full-Universe Ranked Pagination)
 // ---------------------------------------------------------------------------
+
+interface RankedCandidate {
+  candIdx: number;
+  affinityScore: number;
+  recType: RecommendationType;
+  clusterId: string | null;
+  clusterLabel: string | null;
+  probeHypothesis: string | null;
+  highlightFactors?: FactorKey[];
+}
 
 export function runStaticForYou(
   bundle: LoadedTimeframeBundle,
   feedbackSnapshots: FeedbackSnapshot[],
   mode: ForYouMode = 'all',
-  limit = 18,
+  limit = 24,
+  offset = 0,
 ): ForYouResponse {
   const t0 = performance.now();
   const timeframe = bundle.timeframe;
   const parsed = parseSnapshots(feedbackSnapshots);
   const tasteProfile = computeTasteProfile(feedbackSnapshots);
   const previewIndicators = resolvePreviewIndicators(feedbackSnapshots);
+
+  const resolvedOffset = Math.max(0, Math.floor(offset));
+  const resolvedLimit = Math.max(1, Math.floor(limit));
 
   // Exclude ONLY exact already-rated (symbol, timeframe, window_end) snapshots (NEVER ticker bans)
   const ratedKeys = new Set(parsed.map((s) => `${s.symbol}|${s.timeframe}|${s.windowEnd}`));
@@ -979,8 +998,22 @@ export function runStaticForYou(
       eligible.push(i);
     }
   }
+  const totalEligible = eligible.length;
 
-  // Cold start (0 feedback): balanced 6-archetype round-robin showcase
+  if (totalEligible === 0) {
+    return {
+      timeframe,
+      mode,
+      items: [],
+      total_eligible: 0,
+      offset: resolvedOffset,
+      has_more: false,
+      taste_profile: tasteProfile,
+      compute_ms: roundDec(performance.now() - t0, 2),
+    };
+  }
+
+  // Cold start (0 feedback): full-universe balanced 6-archetype round-robin
   if (parsed.length === 0) {
     const rankedPerArch = COLD_START_ARCHETYPES.map((arch) => {
       const entries = Object.entries(arch.weights) as Array<[FactorKey, number]>;
@@ -996,39 +1029,40 @@ export function runStaticForYou(
           }
           let score = (raw / Math.max(denom, EPS)) * 100.0;
           if (e.assetType === 'index') score -= 4.0;
-          return { idx, score };
+          return { idx, score: clamp(score, 0.0, 99.9) };
         })
-        .sort((a, b) => b.score - a.score);
+        .sort(
+          (a, b) =>
+            roundDec(b.score, 1) - roundDec(a.score, 1) ||
+            b.score - a.score ||
+            compareStr(bundle.entries[a.idx].symbol, bundle.entries[b.idx].symbol),
+        );
       return { arch, posKeys, scored };
     });
 
-    const items: ForYouItem[] = [];
+    const fullCold: RankedCandidate[] = [];
     const chosen = new Set<number>();
     const cursors = rankedPerArch.map(() => 0);
 
-    while (items.length < limit) {
+    while (fullCold.length < totalEligible) {
       let progressed = false;
       for (let aIdx = 0; aIdx < rankedPerArch.length; aIdx += 1) {
-        if (items.length >= limit) break;
+        if (fullCold.length >= totalEligible) break;
         const { arch, posKeys, scored } = rankedPerArch[aIdx];
         while (cursors[aIdx] < scored.length) {
           const cand = scored[cursors[aIdx]];
           cursors[aIdx] += 1;
           if (chosen.has(cand.idx)) continue;
           chosen.add(cand.idx);
-          items.push(
-            buildForYouItem(
-              bundle.entries[cand.idx],
-              timeframe,
-              cand.score,
-              'cold_start',
-              previewIndicators,
-              arch.id,
-              arch.label,
-              null,
-              posKeys,
-            ),
-          );
+          fullCold.push({
+            candIdx: cand.idx,
+            affinityScore: cand.score,
+            recType: 'cold_start',
+            clusterId: arch.id,
+            clusterLabel: arch.label,
+            probeHypothesis: null,
+            highlightFactors: posKeys,
+          });
           progressed = true;
           break;
         }
@@ -1036,20 +1070,28 @@ export function runStaticForYou(
       if (!progressed) break;
     }
 
+    const pageSlice = fullCold.slice(resolvedOffset, resolvedOffset + resolvedLimit);
+    const items = pageSlice.map((rc) =>
+      buildForYouItem(
+        bundle.entries[rc.candIdx],
+        timeframe,
+        rc.affinityScore,
+        rc.recType,
+        previewIndicators,
+        rc.clusterId,
+        rc.clusterLabel,
+        rc.probeHypothesis,
+        rc.highlightFactors,
+      ),
+    );
+
     return {
       timeframe,
       mode,
       items,
-      taste_profile: tasteProfile,
-      compute_ms: roundDec(performance.now() - t0, 2),
-    };
-  }
-
-  if (eligible.length === 0) {
-    return {
-      timeframe,
-      mode,
-      items: [],
+      total_eligible: totalEligible,
+      offset: resolvedOffset,
+      has_more: resolvedOffset + items.length < totalEligible,
       taste_profile: tasteProfile,
       compute_ms: roundDec(performance.now() - t0, 2),
     };
@@ -1154,7 +1196,7 @@ export function runStaticForYou(
       ? Math.min(0.38, 0.3 + 0.02 * Math.min(dislikes.length, 4))
       : 0.12;
 
-  // 3. Multi-modal cluster affinities
+  // 3. Multi-modal cluster affinities with gentle peak alignment across K >= 2 clusters
   const kClusters = clusters.length;
   const clusterAff: Float64Array[] = clusters.map(() => new Float64Array(n));
   const maxClusterAff = new Float64Array(n);
@@ -1194,100 +1236,117 @@ export function runStaticForYou(
     }
   }
 
-  // 4. Exploit / Explore slot budget
-  let nExploit: number;
-  let nExplore: number;
-  if (mode === 'exploit') {
-    nExploit = limit;
-    nExplore = 0;
-  } else if (mode === 'explore') {
-    nExploit = 0;
-    nExplore = limit;
-  } else if (kClusters === 0) {
-    nExplore = Math.max(1, Math.round(limit * 0.65));
-    nExploit = limit - nExplore;
-  } else {
-    nExplore = Math.max(1, Math.round(limit * EXPLORE_RATIO));
-    if (limit >= 6) nExplore = Math.max(2, nExplore);
-    nExploit = Math.max(0, limit - nExplore);
+  let calAff: Float64Array[] = clusterAff;
+  if (kClusters >= 2) {
+    const cMax = new Float64Array(kClusters);
+    let globalPeak = 0;
+    for (let k = 0; k < kClusters; k += 1) {
+      let mx = 0;
+      for (const idx of eligible) {
+        if (clusterAff[k][idx] > mx) mx = clusterAff[k][idx];
+      }
+      cMax[k] = mx;
+      if (mx > globalPeak) globalPeak = mx;
+    }
+    calAff = clusters.map((_, k) => {
+      const scaleK = cMax[k] >= 0.5 ? Math.min(1.25, globalPeak / cMax[k]) : 1.0;
+      const out = new Float64Array(n);
+      for (let i = 0; i < n; i += 1) {
+        out[i] = clamp(clusterAff[k][i] * scaleK, 0.0, 0.999);
+      }
+      return out;
+    });
   }
 
-  const chosen = new Set<number>();
-  const exploitItems: ForYouItem[] = [];
-  const exploreItems: ForYouItem[] = [];
-
-  // 5. EXPLOIT: round-robin across ALL discovered clusters
-  if (nExploit > 0) {
-    if (kClusters > 0) {
-      const perClusterRanked = clusters.map((_, k) =>
-        [...eligible].sort((a, b) => clusterAff[k][b] - clusterAff[k][a]),
+  // 4. Full-universe EXPLOIT order (100% strictly non-increasing confidence)
+  const exploitOrder: RankedCandidate[] = [];
+  if (kClusters > 0) {
+    const rankInCluster: Array<Map<number, number>> = [];
+    for (let k = 0; k < kClusters; k += 1) {
+      const orderedK = [...eligible].sort(
+        (a, b) =>
+          calAff[k][b] - calAff[k][a] ||
+          compareStr(bundle.entries[a].symbol, bundle.entries[b].symbol),
       );
-      const cursors = clusters.map(() => 0);
+      const rankMap = new Map<number, number>();
+      for (let r = 0; r < orderedK.length; r += 1) {
+        rankMap.set(orderedK[r], r);
+      }
+      rankInCluster.push(rankMap);
+    }
 
-      while (exploitItems.length < nExploit) {
-        let progressed = false;
-        for (let k = 0; k < kClusters; k += 1) {
-          if (exploitItems.length >= nExploit) break;
-          const ranked = perClusterRanked[k];
-          while (cursors[k] < ranked.length) {
-            const candIdx = ranked[cursors[k]];
-            cursors[k] += 1;
-            if (chosen.has(candIdx)) continue;
-            chosen.add(candIdx);
-            const cl = clusters[k];
-            exploitItems.push(
-              buildForYouItem(
-                bundle.entries[candIdx],
-                timeframe,
-                clusterAff[k][candIdx] * 100.0,
-                'exploit',
-                previewIndicators,
-                cl.id,
-                cl.label,
-                null,
-                cl.topFactors,
-                dislikedFactorKeys,
-              ),
-            );
-            progressed = true;
-            break;
-          }
+    const exploitRows = eligible.map((i) => {
+      let bestK = 0;
+      let bestVal = calAff[0][i];
+      for (let k = 1; k < kClusters; k += 1) {
+        if (calAff[k][i] > bestVal) {
+          bestVal = calAff[k][i];
+          bestK = k;
         }
-        if (!progressed) break;
       }
-    } else {
-      const ordered = [...eligible].sort(
-        (a, b) => bayes01[b] - totalDislikePenalty[b] - (bayes01[a] - totalDislikePenalty[a]),
-      );
-      for (const candIdx of ordered.slice(0, nExploit)) {
-        chosen.add(candIdx);
-        const score = clamp(bayes01[candIdx] - totalDislikePenalty[candIdx], 0.0, 1.0) * 100.0;
-        exploitItems.push(
-          buildForYouItem(
-            bundle.entries[candIdx],
-            timeframe,
-            score,
-            'exploit',
-            previewIndicators,
-            'bayes_safe',
-            'Away From Disliked Style',
-            null,
-            undefined,
-            dislikedFactorKeys,
-          ),
-        );
-      }
+      const dispScore = roundDec(clamp(bestVal * 100.0, 0.0, 99.9), 1);
+      return {
+        dispScore,
+        clusterRank: rankInCluster[bestK].get(i) ?? 0,
+        bestK,
+        rawVal: bestVal,
+        symbol: bundle.entries[i].symbol,
+        candIdx: i,
+      };
+    });
+
+    exploitRows.sort(
+      (a, b) =>
+        b.dispScore - a.dispScore ||
+        a.clusterRank - b.clusterRank ||
+        a.bestK - b.bestK ||
+        b.rawVal - a.rawVal ||
+        compareStr(a.symbol, b.symbol),
+    );
+
+    for (const row of exploitRows) {
+      const cl = clusters[row.bestK];
+      exploitOrder.push({
+        candIdx: row.candIdx,
+        affinityScore: row.dispScore,
+        recType: 'exploit',
+        clusterId: cl.id,
+        clusterLabel: cl.label,
+        probeHypothesis: null,
+        highlightFactors: cl.topFactors,
+      });
+    }
+  } else {
+    const safeScores = new Float64Array(n);
+    for (let i = 0; i < n; i += 1) {
+      safeScores[i] = clamp(bayes01[i] - totalDislikePenalty[i], 0.0, 1.0);
+    }
+    const safeRows = [...eligible].sort(
+      (a, b) =>
+        roundDec(safeScores[b] * 100.0, 1) - roundDec(safeScores[a] * 100.0, 1) ||
+        safeScores[b] - safeScores[a] ||
+        compareStr(bundle.entries[a].symbol, bundle.entries[b].symbol),
+    );
+    for (const candIdx of safeRows) {
+      exploitOrder.push({
+        candIdx,
+        affinityScore: roundDec(safeScores[candIdx] * 100.0, 1),
+        recType: 'exploit',
+        clusterId: 'bayes_safe',
+        clusterLabel: 'Away From Disliked Style',
+        probeHypothesis: null,
+      });
     }
   }
 
-  // 6. EXPLORE: Counterfactual factor isolation + Bayesian info gain
-  if (nExplore > 0) {
+  // 5. Full-universe EXPLORE order (counterfactual probes + LinUCB uncertainty)
+  const exploreOrder: RankedCandidate[] = [];
+  if (mode !== 'exploit') {
     const probes = buildCounterfactualProbes(clusters, mu, uncertainties, dislikes);
-    const probeRankings = probes.map((probe) => {
+    const probeRankings = probes.map((probe, pIdx) => {
       const keepIds = probe.keepFactors.map((k) => FACTOR_KEYS.indexOf(k));
       const dropIds = probe.dropFactors.map((k) => FACTOR_KEYS.indexOf(k));
       const scored = eligible
-        .filter((idx) => !chosen.has(idx))
         .map((idx) => {
           const fRow = bundle.entries[idx].factorVec;
           const keepScore =
@@ -1300,42 +1359,49 @@ export function runStaticForYou(
               : 0.75;
           const cfFit =
             dropIds.length > 0
-              ? Math.pow(keepScore, 1.1) * Math.pow(dropScore, 1.1)
-              : keepScore;
-          const novelty = 1.0 - 0.55 * Math.max(0.0, (maxClusterAff[idx] - 0.76) / 0.24);
+              ? Math.pow(clamp(keepScore, 0.0, 1.0), 1.1) *
+                Math.pow(clamp(dropScore, 0.0, 1.0), 1.1)
+              : clamp(keepScore, 0.0, 1.0);
+          const novelty = 1.0 - 0.55 * clamp((maxClusterAff[idx] - 0.76) / 0.24, 0.0, 1.0);
           const probeVal =
             cfFit * (0.58 + 0.42 * infoGain01[idx]) * novelty * (1.0 - totalDislikePenalty[idx]);
           return { idx, probeVal };
         })
-        .sort((a, b) => b.probeVal - a.probeVal);
-      return { probe, scored };
+        .sort(
+          (a, b) =>
+            b.probeVal - a.probeVal ||
+            compareStr(bundle.entries[a.idx].symbol, bundle.entries[b.idx].symbol),
+        );
+      return { pIdx, probe, scored };
     });
 
+    const probeSeen = new Set<number>();
     const pCursors = probeRankings.map(() => 0);
-    while (exploreItems.length < nExplore && probeRankings.length > 0) {
+    const probeCap =
+      mode === 'explore'
+        ? Math.min(totalEligible, Math.max(probeRankings.length * 8, EXPLORE_TOP_WINDOW))
+        : Math.min(totalEligible, EXPLORE_TOP_WINDOW);
+
+    while (exploreOrder.length < probeCap && probeRankings.length > 0) {
       let progressed = false;
-      for (let pIdx = 0; pIdx < probeRankings.length; pIdx += 1) {
-        if (exploreItems.length >= nExplore) break;
-        const { probe, scored } = probeRankings[pIdx];
-        while (pCursors[pIdx] < scored.length) {
-          const cand = scored[pCursors[pIdx]];
-          pCursors[pIdx] += 1;
-          if (chosen.has(cand.idx)) continue;
-          chosen.add(cand.idx);
-          const affScore = clamp(35.0 + cand.probeVal * 62.0, 20.0, 94.0);
-          exploreItems.push(
-            buildForYouItem(
-              bundle.entries[cand.idx],
-              timeframe,
-              affScore,
-              'explore',
-              previewIndicators,
-              `probe_${pIdx + 1}`,
-              probe.tagLabel,
-              probe.hypothesis,
-              probe.keepFactors,
-            ),
-          );
+      for (let rIdx = 0; rIdx < probeRankings.length; rIdx += 1) {
+        if (exploreOrder.length >= probeCap) break;
+        const { pIdx, probe, scored } = probeRankings[rIdx];
+        while (pCursors[rIdx] < scored.length) {
+          const cand = scored[pCursors[rIdx]];
+          pCursors[rIdx] += 1;
+          if (probeSeen.has(cand.idx)) continue;
+          probeSeen.add(cand.idx);
+          const affScore = roundDec(clamp(35.0 + cand.probeVal * 62.0, 20.0, 94.0), 1);
+          exploreOrder.push({
+            candIdx: cand.idx,
+            affinityScore: affScore,
+            recType: 'explore',
+            clusterId: `probe_${pIdx + 1}`,
+            clusterLabel: probe.tagLabel,
+            probeHypothesis: probe.hypothesis,
+            highlightFactors: probe.keepFactors,
+          });
           progressed = true;
           break;
         }
@@ -1343,57 +1409,130 @@ export function runStaticForYou(
       if (!progressed) break;
     }
 
-    if (exploreItems.length < nExplore) {
+    if (mode === 'explore' && exploreOrder.length < totalEligible) {
       const rem = eligible
-        .filter((idx) => !chosen.has(idx))
+        .filter((idx) => !probeSeen.has(idx))
         .sort(
           (a, b) =>
             infoGain01[b] * (1.0 - totalDislikePenalty[b]) -
-            infoGain01[a] * (1.0 - totalDislikePenalty[a]),
+              infoGain01[a] * (1.0 - totalDislikePenalty[a]) ||
+            compareStr(bundle.entries[a].symbol, bundle.entries[b].symbol),
         );
-      for (const candIdx of rem.slice(0, nExplore - exploreItems.length)) {
-        chosen.add(candIdx);
-        const affScore = clamp(45.0 + infoGain01[candIdx] * 42.0, 30.0, 90.0);
-        exploreItems.push(
-          buildForYouItem(
-            bundle.entries[candIdx],
-            timeframe,
-            affScore,
-            'explore',
-            previewIndicators,
-            'probe_ucb',
-            'Probe: High-Uncertainty Setup',
+      for (const candIdx of rem) {
+        const affScore = roundDec(
+          clamp(45.0 + infoGain01[candIdx] * (1.0 - totalDislikePenalty[candIdx]) * 42.0, 15.0, 90.0),
+          1,
+        );
+        exploreOrder.push({
+          candIdx,
+          affinityScore: affScore,
+          recType: 'explore',
+          clusterId: 'probe_ucb',
+          clusterLabel: 'Probe: High-Uncertainty Setup',
+          probeHypothesis:
             'Exploring: High-uncertainty factor combination, your feedback here rapidly sharpens your taste profile.',
-          ),
-        );
+        });
       }
     }
   }
 
-  // 7. Interleave Exploit & Explore cleanly
-  let finalItems: ForYouItem[];
+  // 6. Assemble deterministic full-universe sequence & slice [offset : offset + limit]
+  let fullRanked: RankedCandidate[];
   if (mode === 'exploit') {
-    finalItems = exploitItems.slice(0, limit);
+    fullRanked = exploitOrder;
   } else if (mode === 'explore') {
-    finalItems = exploreItems.slice(0, limit);
+    fullRanked = exploreOrder;
   } else {
-    finalItems = [];
+    const topWindow = Math.min(totalEligible, EXPLORE_TOP_WINDOW);
+    let nExploreTop: number;
+    let stride: number;
+    if (kClusters === 0) {
+      nExploreTop = EXPLORE_RATIO > 0 ? Math.max(1, Math.round(topWindow * 0.5)) : 0;
+      stride = 1;
+    } else if (EXPLORE_RATIO <= 0 || totalEligible < 2) {
+      nExploreTop = 0;
+      stride = topWindow;
+    } else {
+      const effRatio = Math.min(EXPLORE_RATIO, 0.25);
+      nExploreTop = Math.max(1, Math.round(topWindow * effRatio));
+      stride = Math.max(2, Math.round((1.0 - effRatio) / Math.max(effRatio, 0.05)));
+    }
+
+    fullRanked = [];
+    const used = new Set<number>();
     let ePtr = 0;
     let xPtr = 0;
-    const stride = Math.max(2, Math.round(exploitItems.length / Math.max(1, exploreItems.length)));
-    while (ePtr < exploitItems.length || xPtr < exploreItems.length) {
-      for (let s = 0; s < stride; s += 1) {
-        if (ePtr < exploitItems.length) finalItems.push(exploitItems[ePtr++]);
+    let exploreEmitted = 0;
+
+    while (fullRanked.length < totalEligible) {
+      let emittedExploit = 0;
+      while (emittedExploit < stride && ePtr < exploitOrder.length) {
+        const rc = exploitOrder[ePtr];
+        ePtr += 1;
+        if (used.has(rc.candIdx)) continue;
+        used.add(rc.candIdx);
+        fullRanked.push(rc);
+        emittedExploit += 1;
+        if (fullRanked.length >= totalEligible) break;
       }
-      if (xPtr < exploreItems.length) finalItems.push(exploreItems[xPtr++]);
+
+      if (exploreEmitted < nExploreTop && fullRanked.length < totalEligible) {
+        let emittedProbe = false;
+        while (xPtr < exploreOrder.length) {
+          const xRc = exploreOrder[xPtr];
+          xPtr += 1;
+          if (used.has(xRc.candIdx)) continue;
+          used.add(xRc.candIdx);
+          fullRanked.push(xRc);
+          exploreEmitted += 1;
+          emittedProbe = true;
+          break;
+        }
+        if (!emittedProbe) {
+          nExploreTop = exploreEmitted;
+        }
+      }
+
+      if (exploreEmitted >= nExploreTop) {
+        while (ePtr < exploitOrder.length) {
+          const rc = exploitOrder[ePtr];
+          ePtr += 1;
+          if (used.has(rc.candIdx)) continue;
+          used.add(rc.candIdx);
+          fullRanked.push(rc);
+        }
+        break;
+      }
+
+      if (emittedExploit === 0 && ePtr >= exploitOrder.length) {
+        break;
+      }
     }
-    finalItems = finalItems.slice(0, limit);
   }
+
+  const pageSlice = fullRanked.slice(resolvedOffset, resolvedOffset + resolvedLimit);
+  const items = pageSlice.map((rc) =>
+    buildForYouItem(
+      bundle.entries[rc.candIdx],
+      timeframe,
+      rc.affinityScore,
+      rc.recType,
+      previewIndicators,
+      rc.clusterId,
+      rc.clusterLabel,
+      rc.probeHypothesis,
+      rc.highlightFactors,
+      rc.recType === 'exploit' ? dislikedFactorKeys : undefined,
+    ),
+  );
 
   return {
     timeframe,
     mode,
-    items: finalItems,
+    items,
+    total_eligible: totalEligible,
+    offset: resolvedOffset,
+    has_more: resolvedOffset + items.length < totalEligible,
     taste_profile: tasteProfile,
     compute_ms: roundDec(performance.now() - t0, 2),
   };

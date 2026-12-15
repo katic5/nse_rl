@@ -1,4 +1,4 @@
-"""Market data storage, NSE Bhavcopy ingestion, and technical indicators."""
+"""Market data storage, NSE Bhavcopy ingestion, static export, and technical indicators."""
 
 from .bhavcopy import (
     NSEBhavcopyFetcher,
@@ -25,7 +25,10 @@ from .indicators import (
 from .storage import (
     BENCHMARK_FALLBACK_INDICES,
     DEFAULT_SYMBOL,
+    EXTRA_UNIVERSE_DEFINITIONS,
     INDEX_DEFINITIONS,
+    INDEX_STRIP_DEFINITIONS,
+    INDEX_STRIP_SYMBOLS,
     INDEX_SYMBOLS,
     OHLCV_COLUMNS,
     SUPPORTED_TIMEFRAMES,
@@ -42,7 +45,10 @@ from .storage import (
 __all__ = [
     "BENCHMARK_FALLBACK_INDICES",
     "DEFAULT_SYMBOL",
+    "EXTRA_UNIVERSE_DEFINITIONS",
     "INDEX_DEFINITIONS",
+    "INDEX_STRIP_DEFINITIONS",
+    "INDEX_STRIP_SYMBOLS",
     "INDEX_SYMBOLS",
     "OHLCV_COLUMNS",
     "SUPPORTED_TIMEFRAMES",

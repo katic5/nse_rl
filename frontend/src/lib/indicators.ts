@@ -127,10 +127,18 @@ export const INDICATOR_PRESETS: IndicatorPreset[] = [
 ];
 
 export const QUICK_INDICES = [
-  { symbol: 'NIFTY 50', shortLabel: 'NIFTY 50' },
-  { symbol: 'NIFTY BANK', shortLabel: 'NIFTY BANK' },
-  { symbol: 'SENSEX', shortLabel: 'SENSEX' },
-  { symbol: 'NIFTY SMLCAP 50', shortLabel: 'SMLCAP 50' },
+  { symbol: 'NIFTY 50', shortLabel: 'Nifty 50' },
+  { symbol: 'NIFTY BANK', shortLabel: 'Nifty Bank' },
+  { symbol: 'SENSEX', shortLabel: 'Sensex' },
+  { symbol: 'NIFTY NEXT 50', shortLabel: 'Nifty Next 50' },
+  { symbol: 'NIFTY MIDCAP 50', shortLabel: 'Nifty Midcap 50' },
+  { symbol: 'NIFTY SMLCAP 50', shortLabel: 'Nifty Smlcap 50' },
+  { symbol: 'NIFTY IT', shortLabel: 'Nifty IT' },
+  { symbol: 'NIFTY AUTO', shortLabel: 'Nifty Auto' },
+  { symbol: 'NIFTY REALTY', shortLabel: 'Nifty Realty' },
+  { symbol: 'NIFTY PHARMA', shortLabel: 'Nifty Pharma' },
+  { symbol: 'NIFTY METAL', shortLabel: 'Nifty Metal' },
+  { symbol: 'GOLDBEES', shortLabel: 'Goldbees' },
 ] as const;
 
 export function getCanonicalIndicatorId(ind: IndicatorConfig): string {

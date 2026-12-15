@@ -67,6 +67,7 @@ interface ToastMessage {
 
 const DEFAULT_SYMBOL = 'NIFTY 50';
 const DEFAULT_TIMEFRAME: Timeframe = '1D';
+const FEED_PAGE_SIZE = 24;
 const GUIDE_STORAGE_KEY = 'niftypulse-guide-dismissed';
 
 function readGuideDismissed(): boolean {
@@ -116,13 +117,18 @@ export function App() {
   const [similarError, setSimilarError] = useState<string | null>(null);
   const [similarRefreshNonce, setSimilarRefreshNonce] = useState(0);
 
-  // For You state
+  // Feed state (full-universe paginated ranking)
   const [forYouTimeframe, setForYouTimeframe] = useState<Timeframe>('1D');
   const [forYouMode, setForYouMode] = useState<ForYouMode>('all');
   const [forYouData, setForYouData] = useState<ForYouResponse | null>(null);
   const [forYouLoading, setForYouLoading] = useState(false);
+  const [forYouLoadingMore, setForYouLoadingMore] = useState(false);
+  const [forYouDirty, setForYouDirty] = useState(false);
   const [forYouError, setForYouError] = useState<string | null>(null);
   const [forYouRefreshNonce, setForYouRefreshNonce] = useState(0);
+  const feedSessionRef = useRef(0);
+  const feedLoadMoreLockRef = useRef(false);
+  const feedNextOffsetRef = useRef(0);
 
   // Saved Snapshots state
   const [snapshots, setSnapshots] = useState<FeedbackSnapshot[]>([]);
@@ -195,7 +201,7 @@ export function App() {
     if (activeTab === 'chart') {
       document.title = `${symbol} (${timeframe}) | NiftyPulse`;
     } else if (activeTab === 'for-you') {
-      document.title = 'For You | NiftyPulse';
+      document.title = 'Feed | NiftyPulse';
     } else {
       document.title = 'Saved Snapshots | NiftyPulse';
     }
@@ -317,26 +323,87 @@ export function App() {
     return () => controller.abort();
   }, [symbol, timeframe, activeIndicators, similarRefreshNonce]);
 
-  // Fetch For You recommendations whenever filters or feedback change
+  // Fetch Feed page 0 whenever filters or explicit refreshes change
   useEffect(() => {
     const controller = new AbortController();
+    feedSessionRef.current += 1;
+    const sessionId = feedSessionRef.current;
+    feedLoadMoreLockRef.current = false;
+    feedNextOffsetRef.current = 0;
     setForYouLoading(true);
+    setForYouLoadingMore(false);
     setForYouError(null);
 
     api
-      .getForYou(forYouTimeframe, forYouMode, 18, controller.signal)
+      .getForYou(forYouTimeframe, forYouMode, FEED_PAGE_SIZE, 0, controller.signal)
       .then((res) => {
+        if (feedSessionRef.current !== sessionId) return;
+        feedNextOffsetRef.current = res.items.length;
         setForYouData(res);
+        setForYouDirty(false);
         setForYouLoading(false);
       })
       .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
-        setForYouError(err instanceof Error ? err.message : 'Failed to load For You feed');
+        if (controller.signal.aborted || feedSessionRef.current !== sessionId) return;
+        setForYouError(err instanceof Error ? err.message : 'Failed to load Feed');
         setForYouLoading(false);
       });
 
     return () => controller.abort();
   }, [forYouTimeframe, forYouMode, forYouRefreshNonce]);
+
+  const handleLoadMoreFeed = useCallback(() => {
+    if (!forYouData || forYouLoading || feedLoadMoreLockRef.current) return;
+    const totalEligible = forYouData.total_eligible ?? forYouData.items.length;
+    const hasMore = forYouData.has_more ?? feedNextOffsetRef.current < totalEligible;
+    if (!hasMore) return;
+
+    const sessionId = feedSessionRef.current;
+    const nextOffset = feedNextOffsetRef.current;
+    feedLoadMoreLockRef.current = true;
+    setForYouLoadingMore(true);
+
+    api
+      .getForYou(forYouTimeframe, forYouMode, FEED_PAGE_SIZE, nextOffset)
+      .then((res) => {
+        if (feedSessionRef.current !== sessionId) return;
+        const advancedOffset = nextOffset + res.items.length;
+        feedNextOffsetRef.current = advancedOffset;
+        setForYouData((prev) => {
+          if (!prev) return res;
+          const seen = new Set(prev.items.map((item) => item.symbol));
+          const merged = [...prev.items];
+          for (const item of res.items) {
+            if (!seen.has(item.symbol)) {
+              seen.add(item.symbol);
+              merged.push(item);
+            }
+          }
+          const nextTotal = Math.max(res.total_eligible ?? merged.length, merged.length);
+          const nextHasMore =
+            res.items.length > 0 && (res.has_more ?? advancedOffset < nextTotal);
+          return {
+            ...prev,
+            items: merged,
+            offset: res.offset ?? nextOffset,
+            total_eligible: nextTotal,
+            has_more: nextHasMore,
+            compute_ms: res.compute_ms,
+          };
+        });
+      })
+      .catch((err: unknown) => {
+        if (feedSessionRef.current !== sessionId) return;
+        const msg = err instanceof Error ? err.message : 'Failed to load more setups';
+        pushToast(msg, 'error');
+      })
+      .finally(() => {
+        if (feedSessionRef.current === sessionId) {
+          feedLoadMoreLockRef.current = false;
+          setForYouLoadingMore(false);
+        }
+      });
+  }, [forYouData, forYouLoading, forYouTimeframe, forYouMode, pushToast]);
 
   const refreshSnapshots = useCallback(async () => {
     setSnapshotsLoading(true);
@@ -453,6 +520,7 @@ export function App() {
       action: FeedbackAction,
       indicatorsForSnapshot: IndicatorConfig[],
       windowEnd?: string | null,
+      preserveFeedOrder = false,
     ) => {
       const key = `${targetSymbol}:${targetTimeframe}`;
       setPendingFeedbackKey(key);
@@ -503,7 +571,12 @@ export function App() {
         );
 
         setSnapshots((prev) => [res.snapshot, ...prev.filter((s) => s.id !== res.snapshot.id)]);
-        setForYouRefreshNonce((n) => n + 1);
+
+        if (preserveFeedOrder) {
+          setForYouDirty(true);
+        } else {
+          setForYouRefreshNonce((n) => n + 1);
+        }
 
         pushToast(
           action === 'like'
@@ -549,7 +622,7 @@ export function App() {
 
   const handleForYouFeedback = useCallback(
     (item: ForYouItem, action: FeedbackAction) => {
-      void submitFeedback(item.symbol, item.timeframe, action, [], item.window_end);
+      void submitFeedback(item.symbol, item.timeframe, action, [], item.window_end, true);
     },
     [submitFeedback],
   );
@@ -645,9 +718,12 @@ export function App() {
 
   const showOnboarding = !guideDismissed && snapshots.length === 0;
   const nextThemeLabel = resolvedTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+  const feedTotalEligible = forYouData?.total_eligible ?? forYouData?.items.length ?? 0;
+  const feedHasMore =
+    forYouData?.has_more ?? (forYouData ? forYouData.items.length < feedTotalEligible : false);
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell${activeTab === 'for-you' ? ' is-feed-tab' : ''}`}>
       <a href="#workspace-main" className="skip-link visually-hidden">
         Skip to workspace
       </a>
@@ -706,7 +782,7 @@ export function App() {
                 tabIndex={activeTab === 'for-you' ? 0 : -1}
                 onClick={() => setActiveTab('for-you')}
               >
-                <span>For You</span>
+                <span>Feed</span>
                 {learnedCount > 0 && (
                   <span className="tab-count" title="Saved feedback signals">
                     {learnedCount}
@@ -806,7 +882,7 @@ export function App() {
                   <strong>Quick start:</strong>
                   <span>
                     Inspect a chart, compare Similar setups on the right, then click Like or Dislike
-                    to train your personalized For You feed.
+                    to train your personalized Feed.
                   </span>
                 </p>
                 <button
@@ -821,36 +897,49 @@ export function App() {
               </div>
             )}
 
+            {/* Full-Width Single-Row Looping Index & ETF Strip */}
+            <div className="index-marquee-bar" aria-label="Market indices and ETFs">
+              <div className="index-marquee-viewport">
+                <div className="index-marquee-track">
+                  {[0, 1].map((copyIdx) => (
+                    <div
+                      key={copyIdx}
+                      className="index-marquee-group"
+                      role={copyIdx === 0 ? 'group' : undefined}
+                      aria-label={copyIdx === 0 ? 'Benchmark indices and ETFs' : undefined}
+                      aria-hidden={copyIdx === 1 ? 'true' : undefined}
+                    >
+                      {QUICK_INDICES.map((idx) => {
+                        const info = universeBySymbol.get(idx.symbol);
+                        const isSelected = symbol === idx.symbol;
+                        const up = (info?.change_pct ?? 0) >= 0;
+                        return (
+                          <button
+                            key={`${copyIdx}-${idx.symbol}`}
+                            type="button"
+                            className={`index-chip${isSelected ? ' is-active' : ''}`}
+                            aria-current={copyIdx === 0 && isSelected ? 'true' : undefined}
+                            tabIndex={copyIdx === 1 ? -1 : undefined}
+                            title={`Load ${idx.symbol} chart`}
+                            onClick={() => setSymbol(idx.symbol)}
+                          >
+                            <span>{idx.shortLabel}</span>
+                            {info && (
+                              <span className={`num ${up ? 'text-bull' : 'text-bear'}`}>
+                                {formatPct(info.change_pct)}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
             <div className="desk-layout">
               <section className="chart-column" aria-label="Interactive chart workspace">
-                {/* Quick Benchmark Index Strip */}
-                <div className="index-strip">
-                  <div className="index-chips" role="group" aria-label="Benchmark indices">
-                    {QUICK_INDICES.map((idx) => {
-                      const info = universeBySymbol.get(idx.symbol);
-                      const isSelected = symbol === idx.symbol;
-                      const up = (info?.change_pct ?? 0) >= 0;
-                      return (
-                        <button
-                          key={idx.symbol}
-                          type="button"
-                          className="index-chip"
-                          aria-current={isSelected ? 'true' : undefined}
-                          title={`Load ${idx.symbol} chart`}
-                          onClick={() => setSymbol(idx.symbol)}
-                        >
-                          <span>{idx.shortLabel}</span>
-                          {info && (
-                            <span className={`num ${up ? 'text-bull' : 'text-bear'}`}>
-                              {formatPct(info.change_pct)}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
                 {/* Chart Header + Actions */}
                 <div className="chart-header">
                   <div className="chart-header-top">
@@ -1092,10 +1181,14 @@ export function App() {
         )}
 
         {activeTab === 'for-you' && (
-          <div role="tabpanel" aria-labelledby="tab-for-you">
+          <div className="feed-tabpanel" role="tabpanel" aria-labelledby="tab-for-you">
             <ForYouView
               data={forYouData}
               loading={forYouLoading}
+              loadingMore={forYouLoadingMore}
+              hasMore={feedHasMore}
+              totalEligible={feedTotalEligible}
+              dirty={forYouDirty}
               error={forYouError}
               timeframe={forYouTimeframe}
               mode={forYouMode}
@@ -1103,6 +1196,7 @@ export function App() {
               onChangeTimeframe={setForYouTimeframe}
               onChangeMode={setForYouMode}
               onRefresh={() => setForYouRefreshNonce((n) => n + 1)}
+              onLoadMore={handleLoadMoreFeed}
               onOpenAndFindSimilar={handleOpenFromForYou}
               onFeedback={handleForYouFeedback}
               pendingFeedbackKey={pendingFeedbackKey}

@@ -1,6 +1,7 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CandleBar, MiniIndicatorSeries } from '../types/api';
 import type { ResolvedTheme } from '../lib/theme';
+import { formatPrice } from '../lib/format';
 
 interface MiniCandleChartProps {
   symbol: string;
@@ -8,6 +9,8 @@ interface MiniCandleChartProps {
   indicators?: MiniIndicatorSeries[];
   theme?: ResolvedTheme;
   height?: number;
+  fillContainer?: boolean;
+  showPriceGuides?: boolean;
 }
 
 const MINI_PALETTE = {
@@ -16,7 +19,9 @@ const MINI_PALETTE = {
     bear: '#d16d6d',
     volUp: 'rgba(78, 168, 133, 0.36)',
     volDown: 'rgba(209, 109, 109, 0.36)',
-    refLine: 'rgba(189, 204, 226, 0.18)',
+    refLine: 'rgba(189, 204, 226, 0.22)',
+    gridLine: 'rgba(189, 204, 226, 0.08)',
+    labelText: '#8e9eb4',
     divider: 'rgba(189, 204, 226, 0.14)',
     bbMid: '#9aa4d8',
     macdLine: '#75a9d6',
@@ -28,7 +33,9 @@ const MINI_PALETTE = {
     bear: '#c45858',
     volUp: 'rgba(47, 140, 104, 0.28)',
     volDown: 'rgba(196, 88, 88, 0.28)',
-    refLine: 'rgba(34, 50, 74, 0.16)',
+    refLine: 'rgba(34, 50, 74, 0.18)',
+    gridLine: 'rgba(34, 50, 74, 0.07)',
+    labelText: '#627389',
     divider: 'rgba(34, 50, 74, 0.12)',
     bbMid: '#6873b8',
     macdLine: '#3871a3',
@@ -64,11 +71,42 @@ export function MiniCandleChart({
   indicators = [],
   theme = 'dark',
   height = 96,
+  fillContainer = false,
+  showPriceGuides = false,
 }: MiniCandleChartProps) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [measured, setMeasured] = useState<{ w: number; h: number }>({
+    w: showPriceGuides ? 360 : 320,
+    h: height,
+  });
+
+  useEffect(() => {
+    if (!fillContainer && !showPriceGuides) return;
+    const el = hostRef.current;
+    if (!el) return;
+
+    const update = () => {
+      const nextW = Math.floor(el.clientWidth);
+      const nextH = fillContainer ? Math.floor(el.clientHeight) : height;
+      if (nextW > 40 && nextH > 40) {
+        setMeasured((prev) =>
+          prev.w === nextW && prev.h === nextH ? prev : { w: nextW, h: nextH },
+        );
+      }
+    };
+
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [fillContainer, showPriceGuides, height]);
+
   const palette = MINI_PALETTE[theme];
-  const width = 320;
-  const padX = 6;
-  const padTop = 7;
+  const width = fillContainer || showPriceGuides ? measured.w : 320;
+  const svgHeight = fillContainer ? measured.h : height;
+  const padLeft = showPriceGuides ? 10 : 6;
+  const padRight = showPriceGuides ? 58 : 6;
+  const padTop = showPriceGuides ? 14 : 7;
 
   const hasRsi = indicators.some((ind) => ind.pane === 'rsi' && ind.values.length > 0);
   const hasMacd = indicators.some(
@@ -77,12 +115,12 @@ export function MiniCandleChart({
       (ind.values.length > 0 || (ind.extra_lines.histogram?.length ?? 0) > 0),
   );
   const hasVolume = indicators.some((ind) => ind.pane === 'volume');
-  const rsiStripHeight = hasRsi ? 20 : 0;
-  const macdStripHeight = !hasRsi && hasMacd ? 20 : 0;
-  const volStripHeight = hasVolume ? 14 : 0;
-  const padBottom = 6 + rsiStripHeight + macdStripHeight + volStripHeight;
+  const rsiStripHeight = hasRsi ? (showPriceGuides ? 32 : 20) : 0;
+  const macdStripHeight = !hasRsi && hasMacd ? (showPriceGuides ? 32 : 20) : 0;
+  const volStripHeight = hasVolume ? (showPriceGuides ? 24 : 14) : 0;
+  const padBottom = (showPriceGuides ? 12 : 6) + rsiStripHeight + macdStripHeight + volStripHeight;
 
-  const mainPlotHeight = Math.max(40, height - padTop - padBottom);
+  const mainPlotHeight = Math.max(44, svgHeight - padTop - padBottom);
 
   const computed = useMemo(() => {
     if (candles.length === 0) return null;
@@ -115,16 +153,16 @@ export function MiniCandleChart({
 
     if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) return null;
     const span = maxVal - minVal || Math.max(1, maxVal * 0.02);
-    const paddedMin = minVal - span * 0.05;
-    const paddedMax = maxVal + span * 0.05;
+    const paddedMin = minVal - span * 0.06;
+    const paddedMax = maxVal + span * 0.06;
     const paddedSpan = paddedMax - paddedMin;
 
     const n = candles.length;
-    const plotW = width - padX * 2;
+    const plotW = Math.max(40, width - padLeft - padRight);
     const step = plotW / Math.max(1, n);
-    const bodyW = Math.max(1.8, Math.min(6.5, step * 0.64));
+    const bodyW = Math.max(2, Math.min(showPriceGuides ? 9 : 6.5, step * 0.64));
 
-    const xAt = (idx: number) => padX + idx * step + step / 2;
+    const xAt = (idx: number) => padLeft + idx * step + step / 2;
     const yAt = (val: number) => padTop + ((paddedMax - val) / paddedSpan) * mainPlotHeight;
 
     const candleShapes = candles.map((bar, idx) => {
@@ -132,7 +170,7 @@ export function MiniCandleChart({
       const isUp = bar.close >= bar.open;
       const topY = yAt(Math.max(bar.open, bar.close));
       const botY = yAt(Math.min(bar.open, bar.close));
-      const bodyH = Math.max(1.2, botY - topY);
+      const bodyH = Math.max(1.4, botY - topY);
       return {
         idx,
         x,
@@ -174,11 +212,11 @@ export function MiniCandleChart({
       const volTop = padTop + mainPlotHeight + 4;
       const maxVol = Math.max(...candles.map((c) => c.volume || 0), 1);
       volBars = candleShapes.map((c) => {
-        const h = Math.max(1, ((c.volume || 0) / maxVol) * (volStripHeight - 3));
+        const h = Math.max(1, ((c.volume || 0) / maxVol) * (volStripHeight - 4));
         return {
           idx: c.idx,
           x: c.bodyX,
-          y: volTop + (volStripHeight - 3) - h,
+          y: volTop + (volStripHeight - 4) - h,
           w: c.bodyW,
           h,
           color: c.isUp ? palette.volUp : palette.volDown,
@@ -188,15 +226,13 @@ export function MiniCandleChart({
 
     let rsiPath = '';
     let rsiColor: string = palette.defaultOverlay;
-    let rsiLatest: number | null = null;
     const rsiTop = padTop + mainPlotHeight + volStripHeight + 4;
     if (hasRsi) {
       const rsiInd = indicators.find((ind) => ind.pane === 'rsi');
       if (rsiInd) {
         rsiColor = rsiInd.color ?? palette.defaultOverlay;
-        rsiLatest = rsiInd.latest_value ?? null;
         const rsiY = (val: number) =>
-          rsiTop + ((100 - Math.max(0, Math.min(100, val))) / 100) * (rsiStripHeight - 4);
+          rsiTop + ((100 - Math.max(0, Math.min(100, val))) / 100) * (rsiStripHeight - 5);
         rsiPath = buildPolylinePath(rsiInd.values, xAt, rsiY);
       }
     }
@@ -214,7 +250,7 @@ export function MiniCandleChart({
         if (allVals.length > 0) {
           const maxAbs = Math.max(...allVals.map((v) => Math.abs(v)), 0.01);
           const macdY = (val: number) =>
-            macdTop + ((maxAbs - val) / (2 * maxAbs)) * (macdStripHeight - 4);
+            macdTop + ((maxAbs - val) / (2 * maxAbs)) * (macdStripHeight - 5);
           macdLinePath = buildPolylinePath(macdInd.values, xAt, macdY);
           if (macdInd.extra_lines.signal) {
             macdSignalPath = buildPolylinePath(macdInd.extra_lines.signal, xAt, macdY);
@@ -223,28 +259,40 @@ export function MiniCandleChart({
       }
     }
 
-    const lastCloseY = yAt(candles[candles.length - 1].close);
+    const lastClose = candles[candles.length - 1].close;
+    const lastCloseY = yAt(lastClose);
+    const midVal = (maxVal + minVal) / 2;
+    const guideLevels = showPriceGuides
+      ? [
+          { y: yAt(maxVal), label: formatPrice(maxVal) },
+          { y: yAt(midVal), label: formatPrice(midVal) },
+          { y: yAt(minVal), label: formatPrice(minVal) },
+        ]
+      : [];
+
     return {
       candleShapes,
       overlayPaths,
       volBars,
       rsiPath,
       rsiColor,
-      rsiLatest,
       rsiTop,
       macdLinePath,
       macdSignalPath,
       macdTop,
       lastCloseY,
+      guideLevels,
     };
   }, [
     candles,
     indicators,
     palette,
     width,
-    padX,
+    padLeft,
+    padRight,
     padTop,
     mainPlotHeight,
+    showPriceGuides,
     hasVolume,
     volStripHeight,
     hasRsi,
@@ -253,35 +301,54 @@ export function MiniCandleChart({
     macdStripHeight,
   ]);
 
-  if (!computed) {
-    return (
-      <div
-        style={{
-          blockSize: `${height}px`,
-          display: 'grid',
-          placeItems: 'center',
-          color: 'var(--text-muted)',
-          fontSize: 'var(--text-sm)',
-        }}
-      >
-        No candle preview
-      </div>
-    );
-  }
-
-  return (
+  const svgNode = !computed ? (
+    <div
+      style={{
+        blockSize: fillContainer ? '100%' : `${height}px`,
+        display: 'grid',
+        placeItems: 'center',
+        color: 'var(--text-muted)',
+        fontSize: 'var(--text-sm)',
+      }}
+    >
+      No candle preview
+    </div>
+  ) : (
     <svg
       role="img"
-      aria-label={`${symbol} mini candlestick chart preview`}
-      viewBox={`0 0 ${width} ${height}`}
+      aria-label={`${symbol} candlestick chart preview`}
+      viewBox={`0 0 ${width} ${svgHeight}`}
       width="100%"
-      height={height}
-      preserveAspectRatio="none"
+      height={fillContainer ? '100%' : svgHeight}
+      preserveAspectRatio={fillContainer || showPriceGuides ? 'xMidYMid meet' : 'none'}
       style={{ display: 'block' }}
     >
+      {computed.guideLevels.map((g, idx) => (
+        <g key={`guide-${idx}`}>
+          <line
+            x1={padLeft}
+            x2={width - padRight}
+            y1={g.y}
+            y2={g.y}
+            stroke={palette.gridLine}
+            strokeWidth="1"
+          />
+          <text
+            x={width - 4}
+            y={g.y + 3.5}
+            textAnchor="end"
+            fill={palette.labelText}
+            fontSize="10.5"
+            fontFamily="var(--font-mono)"
+          >
+            {g.label}
+          </text>
+        </g>
+      ))}
+
       <line
-        x1={padX}
-        x2={width - padX}
+        x1={padLeft}
+        x2={width - padRight}
         y1={computed.lastCloseY}
         y2={computed.lastCloseY}
         stroke={palette.refLine}
@@ -297,7 +364,7 @@ export function MiniCandleChart({
             y1={c.wickTop}
             y2={c.wickBot}
             stroke={c.color}
-            strokeWidth="1"
+            strokeWidth={showPriceGuides ? '1.3' : '1'}
           />
           <rect
             x={c.bodyX}
@@ -305,7 +372,7 @@ export function MiniCandleChart({
             width={c.bodyW}
             height={c.bodyH}
             fill={c.color}
-            rx="0.6"
+            rx="0.7"
           />
         </g>
       ))}
@@ -316,7 +383,7 @@ export function MiniCandleChart({
           d={line.d}
           fill="none"
           stroke={line.color}
-          strokeWidth="1.35"
+          strokeWidth={showPriceGuides ? '1.6' : '1.35'}
           strokeDasharray={line.dashed ? '3 2' : undefined}
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -337,8 +404,8 @@ export function MiniCandleChart({
       {computed.rsiPath && (
         <g>
           <line
-            x1={padX}
-            x2={width - padX}
+            x1={padLeft}
+            x2={width - padRight}
             y1={computed.rsiTop}
             y2={computed.rsiTop}
             stroke={palette.divider}
@@ -348,7 +415,7 @@ export function MiniCandleChart({
             d={computed.rsiPath}
             fill="none"
             stroke={computed.rsiColor}
-            strokeWidth="1.25"
+            strokeWidth={showPriceGuides ? '1.5' : '1.25'}
             strokeLinejoin="round"
           />
         </g>
@@ -357,8 +424,8 @@ export function MiniCandleChart({
       {computed.macdLinePath && (
         <g>
           <line
-            x1={padX}
-            x2={width - padX}
+            x1={padLeft}
+            x2={width - padRight}
             y1={computed.macdTop}
             y2={computed.macdTop}
             stroke={palette.divider}
@@ -368,7 +435,7 @@ export function MiniCandleChart({
             d={computed.macdLinePath}
             fill="none"
             stroke={palette.macdLine}
-            strokeWidth="1.2"
+            strokeWidth="1.25"
             strokeLinejoin="round"
           />
           {computed.macdSignalPath && (
@@ -376,7 +443,7 @@ export function MiniCandleChart({
               d={computed.macdSignalPath}
               fill="none"
               stroke={palette.macdSignal}
-              strokeWidth="1.05"
+              strokeWidth="1.1"
               strokeLinejoin="round"
             />
           )}
@@ -384,4 +451,21 @@ export function MiniCandleChart({
       )}
     </svg>
   );
+
+  if (fillContainer || showPriceGuides) {
+    return (
+      <div
+        ref={hostRef}
+        style={{
+          inlineSize: '100%',
+          blockSize: fillContainer ? '100%' : `${height}px`,
+          minBlockSize: 0,
+        }}
+      >
+        {svgNode}
+      </div>
+    );
+  }
+
+  return svgNode;
 }

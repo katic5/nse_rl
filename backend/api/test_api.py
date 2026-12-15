@@ -553,6 +553,90 @@ def test_stateless_firestore_bridge_endpoints(client: TestClient) -> None:
     assert client.get("/api/feedback").json()["total"] == 0
 
 
+def test_feed_full_universe_pagination_and_12_index_strip(client: TestClient) -> None:
+    """Verify full-universe Feed pagination aliases and all 12 index strip symbols."""
+    index_strip = [
+        "NIFTY 50",
+        "NIFTY BANK",
+        "SENSEX",
+        "NIFTY NEXT 50",
+        "NIFTY MIDCAP 50",
+        "NIFTY SMLCAP 50",
+        "NIFTY IT",
+        "NIFTY AUTO",
+        "NIFTY REALTY",
+        "NIFTY PHARMA",
+        "NIFTY METAL",
+        "GOLDBEES",
+    ]
+    universe_syms = {item["symbol"] for item in client.get("/api/universe").json()["items"]}
+    for sym in index_strip:
+        assert sym in universe_syms, f"Missing index strip symbol: {sym}"
+        r_chart = client.get(f"/api/chart/{sym}", params={"timeframe": "1D", "bars": 60})
+        assert r_chart.status_code == 200
+        assert len(r_chart.json()["candles"]) >= 40
+
+    # Paginate across the entire eligible universe via GET /api/feed with zero duplicates
+    seen: list[str] = []
+    offset = 0
+    page_size = 150
+    total_eligible = None
+    while True:
+        r_page = client.get(
+            "/api/feed",
+            params={"timeframe": "1D", "mode": "all", "limit": page_size, "offset": offset},
+        )
+        assert r_page.status_code == 200
+        page = r_page.json()
+        if total_eligible is None:
+            total_eligible = page["total_eligible"]
+            assert total_eligible >= 510
+        assert page["offset"] == offset
+        assert page["total_eligible"] == total_eligible
+        seen.extend(item["symbol"] for item in page["items"])
+        offset += len(page["items"])
+        if not page["has_more"]:
+            break
+    assert len(seen) == total_eligible
+    assert len(set(seen)) == total_eligible
+
+    # Out-of-bounds offset returns empty slice cleanly
+    r_oob = client.get("/api/for-you", params={"timeframe": "1D", "limit": 24, "offset": 9999})
+    assert r_oob.status_code == 200
+    assert r_oob.json()["items"] == []
+    assert r_oob.json()["has_more"] is False
+
+    # Stateless POST /api/feed alias supports offset pagination with descending exploit scores
+    snap = client.post(
+        "/api/snapshot-preview",
+        json={"symbol": "RELIANCE", "timeframe": "1D", "action": "like", "active_indicators": []},
+    ).json()
+    p1 = client.post(
+        "/api/feed",
+        json={
+            "timeframe": "1D",
+            "mode": "exploit",
+            "limit": 24,
+            "offset": 0,
+            "feedback_snapshots": [snap],
+        },
+    ).json()
+    p2 = client.post(
+        "/api/feed",
+        json={
+            "timeframe": "1D",
+            "mode": "exploit",
+            "limit": 24,
+            "offset": 24,
+            "feedback_snapshots": [snap],
+        },
+    ).json()
+    assert p1["has_more"] is True
+    assert p1["total_eligible"] == p2["total_eligible"]
+    assert p1["items"][-1]["affinity_score"] >= p2["items"][0]["affinity_score"]
+    assert {i["symbol"] for i in p1["items"]}.isdisjoint({i["symbol"] for i in p2["items"]})
+
+
 # ---------------------------------------------------------------------------
 # Layouts CRUD & Persistence Across Restarts
 # ---------------------------------------------------------------------------

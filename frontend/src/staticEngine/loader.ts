@@ -79,6 +79,7 @@ export interface StaticMetaJson {
   health: HealthResponse & { static_mode?: boolean };
   factor_keys?: string[];
   factor_labels?: Record<string, string>;
+  index_strip_symbols?: string[];
   sectors: string[];
   universe: StaticUniverseMeta[];
 }
@@ -175,10 +176,24 @@ const SYMBOL_ALIASES: Record<string, string> = {
   '^NSEBANK': 'NIFTY BANK',
   '^BSESN': 'SENSEX',
   'BSE SENSEX': 'SENSEX',
+  NIFTYNEXT50: 'NIFTY NEXT 50',
+  '^NSMIDCP': 'NIFTY NEXT 50',
+  NIFTYMIDCAP50: 'NIFTY MIDCAP 50',
+  '^NSEMDCP50': 'NIFTY MIDCAP 50',
   NIFTYSMLCAP50: 'NIFTY SMLCAP 50',
   'NIFTY SMALLCAP 50': 'NIFTY SMLCAP 50',
   NIFTYSMALLCAP50: 'NIFTY SMLCAP 50',
-  NIFTYMIDCAP50: 'NIFTY MIDCAP 50',
+  NIFTYIT: 'NIFTY IT',
+  '^CNXIT': 'NIFTY IT',
+  NIFTYAUTO: 'NIFTY AUTO',
+  '^CNXAUTO': 'NIFTY AUTO',
+  NIFTYREALTY: 'NIFTY REALTY',
+  '^CNXREALTY': 'NIFTY REALTY',
+  NIFTYPHARMA: 'NIFTY PHARMA',
+  '^CNXPHARMA': 'NIFTY PHARMA',
+  NIFTYMETAL: 'NIFTY METAL',
+  '^CNXMETAL': 'NIFTY METAL',
+  'GOLDBEES.NS': 'GOLDBEES',
 };
 
 let metaPromise: Promise<StaticMetaJson> | null = null;

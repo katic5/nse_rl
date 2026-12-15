@@ -42,6 +42,7 @@ PRIOR_PRECISION = 1.2
 OBS_NOISE_VAR = 0.40
 CONTRASTIVE_NOISE_VAR = 0.30
 MAX_CONTRASTIVE_LIKES_PER_DISLIKE = 3
+EXPLORE_TOP_WINDOW = 48
 FACTOR_DIM_SCALE = 10.0 / len(FACTOR_KEYS)
 
 
@@ -767,6 +768,19 @@ def get_taste_profile(feedback_snapshots: list[Any] | None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _RankedCandidate:
+    """Lightweight ranked Feed entry materialized lazily for the requested page slice."""
+
+    cand_i: int
+    affinity_score: float
+    rec_type: str  # "exploit" | "explore" | "cold_start"
+    cluster_id: str | None
+    cluster_label: str | None
+    probe_hypothesis: str | None = None
+    highlight_factors: tuple[str, ...] | None = None
+
+
 def _build_for_you_item(
     meta: UniverseEntry,
     base: ChartBaseFeatures,
@@ -776,7 +790,7 @@ def _build_for_you_item(
     cluster_id: str | None = None,
     cluster_label: str | None = None,
     probe_hypothesis: str | None = None,
-    highlight_factors: list[str] | None = None,
+    highlight_factors: list[str] | tuple[str, ...] | None = None,
     disliked_factors: list[str] | None = None,
 ) -> dict[str, Any]:
     explanation, reasons = explain_recommendation(
@@ -784,7 +798,7 @@ def _build_for_you_item(
         rec_type=rec_type,
         cluster_label=cluster_label,
         probe_hypothesis=probe_hypothesis,
-        highlight_factors=highlight_factors,
+        highlight_factors=list(highlight_factors) if highlight_factors else None,
         disliked_factors=disliked_factors,
     )
     return {
@@ -809,31 +823,19 @@ def _build_for_you_item(
     }
 
 
-def _cold_start_recommend(
+def _cold_start_rank_all(
     index: TimeframeFeatureIndex,
-    timeframe: str,
-    limit: int,
-    exclude_snapshots: set[tuple[str, str, str]],
-) -> list[dict[str, Any]]:
-    """Return a balanced, high-signal multi-archetype showcase when 0 feedback exists."""
-    n = len(index.bases)
-    if n == 0:
-        return []
-
-    eligible = [
-        i
-        for i in range(n)
-        if (index.symbols[i], timeframe, index.bases[i].window_end) not in exclude_snapshots
-    ]
+    eligible: list[int],
+) -> list[_RankedCandidate]:
+    """Rank ALL eligible symbols via round-robin across 6 market archetypes (0 duplicates)."""
     if not eligible:
         return []
 
-    # Score every eligible candidate against each archetype
-    ranked_per_arch: list[tuple[str, str, list[tuple[int, float, list[str]]]]] = []
+    ranked_per_arch: list[tuple[str, str, tuple[str, ...], list[tuple[int, float]]]] = []
     for arch_id, arch_label, weights in _COLD_START_ARCHETYPES:
-        scored: list[tuple[int, float, list[str]]] = []
-        pos_keys = [k for k, w in weights.items() if w > 0]
-        pos_sum = sum(w for w in weights.values() if w > 0)
+        scored: list[tuple[int, float]] = []
+        pos_keys = tuple(k for k, w in weights.items() if w > 0)
+        denom = sum(abs(w) for w in weights.values())
         for i in eligible:
             f = index.bases[i].factor_scores
             raw = 0.0
@@ -841,38 +843,33 @@ def _cold_start_recommend(
                 if w >= 0:
                     raw += w * f[k]
                 else:
-                    # Negative weight rewards low value of that factor (e.g. pre-breakout)
                     raw += abs(w) * (1.0 - f[k])
-            denom = pos_sum + sum(abs(w) for w in weights.values() if w < 0)
             score = (raw / max(denom, EPS)) * 100.0
-            # Slight preference for stocks over indices on For You cold start
             if index.meta[i].asset_type == "index":
                 score -= 4.0
-            scored.append((i, score, pos_keys))
-        scored.sort(key=lambda x: x[1], reverse=True)
-        ranked_per_arch.append((arch_id, arch_label, scored))
+            scored.append((i, float(np.clip(score, 0.0, 99.9))))
+        scored.sort(key=lambda x: (-round(x[1], 1), -x[1], index.symbols[x[0]]))
+        ranked_per_arch.append((arch_id, arch_label, pos_keys, scored))
 
-    # Round-robin across archetypes with light sector diversity
-    items: list[dict[str, Any]] = []
+    full_ranked: list[_RankedCandidate] = []
     chosen: set[int] = set()
     cursors = [0] * len(ranked_per_arch)
+    target_total = len(eligible)
 
-    while len(items) < limit:
+    while len(full_ranked) < target_total:
         added_any = False
-        for a_idx, (arch_id, arch_label, scored) in enumerate(ranked_per_arch):
-            if len(items) >= limit:
+        for a_idx, (arch_id, arch_label, pos_keys, scored) in enumerate(ranked_per_arch):
+            if len(full_ranked) >= target_total:
                 break
             while cursors[a_idx] < len(scored):
-                cand_i, score, pos_keys = scored[cursors[a_idx]]
+                cand_i, score = scored[cursors[a_idx]]
                 cursors[a_idx] += 1
                 if cand_i in chosen:
                     continue
                 chosen.add(cand_i)
-                items.append(
-                    _build_for_you_item(
-                        meta=index.meta[cand_i],
-                        base=index.bases[cand_i],
-                        timeframe=timeframe,
+                full_ranked.append(
+                    _RankedCandidate(
+                        cand_i=cand_i,
                         affinity_score=score,
                         rec_type="cold_start",
                         cluster_id=arch_id,
@@ -885,39 +882,34 @@ def _cold_start_recommend(
         if not added_any:
             break
 
-    return items
+    return full_ranked
 
 
 def recommend_for_you(
     universe: list[UniverseEntry | dict[str, Any]] | dict[str, UniverseEntry | dict[str, Any]] | None = None,
     feedback_snapshots: list[Any] | None = None,
     timeframe: str = "1D",
-    limit: int = 18,
+    limit: int = 24,
     mode: str = "all",
     cache: UniverseFeatureCache | None = None,
     explore_ratio: float = 0.28,
+    offset: int = 0,
 ) -> dict[str, Any]:
-    """Generate multi-modal personalized + active exploration recommendations."""
+    """Generate full-universe paginated personalized + active exploration Feed."""
     t0 = time.perf_counter()
     index, _ = _ensure_index(universe, timeframe, cache)
     parsed = _parse_snapshots(feedback_snapshots)
     taste_profile = get_taste_profile(feedback_snapshots)
+
+    resolved_offset = max(0, int(offset))
+    resolved_limit = max(1, int(limit))
+    norm_mode = (mode or "all").strip().lower()
 
     # Suppress ONLY exact already-rated (symbol, timeframe, window_end) snapshots.
     # NEVER blacklist a ticker symbol across different chart dates/structures!
     rated_snapshots: set[tuple[str, str, str]] = {
         (s.symbol, s.timeframe, s.window_end) for s in parsed
     }
-
-    if len(parsed) == 0:
-        items = _cold_start_recommend(index, timeframe, limit, rated_snapshots)
-        return {
-            "timeframe": timeframe,
-            "mode": mode,
-            "items": items,
-            "taste_profile": taste_profile,
-            "compute_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
 
     n = len(index.bases)
     eligible_mask = np.array(
@@ -928,12 +920,43 @@ def recommend_for_you(
         dtype=bool,
     )
     eligible_indices = np.flatnonzero(eligible_mask)
+    total_eligible = len(eligible_indices)
 
-    if len(eligible_indices) == 0:
+    if total_eligible == 0:
         return {
             "timeframe": timeframe,
-            "mode": mode,
+            "mode": norm_mode,
             "items": [],
+            "total_eligible": 0,
+            "offset": resolved_offset,
+            "has_more": False,
+            "taste_profile": taste_profile,
+            "compute_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    if len(parsed) == 0:
+        full_cold = _cold_start_rank_all(index, eligible_indices.tolist())
+        page_slice = full_cold[resolved_offset : resolved_offset + resolved_limit]
+        items = [
+            _build_for_you_item(
+                meta=index.meta[rc.cand_i],
+                base=index.bases[rc.cand_i],
+                timeframe=timeframe,
+                affinity_score=rc.affinity_score,
+                rec_type=rc.rec_type,
+                cluster_id=rc.cluster_id,
+                cluster_label=rc.cluster_label,
+                highlight_factors=rc.highlight_factors,
+            )
+            for rc in page_slice
+        ]
+        return {
+            "timeframe": timeframe,
+            "mode": norm_mode,
+            "items": items,
+            "total_eligible": total_eligible,
+            "offset": resolved_offset,
+            "has_more": (resolved_offset + len(items)) < total_eligible,
             "taste_profile": taste_profile,
             "compute_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -951,10 +974,9 @@ def recommend_for_you(
     # 1. Bayesian linear preference score & predictive uncertainty (LinUCB info gain)
     bayes_pred = np.tanh((x_mat @ mu) * 0.9)  # in [-1, 1]
     bayes_01 = 0.5 * (bayes_pred + 1.0)
-    # Predictive std: sqrt(x_i^T Sigma x_i)
     quad_var = np.einsum("ij,jk,ik->i", x_mat, sigma, x_mat)
     pred_std = np.sqrt(np.maximum(quad_var, 0.0))
-    max_std = float(np.max(pred_std[eligible_indices])) if len(eligible_indices) > 0 else 1.0
+    max_std = float(np.max(pred_std[eligible_indices]))
     info_gain_01 = pred_std / max(max_std, EPS)
 
     # 2. Dislike repulsion strictly in chart-structure + factor space (NEVER by ticker)
@@ -992,7 +1014,7 @@ def recommend_for_you(
         else 0.12
     )
 
-    # 3. Multi-modal cluster affinities (N, K)
+    # 3. Multi-modal cluster affinities (N, K) with gentle peak alignment across K >= 2 clusters
     k_clusters = len(clusters)
     cluster_aff = np.zeros((n, k_clusters), dtype=np.float64)
     for k_idx, cl in enumerate(clusters):
@@ -1010,173 +1032,142 @@ def recommend_for_you(
             1.0,
         )
 
+    if k_clusters >= 2:
+        c_max = np.max(cluster_aff[eligible_indices, :], axis=0)
+        global_peak = float(np.max(c_max))
+        cal_aff = np.empty_like(cluster_aff)
+        for k_idx in range(k_clusters):
+            scale_k = (
+                min(1.25, global_peak / float(c_max[k_idx]))
+                if float(c_max[k_idx]) >= 0.50
+                else 1.0
+            )
+            cal_aff[:, k_idx] = np.clip(cluster_aff[:, k_idx] * scale_k, 0.0, 0.999)
+    else:
+        cal_aff = cluster_aff
+
     max_cluster_aff = (
         np.max(cluster_aff, axis=1)
         if k_clusters > 0
         else np.clip(bayes_01 - total_dislike_penalty, 0.0, 1.0)
     )
 
-    # 4. Determine Exploit vs Explore slot budget
-    norm_mode = (mode or "all").strip().lower()
-    if norm_mode == "exploit":
-        n_explore = 0
-        n_exploit = limit
-    elif norm_mode == "explore":
-        n_exploit = 0
-        n_explore = limit
-    else:
-        if k_clusters == 0:
-            # Only dislikes exist: lean heavily into exploration
-            n_explore = max(1, round(limit * 0.65))
-            n_exploit = limit - n_explore
-        else:
-            n_explore = max(1, round(limit * explore_ratio))
-            if limit >= 6:
-                n_explore = max(2, n_explore)
-            n_exploit = max(0, limit - n_explore)
-
-    chosen: set[int] = set()
-    exploit_items: list[dict[str, Any]] = []
-    explore_items: list[dict[str, Any]] = []
+    eligible_list = eligible_indices.tolist()
 
     # ------------------------------------------------------------------
-    # 5. EXPLOIT selection: round-robin across ALL discovered clusters!
+    # 4. Full-universe EXPLOIT order (100% strictly non-increasing confidence)
     # ------------------------------------------------------------------
-    if n_exploit > 0:
-        if k_clusters > 0:
-            # Pre-rank eligible candidates per cluster
-            per_cluster_ranked: list[list[int]] = []
-            for k_idx in range(k_clusters):
-                order = sorted(
-                    eligible_indices.tolist(),
-                    key=lambda idx_i: float(cluster_aff[idx_i, k_idx]),
-                    reverse=True,
-                )
-                per_cluster_ranked.append(order)
-
-            cursors = [0] * k_clusters
-            while len(exploit_items) < n_exploit:
-                progressed = False
-                for k_idx, cl in enumerate(clusters):
-                    if len(exploit_items) >= n_exploit:
-                        break
-                    ranked = per_cluster_ranked[k_idx]
-                    while cursors[k_idx] < len(ranked):
-                        cand_i = ranked[cursors[k_idx]]
-                        cursors[k_idx] += 1
-                        if cand_i in chosen:
-                            continue
-                        chosen.add(cand_i)
-                        score = float(cluster_aff[cand_i, k_idx]) * 100.0
-                        exploit_items.append(
-                            _build_for_you_item(
-                                meta=index.meta[cand_i],
-                                base=index.bases[cand_i],
-                                timeframe=timeframe,
-                                affinity_score=score,
-                                rec_type="exploit",
-                                cluster_id=cl.id,
-                                cluster_label=cl.label,
-                                highlight_factors=cl.top_factors,
-                                disliked_factors=disliked_factor_keys,
-                            )
-                        )
-                        progressed = True
-                        break
-                if not progressed:
-                    break
-        else:
-            # Only dislikes recorded: pick highest Bayesian score away from dislikes
-            order = sorted(
-                eligible_indices.tolist(),
-                key=lambda idx_i: float(bayes_01[idx_i] - total_dislike_penalty[idx_i]),
-                reverse=True,
+    exploit_order: list[_RankedCandidate] = []
+    if k_clusters > 0:
+        # Compute within-cluster rank for clean multi-modal tie-breaking at top of Feed
+        rank_in_cluster: list[dict[int, int]] = []
+        for k_idx in range(k_clusters):
+            ordered_k = sorted(
+                eligible_list,
+                key=lambda i: (-float(cal_aff[i, k_idx]), index.symbols[i]),
             )
-            for cand_i in order[:n_exploit]:
-                chosen.add(cand_i)
-                score = (
-                    float(np.clip(bayes_01[cand_i] - total_dislike_penalty[cand_i], 0.0, 1.0))
-                    * 100.0
+            rank_in_cluster.append({sym_i: r for r, sym_i in enumerate(ordered_k)})
+
+        exploit_rows: list[tuple[float, int, int, float, str, int]] = []
+        for i in eligible_list:
+            best_k = int(np.argmax(cal_aff[i]))
+            raw_val = float(cal_aff[i, best_k])
+            disp_score = round(float(np.clip(raw_val * 100.0, 0.0, 99.9)), 1)
+            exploit_rows.append(
+                (-disp_score, rank_in_cluster[best_k][i], best_k, -raw_val, index.symbols[i], i)
+            )
+        exploit_rows.sort()
+
+        for neg_disp, _, best_k, _, _, cand_i in exploit_rows:
+            cl = clusters[best_k]
+            exploit_order.append(
+                _RankedCandidate(
+                    cand_i=cand_i,
+                    affinity_score=-neg_disp,
+                    rec_type="exploit",
+                    cluster_id=cl.id,
+                    cluster_label=cl.label,
+                    highlight_factors=tuple(cl.top_factors),
                 )
-                exploit_items.append(
-                    _build_for_you_item(
-                        meta=index.meta[cand_i],
-                        base=index.bases[cand_i],
-                        timeframe=timeframe,
-                        affinity_score=score,
-                        rec_type="exploit",
-                        cluster_id="bayes_safe",
-                        cluster_label="Away From Disliked Style",
-                        disliked_factors=disliked_factor_keys,
-                    )
+            )
+    else:
+        safe_scores = np.clip(bayes_01 - total_dislike_penalty, 0.0, 1.0)
+        safe_rows = sorted(
+            eligible_list,
+            key=lambda i: (
+                -round(float(safe_scores[i]) * 100.0, 1),
+                -float(safe_scores[i]),
+                index.symbols[i],
+            ),
+        )
+        for cand_i in safe_rows:
+            exploit_order.append(
+                _RankedCandidate(
+                    cand_i=cand_i,
+                    affinity_score=round(float(safe_scores[cand_i]) * 100.0, 1),
+                    rec_type="exploit",
+                    cluster_id="bayes_safe",
+                    cluster_label="Away From Disliked Style",
                 )
+            )
 
     # ------------------------------------------------------------------
-    # 6. EXPLORE selection: Counterfactual Factor Isolation + Info Gain
+    # 5. Full-universe EXPLORE order (vectorized counterfactual probes + LinUCB)
     # ------------------------------------------------------------------
-    if n_explore > 0:
+    explore_order: list[_RankedCandidate] = []
+    if norm_mode != "exploit":
         probes = _build_counterfactual_probes(clusters, mu, uncertainties, dislikes)
+        novelty_vec = 1.0 - 0.55 * np.clip((max_cluster_aff - 0.76) / 0.24, 0.0, 1.0)
+        base_probe_mult = (0.58 + 0.42 * info_gain_01) * novelty_vec * (1.0 - total_dislike_penalty)
 
-        # Score eligible remaining candidates for each counterfactual probe
-        probe_rankings: list[tuple[_ProbeSpec, list[tuple[int, float]]]] = []
-        for probe in probes:
+        probe_rankings: list[tuple[int, _ProbeSpec, list[tuple[int, float]]]] = []
+        for p_idx, probe in enumerate(probes):
             keep_ids = [FACTOR_KEYS.index(k) for k in probe.keep_factors]
             drop_ids = [FACTOR_KEYS.index(k) for k in probe.drop_factors]
-
-            scored_p: list[tuple[int, float]] = []
-            for cand_i in eligible_indices.tolist():
-                if cand_i in chosen:
-                    continue
-                f_row = f_mat[cand_i]
-                keep_score = (
-                    float(np.mean([f_row[j] for j in keep_ids])) if keep_ids else 0.5
+            keep_vec = np.mean(f_mat[:, keep_ids], axis=1) if keep_ids else np.full(n, 0.5)
+            if drop_ids:
+                drop_vec = np.mean(1.0 - f_mat[:, drop_ids], axis=1)
+                cf_fit_vec = np.power(np.clip(keep_vec, 0.0, 1.0), 1.1) * np.power(
+                    np.clip(drop_vec, 0.0, 1.0), 1.1
                 )
-                drop_score = (
-                    float(np.mean([1.0 - f_row[j] for j in drop_ids])) if drop_ids else 0.75
-                )
-                # Both keeping target factor HIGH and dropping contrasted factor LOW matter
-                cf_fit = (keep_score ** 1.1) * (drop_score ** 1.1) if drop_ids else keep_score
+            else:
+                cf_fit_vec = np.clip(keep_vec, 0.0, 1.0)
+            p_vals = cf_fit_vec * base_probe_mult
+            scored_p = sorted(
+                ((i, float(p_vals[i])) for i in eligible_list),
+                key=lambda x: (-x[1], index.symbols[x[0]]),
+            )
+            probe_rankings.append((p_idx, probe, scored_p))
 
-                # Reward novelty away from already-saturated liked clusters (avoid repeating Exploit)
-                novelty = 1.0 - 0.55 * float(max(0.0, (max_cluster_aff[cand_i] - 0.76) / 0.24))
-                # Combine counterfactual fit with Bayesian predictive uncertainty & dislike safety
-                probe_val = (
-                    cf_fit
-                    * (0.58 + 0.42 * float(info_gain_01[cand_i]))
-                    * novelty
-                    * (1.0 - float(total_dislike_penalty[cand_i]))
-                )
-                scored_p.append((cand_i, probe_val))
-
-            scored_p.sort(key=lambda x: x[1], reverse=True)
-            probe_rankings.append((probe, scored_p))
-
-        # Round-robin across counterfactual probes so Explore covers multiple hypotheses
+        # Round-robin across counterfactual probes for diverse high-value hypotheses first
+        probe_seen: set[int] = set()
         p_cursors = [0] * len(probe_rankings)
-        while len(explore_items) < n_explore and probe_rankings:
+        probe_cap = (
+            min(total_eligible, max(len(probe_rankings) * 8, EXPLORE_TOP_WINDOW))
+            if norm_mode == "explore"
+            else min(total_eligible, EXPLORE_TOP_WINDOW)
+        )
+        while len(explore_order) < probe_cap and probe_rankings:
             progressed = False
-            for p_idx, (probe, scored_p) in enumerate(probe_rankings):
-                if len(explore_items) >= n_explore:
+            for p_idx, probe, scored_p in probe_rankings:
+                if len(explore_order) >= probe_cap:
                     break
                 while p_cursors[p_idx] < len(scored_p):
                     cand_i, p_val = scored_p[p_cursors[p_idx]]
                     p_cursors[p_idx] += 1
-                    if cand_i in chosen:
+                    if cand_i in probe_seen:
                         continue
-                    chosen.add(cand_i)
-                    # Calibrate exploration score to intuitive 45-92 range
+                    probe_seen.add(cand_i)
                     aff_score = float(np.clip(35.0 + p_val * 62.0, 20.0, 94.0))
-                    explore_items.append(
-                        _build_for_you_item(
-                            meta=index.meta[cand_i],
-                            base=index.bases[cand_i],
-                            timeframe=timeframe,
-                            affinity_score=aff_score,
+                    explore_order.append(
+                        _RankedCandidate(
+                            cand_i=cand_i,
+                            affinity_score=round(aff_score, 1),
                             rec_type="explore",
                             cluster_id=f"probe_{p_idx + 1}",
                             cluster_label=probe.tag_label,
                             probe_hypothesis=probe.hypothesis,
-                            highlight_factors=probe.keep_factors,
+                            highlight_factors=tuple(probe.keep_factors),
                         )
                     )
                     progressed = True
@@ -1184,22 +1175,28 @@ def recommend_for_you(
             if not progressed:
                 break
 
-        # Fallback pure LinUCB uncertainty fill if probe pool ran dry
-        if len(explore_items) < n_explore:
-            rem = [i for i in eligible_indices.tolist() if i not in chosen]
+        # Complete full-universe explore order via LinUCB uncertainty when mode == "explore"
+        # or if explore_order still has fewer entries than needed
+        if norm_mode == "explore" and len(explore_order) < total_eligible:
+            rem = [i for i in eligible_list if i not in probe_seen]
             rem.sort(
-                key=lambda i: float(info_gain_01[i]) * (1.0 - float(total_dislike_penalty[i])),
-                reverse=True,
+                key=lambda i: (
+                    -(float(info_gain_01[i]) * (1.0 - float(total_dislike_penalty[i]))),
+                    index.symbols[i],
+                )
             )
-            for cand_i in rem[: n_explore - len(explore_items)]:
-                chosen.add(cand_i)
-                aff_score = float(np.clip(45.0 + info_gain_01[cand_i] * 42.0, 30.0, 90.0))
-                explore_items.append(
-                    _build_for_you_item(
-                        meta=index.meta[cand_i],
-                        base=index.bases[cand_i],
-                        timeframe=timeframe,
-                        affinity_score=aff_score,
+            for cand_i in rem:
+                aff_score = float(
+                    np.clip(
+                        45.0 + info_gain_01[cand_i] * (1.0 - total_dislike_penalty[cand_i]) * 42.0,
+                        15.0,
+                        90.0,
+                    )
+                )
+                explore_order.append(
+                    _RankedCandidate(
+                        cand_i=cand_i,
+                        affinity_score=round(aff_score, 1),
                         rec_type="explore",
                         cluster_id="probe_ucb",
                         cluster_label="Probe: High-Uncertainty Setup",
@@ -1210,30 +1207,97 @@ def recommend_for_you(
                     )
                 )
 
-    # 7. Interleave Exploit and Explore cleanly (e.g. 2-3 Exploit cards, then 1 Explore card)
+    # ------------------------------------------------------------------
+    # 6. Assemble deterministic full-universe sequence & slice [offset : offset + limit]
+    # ------------------------------------------------------------------
     if norm_mode == "exploit":
-        final_items = exploit_items[:limit]
+        full_ranked = exploit_order
     elif norm_mode == "explore":
-        final_items = explore_items[:limit]
+        full_ranked = explore_order
     else:
-        final_items = []
+        top_window = min(total_eligible, EXPLORE_TOP_WINDOW)
+        if k_clusters == 0:
+            n_explore_top = max(1, round(top_window * 0.50)) if explore_ratio > 0 else 0
+            stride = 1
+        elif explore_ratio <= 0.0 or total_eligible < 2:
+            n_explore_top = 0
+            stride = top_window
+        else:
+            eff_ratio = min(float(explore_ratio), 0.25)
+            n_explore_top = max(1, round(top_window * eff_ratio))
+            stride = max(2, round((1.0 - eff_ratio) / max(eff_ratio, 0.05)))
+
+        full_ranked = []
+        used: set[int] = set()
         e_ptr = 0
         x_ptr = 0
-        stride = max(2, round(len(exploit_items) / max(1, len(explore_items))))
-        while e_ptr < len(exploit_items) or x_ptr < len(explore_items):
-            for _ in range(stride):
-                if e_ptr < len(exploit_items):
-                    final_items.append(exploit_items[e_ptr])
+        explore_emitted = 0
+
+        while len(full_ranked) < total_eligible:
+            emitted_exploit = 0
+            while emitted_exploit < stride and e_ptr < len(exploit_order):
+                rc = exploit_order[e_ptr]
+                e_ptr += 1
+                if rc.cand_i in used:
+                    continue
+                used.add(rc.cand_i)
+                full_ranked.append(rc)
+                emitted_exploit += 1
+                if len(full_ranked) >= total_eligible:
+                    break
+
+            if explore_emitted < n_explore_top and len(full_ranked) < total_eligible:
+                while x_ptr < len(explore_order):
+                    x_rc = explore_order[x_ptr]
+                    x_ptr += 1
+                    if x_rc.cand_i in used:
+                        continue
+                    used.add(x_rc.cand_i)
+                    full_ranked.append(x_rc)
+                    explore_emitted += 1
+                    break
+                else:
+                    # Exhausted explore pool -> stop trying to emit more explore probes
+                    n_explore_top = explore_emitted
+
+            # After top-window explore quota is fulfilled, emit all remaining Exploit candidates
+            if explore_emitted >= n_explore_top:
+                while e_ptr < len(exploit_order):
+                    rc = exploit_order[e_ptr]
                     e_ptr += 1
-            if x_ptr < len(explore_items):
-                final_items.append(explore_items[x_ptr])
-                x_ptr += 1
-        final_items = final_items[:limit]
+                    if rc.cand_i in used:
+                        continue
+                    used.add(rc.cand_i)
+                    full_ranked.append(rc)
+                break
+
+            if emitted_exploit == 0 and e_ptr >= len(exploit_order):
+                break
+
+    page_slice = full_ranked[resolved_offset : resolved_offset + resolved_limit]
+    items = [
+        _build_for_you_item(
+            meta=index.meta[rc.cand_i],
+            base=index.bases[rc.cand_i],
+            timeframe=timeframe,
+            affinity_score=rc.affinity_score,
+            rec_type=rc.rec_type,
+            cluster_id=rc.cluster_id,
+            cluster_label=rc.cluster_label,
+            probe_hypothesis=rc.probe_hypothesis,
+            highlight_factors=rc.highlight_factors,
+            disliked_factors=disliked_factor_keys if rc.rec_type == "exploit" else None,
+        )
+        for rc in page_slice
+    ]
 
     return {
         "timeframe": timeframe,
         "mode": norm_mode,
-        "items": final_items,
+        "items": items,
+        "total_eligible": total_eligible,
+        "offset": resolved_offset,
+        "has_more": (resolved_offset + len(items)) < total_eligible,
         "taste_profile": taste_profile,
         "compute_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }

@@ -195,10 +195,11 @@ export const api = {
   async getForYou(
     timeframe: Timeframe,
     mode: ForYouMode = 'all',
-    limit = 18,
+    limit = 24,
+    offset = 0,
     signal?: AbortSignal,
   ): Promise<ForYouResponse> {
-    if (IS_STATIC_MODE) return staticApi.getForYou(timeframe, mode, limit);
+    if (IS_STATIC_MODE) return staticApi.getForYou(timeframe, mode, limit, offset);
     if (isCloudSessionActive()) {
       return request<ForYouResponse>('/for-you', {
         method: 'POST',
@@ -206,6 +207,7 @@ export const api = {
           timeframe,
           mode,
           limit,
+          offset,
           feedback_snapshots: getCachedCloudSnapshots(),
         }),
         signal,
@@ -215,6 +217,7 @@ export const api = {
       timeframe,
       mode,
       limit: String(limit),
+      offset: String(offset),
     });
     return request<ForYouResponse>(`/for-you?${query.toString()}`, { signal });
   },

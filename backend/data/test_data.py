@@ -42,6 +42,7 @@ from .indicators import (
 from .storage import (
     BENCHMARK_FALLBACK_INDICES,
     DEFAULT_SYMBOL,
+    INDEX_STRIP_SYMBOLS,
     INDEX_SYMBOLS,
     OHLCV_COLUMNS,
     MarketDataStore,
@@ -198,6 +199,13 @@ class TestStorageUnit:
         assert normalize_symbol("^NSEI") == "NIFTY 50"
         assert normalize_symbol("reliance.ns") == "RELIANCE"
         assert normalize_symbol("nifty smallcap 50") == "NIFTY SMLCAP 50"
+        assert normalize_symbol("^NSMIDCP") == "NIFTY NEXT 50"
+        assert normalize_symbol("^CNXIT") == "NIFTY IT"
+        assert normalize_symbol("^CNXAUTO") == "NIFTY AUTO"
+        assert normalize_symbol("^CNXREALTY") == "NIFTY REALTY"
+        assert normalize_symbol("^CNXPHARMA") == "NIFTY PHARMA"
+        assert normalize_symbol("^CNXMETAL") == "NIFTY METAL"
+        assert normalize_symbol("goldbees.ns") == "GOLDBEES"
 
         # 10 business days = 2 full Mon-Fri weeks
         dates = pd.bdate_range("2026-01-05", periods=10)  # 2026-01-05 is Monday
@@ -301,11 +309,15 @@ class TestPopulatedDatabaseQuality:
 
         health = store.get_health_summary()
         assert health["status"] == "ok"
-        assert health["stocks_loaded"] >= 495, f"Expected ~500 Nifty 500 stocks, got {health['stocks_loaded']}"
-        for idx in (DEFAULT_SYMBOL, *BENCHMARK_FALLBACK_INDICES):
-            assert idx in health["indices_loaded"], f"Missing required benchmark index: {idx}"
+        assert health["universe_size"] == 512
+        assert health["stocks_loaded"] >= 500, f"Expected 500+ stocks/ETFs, got {health['stocks_loaded']}"
+        assert len(INDEX_STRIP_SYMBOLS) == 12
+        for idx in (DEFAULT_SYMBOL, *BENCHMARK_FALLBACK_INDICES, *INDEX_SYMBOLS):
+            assert idx in health["indices_loaded"], f"Missing required index: {idx}"
+        assert store.get_symbol_info("GOLDBEES") is not None
+        assert store.get_symbol_info("GOLDBEES").sector == "Gold ETF"
         assert set(health["timeframes_available"]) >= {"1D", "1W", "1H"}
-        assert health["hourly_cached_count"] >= 50
+        assert health["hourly_cached_count"] >= 500
 
         sectors = store.get_sectors()
         assert len(sectors) >= 12, f"Expected real NSE sectors, got {len(sectors)}"
@@ -313,7 +325,7 @@ class TestPopulatedDatabaseQuality:
     def test_real_ohlcv_depth_across_timeframes(self) -> None:
         store = get_store()
 
-        for sym in (*INDEX_SYMBOLS, "RELIANCE", "TCS", "HDFCBANK"):
+        for sym in (*INDEX_STRIP_SYMBOLS, "RELIANCE", "TCS", "HDFCBANK"):
             df_1d = store.get_ohlcv(sym, "1D")
             assert len(df_1d) >= 350, f"{sym} 1D has too few bars: {len(df_1d)}"
             assert (df_1d["close"] > 0).all()
@@ -387,19 +399,20 @@ class TestStaticExport:
                 refresh_bhavcopy=True,
                 bars_1d=252,
                 bars_1w=104,
-                bars_1h=75,
+                bars_1h=68,
             )
 
         assert summary["bhavcopy"]["status"] == "skipped_on_error"
         meta = json.loads((out_dir / "meta.json").read_text())
         assert meta["health"]["static_mode"] is True
         assert meta["health"]["cache_ready"] is True
+        assert meta["index_strip_symbols"] == list(INDEX_STRIP_SYMBOLS)
         assert len(meta["factor_keys"]) == 18
         assert "upper_wick_rejection" in meta["factor_keys"]
         assert len(meta["factor_labels"]) == 18
         assert len(meta["universe"]) == 2
 
-        for tf_lower, max_bars in (("1d", 252), ("1w", 104), ("1h", 75)):
+        for tf_lower, max_bars in (("1d", 252), ("1w", 104), ("1h", 68)):
             tf_doc = json.loads((out_dir / f"tf_{tf_lower}.json").read_text())
             bin_bytes = (out_dir / f"ohlcv_{tf_lower}.bin").read_bytes()
             f32 = np.frombuffer(bin_bytes, dtype="<f4")
@@ -447,7 +460,8 @@ class TestStaticExport:
 
         meta = json.loads((static_dir / "meta.json").read_text())
         assert meta["health"]["static_mode"] is True
-        assert meta["health"]["universe_size"] == 505
+        assert meta["health"]["universe_size"] == 512
+        assert meta["index_strip_symbols"] == list(INDEX_STRIP_SYMBOLS)
         assert len(meta["factor_keys"]) == 18
         assert {
             "upper_wick_rejection",
@@ -461,14 +475,17 @@ class TestStaticExport:
         }.issubset(set(meta["factor_keys"]))
         assert len(meta["sectors"]) >= 18
 
-        for tf_lower, min_syms in (("1d", 500), ("1w", 500), ("1h", 495)):
+        for tf_lower, min_syms in (("1d", 510), ("1w", 510), ("1h", 505)):
             tf_doc = json.loads((static_dir / f"tf_{tf_lower}.json").read_text())
             bin_size = (static_dir / f"ohlcv_{tf_lower}.bin").stat().st_size
             assert bin_size == tf_doc["total_bars"] * 5 * 4
             assert len(tf_doc["factor_keys"]) == 18
             assert tf_doc["factor_keys"] == meta["factor_keys"]
             assert len(tf_doc["symbols"]) >= min_syms
-            nifty = next(s for s in tf_doc["symbols"] if s["symbol"] == "NIFTY 50")
+            by_sym = {s["symbol"]: s for s in tf_doc["symbols"]}
+            for strip_sym in INDEX_STRIP_SYMBOLS:
+                assert strip_sym in by_sym, f"{strip_sym} missing from tf_{tf_lower}.json"
+            nifty = by_sym["NIFTY 50"]
             assert len(nifty["factors"]) == 18
             assert len(decode_time_runs(nifty["time_runs"])) == nifty["count"]
             f32 = np.frombuffer((static_dir / f"ohlcv_{tf_lower}.bin").read_bytes(), dtype="<f4")

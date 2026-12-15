@@ -25,10 +25,10 @@ Signed-in users sync frozen feedback snapshots, saved chart layouts, and UI pref
 
 ## Core Capabilities
 
-- **Market Data Layer (`backend/data/`):** Stores historical OHLCV data for Nifty 500 stocks and benchmark indices (`NIFTY 50`, `NIFTY BANK`, `SENSEX`, `NIFTY SMLCAP 50`) across `1H`, `1D`, and `1W` timeframes. Includes an official NSE Bhavcopy fetcher for EOD updates and vectorized indicator calculations.
-- **Similarity and Preference Engine (`backend/engine/`):** Computes scale-invariant candlestick similarity with optional indicator-aware weighting. Keeps candlesticks as the majority weight when indicators are active. Learns multi-modal preferences across 18 human-readable structural factors with near-miss contrastive learning and active exploration probes.
+- **Market Data Layer (`backend/data/`):** Stores historical OHLCV data for Nifty 500 stocks, `GOLDBEES`, and 11 benchmark and sector indices (`NIFTY 50`, `NIFTY BANK`, `SENSEX`, `NIFTY NEXT 50`, `NIFTY MIDCAP 50`, `NIFTY SMLCAP 50`, `NIFTY IT`, `NIFTY AUTO`, `NIFTY REALTY`, `NIFTY PHARMA`, `NIFTY METAL`) across `1H`, `1D`, and `1W` timeframes. Includes an official NSE Bhavcopy fetcher for EOD updates and vectorized indicator calculations.
+- **Similarity and Preference Engine (`backend/engine/`):** Computes scale-invariant candlestick similarity with optional indicator-aware weighting. Keeps candlesticks as the majority weight when indicators are active. Learns multi-modal preferences across 18 human-readable structural factors with near-miss contrastive learning, active exploration probes, and full-universe ranked Feed pagination.
 - **FastAPI Backend and Persistence (`backend/api/`):** Exposes REST endpoints on port `8000` with in-memory cache warmup at startup. Persists frozen chart feedback snapshots and saved chart layouts in `backend/db/app_state.db`.
-- **Interactive Frontend (`frontend/`):** Uses React, TypeScript, Vite, and TradingView `lightweight-charts` on port `5173`. Provides interactive candlestick charts, indicator overlays, saved layouts, Similar Setups previews, a personalized For You feed, and a Saved Snapshots view.
+- **Interactive Frontend (`frontend/`):** Uses React, TypeScript, Vite, and TradingView `lightweight-charts` on port `5173`. Provides a full-width 12-symbol looping index strip, interactive candlestick charts, indicator overlays, saved layouts, Similar Setups previews, a full-universe infinite `Feed` (with a full-screen vertical snap layout on mobile), and a Saved Snapshots view.
 
 ## Quick Start
 
@@ -76,8 +76,8 @@ npm run dev -- --host 127.0.0.1 --port 5173
 | `POST` | `/api/snapshot-preview` | Extract a frozen chart snapshot without writing to local SQLite. |
 | `GET` | `/api/feedback` | List all saved feedback snapshots in reverse chronological order. |
 | `DELETE` | `/api/feedback/{id}` | Delete a saved feedback snapshot and return the updated taste profile. |
-| `GET` | `/api/for-you` | Return personalized Exploit, Explore, or Cold Start setups with taste profile data. |
-| `POST` | `/api/for-you` | Return personalized setups from caller-supplied snapshots without reading SQLite. |
+| `GET` | `/api/feed` (`/api/for-you`) | Return paginated Feed setups (`offset`, `limit`, `total_eligible`, `has_more`) with taste profile data. |
+| `POST` | `/api/feed` (`/api/for-you`) | Return paginated Feed setups from caller-supplied snapshots without reading SQLite. |
 | `POST` | `/api/taste-profile` | Compute a taste profile from caller-supplied snapshots without reading SQLite. |
 | `GET` | `/api/layouts` | List all saved chart layouts. |
 | `POST` | `/api/layouts` | Create a saved chart layout. |

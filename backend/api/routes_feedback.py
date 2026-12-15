@@ -132,6 +132,7 @@ def _build_for_you_response(
     limit: int,
     snapshots: list[FeedbackSnapshot],
     feedback_map: dict[tuple[str, str, str], CurrentFeedback],
+    offset: int = 0,
 ) -> ForYouResponse:
     """Compute personalized Exploit/Explore/Cold-Start setups for the given snapshots."""
     t0 = time.perf_counter()
@@ -149,6 +150,7 @@ def _build_for_you_response(
         limit=limit,
         mode=mode,
         cache=feature_cache,
+        offset=offset,
     )
 
     preview_indicators = _resolve_preview_indicators(snapshots)
@@ -202,6 +204,9 @@ def _build_for_you_response(
         timeframe=timeframe,
         mode=mode,
         items=items,
+        total_eligible=int(result.get("total_eligible", len(items))),
+        offset=int(result.get("offset", offset)),
+        has_more=bool(result.get("has_more", False)),
         taste_profile=taste_profile,
         compute_ms=total_ms,
     )
@@ -270,13 +275,15 @@ def delete_feedback(snapshot_id: str, request: Request) -> FeedbackDeleteRespons
 
 
 @router.get("/for-you", response_model=ForYouResponse)
+@router.get("/feed", response_model=ForYouResponse)
 def get_for_you(
     request: Request,
     timeframe: Annotated[Timeframe, Query()] = "1D",
-    limit: Annotated[int, Query(ge=1, le=50)] = 18,
+    limit: Annotated[int, Query(ge=1, le=600)] = 24,
+    offset: Annotated[int, Query(ge=0)] = 0,
     mode: Annotated[ForYouMode, Query()] = "all",
 ) -> ForYouResponse:
-    """Return personalized Exploit/Explore/Cold-Start chart setups using local SQLite."""
+    """Return paginated personalized Feed setups using local SQLite snapshots."""
     runtime = _get_runtime(request)
     all_snapshots = runtime.db.list_feedback_snapshots()
     feedback_map = runtime.db.get_feedback_lookup_map(timeframe=timeframe)
@@ -287,15 +294,17 @@ def get_for_you(
         limit=limit,
         snapshots=all_snapshots,
         feedback_map=feedback_map,
+        offset=offset,
     )
 
 
 @router.post("/for-you", response_model=ForYouResponse)
+@router.post("/feed", response_model=ForYouResponse)
 def post_for_you(
     payload: ForYouRequest,
     request: Request,
 ) -> ForYouResponse:
-    """Return personalized For You setups using caller-supplied snapshots without SQLite."""
+    """Return paginated personalized Feed setups from caller-supplied snapshots without SQLite."""
     runtime = _get_runtime(request)
     feedback_map = {
         (snap.symbol, snap.timeframe, snap.window_end): CurrentFeedback(
@@ -313,6 +322,7 @@ def post_for_you(
         limit=payload.limit,
         snapshots=payload.feedback_snapshots,
         feedback_map=feedback_map,
+        offset=payload.offset,
     )
 
 

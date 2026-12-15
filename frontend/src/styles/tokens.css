@@ -66,6 +66,10 @@
     --bull-border-light: rgba(47, 140, 104, 0.28);
     --bull-border-dark: rgba(78, 168, 133, 0.34);
 
+    --like-active-bg-light: #247354;
+    --like-active-bg-dark: #2b7c5c;
+    --like-active-ink: #ffffff;
+
     --bear-light: #c45858;
     --bear-dark: #d16d6d;
 
@@ -77,6 +81,10 @@
 
     --bear-border-light: rgba(196, 88, 88, 0.28);
     --bear-border-dark: rgba(209, 109, 109, 0.34);
+
+    --dislike-active-bg-light: #b24343;
+    --dislike-active-bg-dark: #b94b4b;
+    --dislike-active-ink: #ffffff;
 
     /* Calm Nordic Slate-Blue primary accent */
     --accent-primary-light: #3871a3;
@@ -127,10 +135,12 @@
     --bull-text: var(--bull-text-light);
     --bull-bg: var(--bull-bg-light);
     --bull-border: var(--bull-border-light);
+    --like-active-bg: var(--like-active-bg-light);
     --bear: var(--bear-light);
     --bear-text: var(--bear-text-light);
     --bear-bg: var(--bear-bg-light);
     --bear-border: var(--bear-border-light);
+    --dislike-active-bg: var(--dislike-active-bg-light);
     --accent-primary: var(--accent-primary-light);
     --accent-primary-ink: var(--accent-primary-ink-light);
     --accent-primary-bg: var(--accent-primary-bg-light);
@@ -164,10 +174,12 @@
       --bull-text: var(--bull-text-dark);
       --bull-bg: var(--bull-bg-dark);
       --bull-border: var(--bull-border-dark);
+      --like-active-bg: var(--like-active-bg-dark);
       --bear: var(--bear-dark);
       --bear-text: var(--bear-text-dark);
       --bear-bg: var(--bear-bg-dark);
       --bear-border: var(--bear-border-dark);
+      --dislike-active-bg: var(--dislike-active-bg-dark);
       --accent-primary: var(--accent-primary-dark);
       --accent-primary-ink: var(--accent-primary-ink-dark);
       --accent-primary-bg: var(--accent-primary-bg-dark);
@@ -201,10 +213,12 @@
       --bull-text: light-dark(var(--bull-text-light), var(--bull-text-dark));
       --bull-bg: light-dark(var(--bull-bg-light), var(--bull-bg-dark));
       --bull-border: light-dark(var(--bull-border-light), var(--bull-border-dark));
+      --like-active-bg: light-dark(var(--like-active-bg-light), var(--like-active-bg-dark));
       --bear: light-dark(var(--bear-light), var(--bear-dark));
       --bear-text: light-dark(var(--bear-text-light), var(--bear-text-dark));
       --bear-bg: light-dark(var(--bear-bg-light), var(--bear-bg-dark));
       --bear-border: light-dark(var(--bear-border-light), var(--bear-border-dark));
+      --dislike-active-bg: light-dark(var(--dislike-active-bg-light), var(--dislike-active-bg-dark));
       --accent-primary: light-dark(var(--accent-primary-light), var(--accent-primary-dark));
       --accent-primary-ink: light-dark(var(--accent-primary-ink-light), var(--accent-primary-ink-dark));
       --accent-primary-bg: light-dark(var(--accent-primary-bg-light), var(--accent-primary-bg-dark));

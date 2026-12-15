@@ -1,5 +1,14 @@
-import { useMemo, useState } from 'react';
-import { ArrowUpRight, Compass, RefreshCw, ThumbsDown, ThumbsUp } from 'lucide-react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  ArrowUpRight,
+  ChevronUp,
+  Compass,
+  RefreshCw,
+  SlidersHorizontal,
+  ThumbsDown,
+  ThumbsUp,
+  X,
+} from 'lucide-react';
 import type {
   FeedbackAction,
   ForYouItem,
@@ -14,6 +23,10 @@ import { MiniCandleChart } from './MiniCandleChart';
 interface ForYouViewProps {
   data: ForYouResponse | null;
   loading: boolean;
+  loadingMore: boolean;
+  hasMore: boolean;
+  totalEligible: number;
+  dirty: boolean;
   error: string | null;
   timeframe: Timeframe;
   mode: ForYouMode;
@@ -21,6 +34,7 @@ interface ForYouViewProps {
   onChangeTimeframe: (tf: Timeframe) => void;
   onChangeMode: (mode: ForYouMode) => void;
   onRefresh: () => void;
+  onLoadMore: () => void;
   onOpenAndFindSimilar: (item: ForYouItem) => void;
   onFeedback: (item: ForYouItem, action: FeedbackAction) => void;
   pendingFeedbackKey: string | null;
@@ -33,9 +47,28 @@ const STAGE_LABEL: Record<string, string> = {
   multi_modal: 'Multi-modal taste clusters active',
 };
 
+function useIsMobileFeed(): boolean {
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 768px)').matches : false,
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 768px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  return isMobile;
+}
+
 export function ForYouView({
   data,
   loading,
+  loadingMore,
+  hasMore,
+  totalEligible,
+  dirty,
   error,
   timeframe,
   mode,
@@ -43,12 +76,25 @@ export function ForYouView({
   onChangeTimeframe,
   onChangeMode,
   onRefresh,
+  onLoadMore,
   onOpenAndFindSimilar,
   onFeedback,
   pendingFeedbackKey,
 }: ForYouViewProps) {
+  const isMobile = useIsMobileFeed();
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
   const [showAllFactors, setShowAllFactors] = useState(false);
+
+  // Mobile vertical snap feed state
+  const [tasteSheetOpen, setTasteSheetOpen] = useState(false);
+  const [activeSlideIndex, setActiveSlideIndex] = useState(0);
+  const [hasScrolledPastFirst, setHasScrolledPastFirst] = useState(false);
+
+  const desktopSentinelRef = useRef<HTMLDivElement | null>(null);
+  const mobileScrollerRef = useRef<HTMLDivElement | null>(null);
+  const tasteDialogRef = useRef<HTMLDialogElement | null>(null);
+  const tasteTitleId = useId();
+  const scrollRafRef = useRef<number | null>(null);
 
   const profile = data?.taste_profile ?? null;
   const totalFeedback = (profile?.total_likes ?? 0) + (profile?.total_dislikes ?? 0);
@@ -69,25 +115,626 @@ export function ForYouView({
     [sortedBeliefs, showAllFactors],
   );
 
-  const visibleItems = useMemo(() => {
-    const items = data?.items ?? [];
-    if (!selectedClusterId) return items;
-    return items.filter((item) => item.cluster_id === selectedClusterId);
-  }, [data, selectedClusterId]);
+  const loadedItems = useMemo(() => data?.items ?? [], [data]);
+  const effectiveTotal = Math.max(totalEligible, loadedItems.length);
 
+  const visibleItems = useMemo(() => {
+    if (!selectedClusterId) return loadedItems;
+    return loadedItems.filter((item) => item.cluster_id === selectedClusterId);
+  }, [loadedItems, selectedClusterId]);
+
+  const safeSlideIdx =
+    visibleItems.length > 0 ? Math.min(activeSlideIndex, visibleItems.length - 1) : 0;
+
+  // Desktop infinite scroll observer
+  useEffect(() => {
+    if (isMobile) return;
+    const node = desktopSentinelRef.current;
+    if (!node) return;
+    if (!hasMore || loadingMore || loading) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          onLoadMore();
+        }
+      },
+      { rootMargin: '440px 0px' },
+    );
+
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [isMobile, hasMore, loadingMore, loading, onLoadMore, loadedItems.length]);
+
+  // Mobile auto-prefetch whenever user approaches within 5 slides of loaded items
+  useEffect(() => {
+    if (!isMobile) return;
+    if (!hasMore || loadingMore || loading) return;
+    if (visibleItems.length === 0) return;
+    if (safeSlideIdx >= visibleItems.length - 5) {
+      onLoadMore();
+    }
+  }, [isMobile, safeSlideIdx, visibleItems.length, hasMore, loadingMore, loading, onLoadMore]);
+
+  // Native <dialog> sync for mobile Taste Profile sheet
+  useEffect(() => {
+    const dialog = tasteDialogRef.current;
+    if (!dialog) return;
+    if (tasteSheetOpen) {
+      if (!dialog.open) dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [tasteSheetOpen]);
+
+  // Safari fallback for closedby="any" light dismiss
+  useEffect(() => {
+    if (!isMobile) return;
+    const dialog = tasteDialogRef.current;
+    if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+
+    const isOutside = (e: PointerEvent) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+
+    let pressedOutside = false;
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = isOutside(e);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (pressedOutside && isOutside(e)) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    };
+
+    dialog.addEventListener('pointerdown', onPointerDown);
+    dialog.addEventListener('pointerup', onPointerUp);
+    return () => {
+      dialog.removeEventListener('pointerdown', onPointerDown);
+      dialog.removeEventListener('pointerup', onPointerUp);
+    };
+  }, [isMobile]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
+
+  const resetMobileScroll = () => {
+    setActiveSlideIndex(0);
+    setHasScrolledPastFirst(false);
+    mobileScrollerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
+  const handleModeChange = (nextMode: ForYouMode) => {
+    setSelectedClusterId(null);
+    resetMobileScroll();
+    onChangeMode(nextMode);
+  };
+
+  const handleTimeframeChange = (nextTf: Timeframe) => {
+    resetMobileScroll();
+    onChangeTimeframe(nextTf);
+  };
+
+  const handleRefreshClick = () => {
+    resetMobileScroll();
+    onRefresh();
+  };
+
+  const handleMobileScroll = () => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const scroller = mobileScrollerRef.current;
+      if (!scroller) return;
+      const slideHeight = scroller.clientHeight;
+      if (slideHeight <= 0) return;
+      const nextIdx = Math.max(
+        0,
+        Math.min(visibleItems.length - 1, Math.round(scroller.scrollTop / slideHeight)),
+      );
+      setActiveSlideIndex(nextIdx);
+      if (nextIdx > 0) {
+        setHasScrolledPastFirst(true);
+      }
+      if (nextIdx >= visibleItems.length - 5 && hasMore && !loadingMore && !loading) {
+        onLoadMore();
+      }
+    });
+  };
+
+  const renderFactorBars = () => (
+    <div className="factor-list">
+      {visibleBeliefs.map((fb) => {
+        const clamped = Math.max(-1, Math.min(1, fb.weight));
+        const magnitudePct = Math.abs(clamped) * 50;
+        const leftPct = clamped >= 0 ? 50 : 50 - magnitudePct;
+        const barColor =
+          fb.status === 'exploring'
+            ? 'var(--accent-warm)'
+            : clamped >= 0
+              ? 'var(--bull)'
+              : 'var(--bear)';
+
+        const statusText =
+          fb.status === 'exploring'
+            ? 'Exploring'
+            : fb.status === 'liked'
+              ? 'Liked'
+              : fb.status === 'disliked'
+                ? 'Disliked'
+                : 'Neutral';
+
+        const statusClass =
+          fb.status === 'exploring'
+            ? 'text-warm'
+            : fb.status === 'liked'
+              ? 'text-bull'
+              : fb.status === 'disliked'
+                ? 'text-bear'
+                : 'text-muted';
+
+        return (
+          <div key={fb.factor} className="factor-item">
+            <div className="factor-label-row">
+              <span className="factor-name">{fb.label}</span>
+              <span className={statusClass} style={{ fontSize: 'var(--text-sm)' }}>
+                {statusText}
+              </span>
+            </div>
+            <div className="factor-track" aria-hidden="true">
+              <span className="factor-center-tick" />
+              <span
+                className="factor-bar"
+                style={{
+                  insetInlineStart: `${leftPct}%`,
+                  inlineSize: `${Math.max(4, magnitudePct)}%`,
+                  backgroundColor: barColor,
+                  opacity: fb.status === 'neutral' ? 0.45 : 0.9,
+                }}
+              />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+
+  // -------------------------------------------------------------------------
+  // Mobile View (<= 768px): Instagram-Style Full-Screen Vertical Snap Feed
+  // -------------------------------------------------------------------------
+  if (isMobile) {
+    const activeCluster = profile?.clusters.find((c) => c.id === selectedClusterId) ?? null;
+    const displayTotal = selectedClusterId ? visibleItems.length : effectiveTotal;
+
+    return (
+      <div className="feed-mobile-shell" aria-label="Feed">
+        <h1 className="visually-hidden">Feed</h1>
+
+        <div className="feed-mobile-topbar">
+          <div className="segmented" role="group" aria-label="Feed timeframe">
+            {(['1H', '1D', '1W'] as const).map((tf) => (
+              <button
+                key={tf}
+                type="button"
+                className="segmented-item num"
+                aria-pressed={timeframe === tf}
+                onClick={() => handleTimeframeChange(tf)}
+              >
+                {tf}
+              </button>
+            ))}
+          </div>
+
+          <select
+            className="feed-mobile-select"
+            aria-label="Feed recommendation mode"
+            value={mode}
+            onChange={(e) => handleModeChange(e.target.value as ForYouMode)}
+          >
+            <option value="all">All</option>
+            <option value="exploit">Matches</option>
+            <option value="explore">Explore</option>
+          </select>
+
+          <div className="feed-mobile-topbar-right">
+            <button
+              type="button"
+              className={`btn-subtle feed-taste-btn${selectedClusterId ? ' is-active' : ''}`}
+              onClick={() => setTasteSheetOpen(true)}
+              aria-label="Open Taste profile"
+              title="View your Taste profile and factor affinities"
+            >
+              <SlidersHorizontal size={14} aria-hidden="true" />
+              <span>Taste</span>
+              {totalFeedback > 0 && <span className="feed-taste-dot" aria-hidden="true" />}
+            </button>
+
+            <span className="feed-mobile-counter num" aria-live="polite">
+              {visibleItems.length > 0 ? `${safeSlideIdx + 1} / ${displayTotal}` : `0 / ${displayTotal}`}
+            </span>
+          </div>
+        </div>
+
+        {(dirty || activeCluster) && (
+          <div className="feed-mobile-dirty-bar">
+            <span>
+              {activeCluster ? `Style: ${activeCluster.label}` : 'Order updated from your rating'}
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              {activeCluster && (
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  onClick={() => {
+                    setSelectedClusterId(null);
+                    resetMobileScroll();
+                  }}
+                >
+                  All styles
+                </button>
+              )}
+              {dirty && (
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  onClick={handleRefreshClick}
+                  disabled={loading}
+                >
+                  <RefreshCw size={13} aria-hidden="true" />
+                  <span>Refresh</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {error && (
+          <div style={{ padding: '10px' }}>
+            <div className="error-banner" role="alert">
+              <span>{error}</span>
+              <button type="button" className="btn-subtle" onClick={handleRefreshClick}>
+                Retry
+              </button>
+            </div>
+          </div>
+        )}
+
+        {loading && loadedItems.length === 0 ? (
+          <div className="feed-snap-scroller" role="progressbar" aria-label="Loading Feed">
+            <div className="feed-snap-slide">
+              <div className="feed-mobile-card">
+                <div className="skeleton-bar" style={{ inlineSize: '58%' }} />
+                <div className="skeleton-chart" style={{ flex: 1, minBlockSize: '260px' }} />
+                <div className="skeleton-bar" style={{ inlineSize: '84%' }} />
+                <div className="feed-mobile-actions">
+                  <div className="skeleton-bar" style={{ blockSize: '48px', borderRadius: '14px' }} />
+                  <div className="skeleton-bar" style={{ blockSize: '48px', borderRadius: '14px' }} />
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : visibleItems.length === 0 ? (
+          <div className="feed-mobile-empty">
+            <h2 className="section-heading">No setups match this filter</h2>
+            <p>Switch to All styles or another mode to browse Nifty 500 setups.</p>
+            {selectedClusterId ? (
+              <button
+                type="button"
+                className="btn-subtle"
+                onClick={() => {
+                  setSelectedClusterId(null);
+                  resetMobileScroll();
+                }}
+              >
+                Show all styles
+              </button>
+            ) : (
+              <button type="button" className="btn-subtle" onClick={handleRefreshClick}>
+                Refresh feed
+              </button>
+            )}
+          </div>
+        ) : (
+          <div
+            ref={mobileScrollerRef}
+            className="feed-snap-scroller"
+            onScroll={handleMobileScroll}
+            aria-label="Ranked setups feed"
+          >
+            {visibleItems.map((item, idx) => {
+              const isUp = item.change_pct >= 0;
+              const isExplore = item.recommendation_type === 'explore';
+              const isCold = item.recommendation_type === 'cold_start';
+              const liked = item.current_feedback?.action === 'like';
+              const disliked = item.current_feedback?.action === 'dislike';
+              const busy = pendingFeedbackKey === `${item.symbol}:${item.timeframe}`;
+
+              return (
+                <section
+                  key={`${item.symbol}-${item.timeframe}-${item.window_end}`}
+                  className="feed-snap-slide"
+                  aria-label={`${item.symbol} setup ${idx + 1} of ${displayTotal}`}
+                >
+                  <article className={`feed-mobile-card${isExplore ? ' is-explore' : ''}`}>
+                    <div className="feed-mobile-badge-row">
+                      <div className="feed-mobile-badge-left">
+                        {isExplore ? (
+                          <span
+                            className="signal-explore feed-mobile-badge-label"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                          >
+                            <Compass size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
+                            <span className="feed-mobile-badge-label">
+                              {item.cluster_label ?? 'Exploring setup'}
+                            </span>
+                          </span>
+                        ) : isCold ? (
+                          <span className="signal-cold feed-mobile-badge-label">
+                            {item.cluster_label ?? 'Nifty 500 archetype'}
+                          </span>
+                        ) : (
+                          <span className="signal-exploit feed-mobile-badge-label">
+                            {item.cluster_label ?? 'Matches liked style'}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="feed-mobile-badge-right">
+                        <span className="num text-muted" style={{ fontSize: 'var(--text-sm)', fontWeight: 600 }}>
+                          {formatScore(item.affinity_score)}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-subtle feed-mobile-open-btn"
+                          title={`Open ${item.symbol} on the main chart`}
+                          onClick={() => onOpenAndFindSimilar(item)}
+                        >
+                          <span>Open</span>
+                          <ArrowUpRight size={13} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="feed-mobile-symbol-row">
+                      <button
+                        type="button"
+                        className="setup-open-btn"
+                        title={`Open ${item.symbol} chart`}
+                        onClick={() => onOpenAndFindSimilar(item)}
+                      >
+                        <span className="feed-mobile-symbol">{item.symbol}</span>
+                        <span className="setup-sector">
+                          {item.name} · {item.sector}
+                        </span>
+                      </button>
+
+                      <div className="setup-price-block">
+                        <span className="mono" style={{ fontSize: 'var(--text-body)', fontWeight: 600 }}>
+                          {formatPrice(item.last_close)}
+                        </span>
+                        <span
+                          className={`mono ${isUp ? 'text-bull' : 'text-bear'}`}
+                          style={{ fontSize: 'var(--text-sm)', fontWeight: 500 }}
+                        >
+                          {formatPct(item.change_pct)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="feed-mobile-chart-wrap">
+                      <button
+                        type="button"
+                        className="mini-chart-frame is-hero"
+                        aria-label={`Open ${item.symbol} interactive chart`}
+                        title={`Tap to open ${item.symbol} on the main chart`}
+                        onClick={() => onOpenAndFindSimilar(item)}
+                      >
+                        <MiniCandleChart
+                          symbol={item.symbol}
+                          candles={item.mini_candles}
+                          indicators={item.mini_indicators}
+                          theme={theme}
+                          fillContainer
+                          showPriceGuides
+                        />
+                      </button>
+                    </div>
+
+                    <div className="feed-mobile-insight">
+                      <p className="feed-mobile-explanation">{item.explanation}</p>
+                      <div className="reason-line">
+                        <span className="num">{format52wProximity(item.near_52w_high_pct)}</span>
+                        {item.reasons
+                          .filter((reason) => !/52w\s+high/i.test(reason))
+                          .slice(0, 2)
+                          .map((reason) => (
+                            <span key={reason} className="reason-item">
+                              · {reason}
+                            </span>
+                          ))}
+                      </div>
+                    </div>
+
+                    {idx === 0 && !hasScrolledPastFirst && visibleItems.length > 1 && (
+                      <div className="feed-swipe-hint" aria-hidden="true">
+                        <ChevronUp size={14} />
+                        <span>Swipe up for next setup</span>
+                      </div>
+                    )}
+
+                    <div className="feed-mobile-actions">
+                      <button
+                        type="button"
+                        className="feedback-btn dislike feed-mobile-action-btn"
+                        aria-pressed={disliked}
+                        aria-label={`Dislike ${item.symbol}`}
+                        disabled={busy}
+                        onClick={() => onFeedback(item, 'dislike')}
+                      >
+                        <ThumbsDown size={17} aria-hidden="true" />
+                        <span>{disliked ? 'Disliked' : 'Dislike'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="feedback-btn like feed-mobile-action-btn"
+                        aria-pressed={liked}
+                        aria-label={`Like ${item.symbol}`}
+                        disabled={busy}
+                        onClick={() => onFeedback(item, 'like')}
+                      >
+                        <ThumbsUp size={17} aria-hidden="true" />
+                        <span>{liked ? 'Liked' : 'Like'}</span>
+                      </button>
+                    </div>
+                  </article>
+                </section>
+              );
+            })}
+
+            {loadingMore && (
+              <div className="feed-snap-slide" aria-live="polite">
+                <div className="feed-mobile-card" style={{ justifyContent: 'center', alignItems: 'center' }}>
+                  <p className="text-muted">Loading next setups...</p>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Native Taste Profile Sheet Dialog */}
+        <dialog
+          ref={tasteDialogRef}
+          className="modal-dialog taste-dialog"
+          aria-labelledby={tasteTitleId}
+          onClose={() => {
+            if (tasteDialogRef.current) tasteDialogRef.current.returnValue = '';
+            setTasteSheetOpen(false);
+          }}
+          {...({ closedby: 'any' } as Record<string, string>)}
+        >
+          <div className="modal-header">
+            <h2 id={tasteTitleId} className="modal-title">
+              Taste profile
+            </h2>
+            <button
+              type="button"
+              className="btn-subtle"
+              aria-label="Close taste profile"
+              onClick={() => tasteDialogRef.current?.close()}
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
+          </div>
+
+          {profile && (
+            <div className="taste-dialog-body">
+              <div className="taste-col">
+                <span className="text-accent" style={{ fontSize: 'var(--text-sm)', fontWeight: 600 }}>
+                  {STAGE_LABEL[profile.learning_stage] ?? profile.learning_stage}
+                </span>
+
+                <p className="taste-summary">
+                  {totalFeedback === 0
+                    ? 'Like or dislike a few setups in the Feed to teach the engine your eye. Showing diverse Nifty 500 archetypes to start.'
+                    : profile.summary}
+                </p>
+
+                <div className="taste-counts">
+                  <span>
+                    <strong className="num text-bull">{profile.total_likes}</strong> liked
+                  </span>
+                  <span>
+                    <strong className="num text-bear">{profile.total_dislikes}</strong> disliked
+                  </span>
+                  {data && <span className="num">{Math.round(data.compute_ms)}ms scan</span>}
+                </div>
+
+                {profile.clusters.length > 0 && (
+                  <div>
+                    <p className="popover-group-title">Discovered preference clusters</p>
+                    <div className="cluster-filters">
+                      <button
+                        type="button"
+                        className="cluster-filter-btn"
+                        aria-pressed={selectedClusterId === null}
+                        onClick={() => {
+                          setSelectedClusterId(null);
+                          resetMobileScroll();
+                          tasteDialogRef.current?.close();
+                        }}
+                      >
+                        All styles ({effectiveTotal})
+                      </button>
+                      {profile.clusters.map((cluster) => (
+                        <button
+                          key={cluster.id}
+                          type="button"
+                          className="cluster-filter-btn"
+                          aria-pressed={selectedClusterId === cluster.id}
+                          onClick={() => {
+                            setSelectedClusterId((prev) =>
+                              prev === cluster.id ? null : cluster.id,
+                            );
+                            resetMobileScroll();
+                            tasteDialogRef.current?.close();
+                          }}
+                        >
+                          <span>{cluster.label}</span>
+                          <span className="num text-muted">({cluster.size})</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="taste-col">
+                <div className="factor-head-row">
+                  <h3 className="section-heading">Factor affinities</h3>
+                  {sortedBeliefs.length > 8 && (
+                    <button
+                      type="button"
+                      className="factor-toggle-btn num"
+                      aria-expanded={showAllFactors}
+                      onClick={() => setShowAllFactors((prev) => !prev)}
+                    >
+                      {showAllFactors ? 'Show fewer' : `Show all ${sortedBeliefs.length} factors`}
+                    </button>
+                  )}
+                </div>
+                {renderFactorBars()}
+              </div>
+            </div>
+          )}
+        </dialog>
+      </div>
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Desktop View (>= 769px): Spacious Visual-First Ranked Infinite Scroll Feed
+  // -------------------------------------------------------------------------
   return (
-    <div className="page-container">
+    <div className="page-container feed-page">
       <div className="view-header">
         <div className="view-title-block">
-          <h1 className="view-title">For You</h1>
+          <h1 className="view-title">Feed</h1>
           <p className="view-subtitle">
-            Personalized chart setups across Nifty 500 ranked by your saved visual structure
-            preferences and active exploration probes.
+            Full-universe Nifty 500 setups ranked by your saved visual structure preferences and
+            active exploration probes.
           </p>
         </div>
 
         <div className="view-controls">
-          <div className="segmented" role="group" aria-label="Recommendation filter">
+          <div className="segmented" role="group" aria-label="Feed filter">
             {(
               [
                 ['all', 'All'],
@@ -100,24 +747,21 @@ export function ForYouView({
                 type="button"
                 className="segmented-item"
                 aria-pressed={mode === value}
-                onClick={() => {
-                  setSelectedClusterId(null);
-                  onChangeMode(value);
-                }}
+                onClick={() => handleModeChange(value)}
               >
                 {label}
               </button>
             ))}
           </div>
 
-          <div className="segmented" role="group" aria-label="For You timeframe">
+          <div className="segmented" role="group" aria-label="Feed timeframe">
             {(['1H', '1D', '1W'] as const).map((tf) => (
               <button
                 key={tf}
                 type="button"
                 className="segmented-item num"
                 aria-pressed={timeframe === tf}
-                onClick={() => onChangeTimeframe(tf)}
+                onClick={() => handleTimeframeChange(tf)}
               >
                 {tf}
               </button>
@@ -127,9 +771,9 @@ export function ForYouView({
           <button
             type="button"
             className="btn-subtle"
-            onClick={onRefresh}
+            onClick={handleRefreshClick}
             disabled={loading}
-            title="Recompute personalized rankings across Nifty 500"
+            title="Recompute personalized Feed rankings across Nifty 500"
           >
             <RefreshCw size={14} aria-hidden="true" />
             <span>{loading ? 'Updating' : 'Refresh'}</span>
@@ -137,7 +781,7 @@ export function ForYouView({
         </div>
       </div>
 
-      {/* Taste Profile Strip */}
+      {/* Streamlined Taste Profile Strip */}
       {profile && (
         <section className="taste-strip" aria-label="Taste profile">
           <div className="taste-col">
@@ -174,7 +818,7 @@ export function ForYouView({
                     aria-pressed={selectedClusterId === null}
                     onClick={() => setSelectedClusterId(null)}
                   >
-                    All styles ({data?.items.length ?? 0})
+                    All styles ({effectiveTotal})
                   </button>
                   {profile.clusters.map((cluster) => (
                     <button
@@ -214,79 +858,51 @@ export function ForYouView({
               )}
             </div>
 
-            <div className="factor-list">
-              {visibleBeliefs.map((fb) => {
-                const clamped = Math.max(-1, Math.min(1, fb.weight));
-                const magnitudePct = Math.abs(clamped) * 50;
-                const leftPct = clamped >= 0 ? 50 : 50 - magnitudePct;
-                const barColor =
-                  fb.status === 'exploring'
-                    ? 'var(--accent-warm)'
-                    : clamped >= 0
-                      ? 'var(--bull)'
-                      : 'var(--bear)';
-
-                const statusText =
-                  fb.status === 'exploring'
-                    ? 'Exploring'
-                    : fb.status === 'liked'
-                      ? 'Liked'
-                      : fb.status === 'disliked'
-                        ? 'Disliked'
-                        : 'Neutral';
-
-                const statusClass =
-                  fb.status === 'exploring'
-                    ? 'text-warm'
-                    : fb.status === 'liked'
-                      ? 'text-bull'
-                      : fb.status === 'disliked'
-                        ? 'text-bear'
-                        : 'text-muted';
-
-                return (
-                  <div key={fb.factor} className="factor-item">
-                    <div className="factor-label-row">
-                      <span className="factor-name">{fb.label}</span>
-                      <span className={statusClass} style={{ fontSize: 'var(--text-sm)' }}>
-                        {statusText}
-                      </span>
-                    </div>
-                    <div className="factor-track" aria-hidden="true">
-                      <span className="factor-center-tick" />
-                      <span
-                        className="factor-bar"
-                        style={{
-                          insetInlineStart: `${leftPct}%`,
-                          inlineSize: `${Math.max(4, magnitudePct)}%`,
-                          backgroundColor: barColor,
-                          opacity: fb.status === 'neutral' ? 0.45 : 0.9,
-                        }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+            {renderFactorBars()}
           </div>
         </section>
+      )}
+
+      {data && (
+        <div className="feed-status-bar">
+          <span className="num">
+            {selectedClusterId
+              ? `Showing ${visibleItems.length} filtered setups (${loadedItems.length} of ${effectiveTotal} loaded)`
+              : `Showing ${loadedItems.length} of ${effectiveTotal} setups`}
+          </span>
+
+          {dirty && (
+            <div className="feed-dirty-banner">
+              <span>Order updated from your latest rating</span>
+              <button
+                type="button"
+                className="btn-subtle"
+                onClick={handleRefreshClick}
+                disabled={loading}
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+                <span>Refresh feed</span>
+              </button>
+            </div>
+          )}
+        </div>
       )}
 
       {error && (
         <div className="error-banner" role="alert">
           <span>{error}</span>
-          <button type="button" className="btn-subtle" onClick={onRefresh}>
+          <button type="button" className="btn-subtle" onClick={handleRefreshClick}>
             Retry
           </button>
         </div>
       )}
 
-      {loading && !data && (
-        <div className="card-grid" role="progressbar" aria-label="Loading personalized recommendations">
+      {loading && loadedItems.length === 0 && (
+        <div className="card-grid feed-grid" role="progressbar" aria-label="Loading Feed setups">
           {[0, 1, 2, 3, 4, 5].map((idx) => (
             <div key={idx} className="feed-card">
               <div className="skeleton-bar" style={{ inlineSize: '55%' }} />
-              <div className="skeleton-chart" style={{ blockSize: '104px' }} />
+              <div className="skeleton-chart" style={{ blockSize: '168px' }} />
               <div className="skeleton-bar" style={{ inlineSize: '82%' }} />
               <div className="skeleton-bar" style={{ inlineSize: '44%' }} />
             </div>
@@ -297,21 +913,33 @@ export function ForYouView({
       {!loading && data && visibleItems.length === 0 && (
         <div className="empty-state">
           <h2 className="section-heading">No setups match this filter</h2>
-          <p>Switch to All styles or another mode to browse available Nifty 500 setups.</p>
-          {selectedClusterId && (
-            <button
-              type="button"
-              className="btn-subtle"
-              onClick={() => setSelectedClusterId(null)}
-            >
-              Show all styles
-            </button>
-          )}
+          <p>Switch to All styles or load more setups to browse available Nifty 500 charts.</p>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            {selectedClusterId && (
+              <button
+                type="button"
+                className="btn-subtle"
+                onClick={() => setSelectedClusterId(null)}
+              >
+                Show all styles
+              </button>
+            )}
+            {hasMore && (
+              <button
+                type="button"
+                className="btn-subtle"
+                onClick={onLoadMore}
+                disabled={loadingMore}
+              >
+                Load more setups
+              </button>
+            )}
+          </div>
         </div>
       )}
 
       {visibleItems.length > 0 && (
-        <div className="card-grid">
+        <div className="card-grid feed-grid">
           {visibleItems.map((item) => {
             const isUp = item.change_pct >= 0;
             const isExplore = item.recommendation_type === 'explore';
@@ -331,7 +959,11 @@ export function ForYouView({
                       className="signal-explore"
                       style={{ display: 'inline-flex', alignItems: 'flex-start', gap: '6px' }}
                     >
-                      <Compass size={14} aria-hidden="true" style={{ flexShrink: 0, marginBlockStart: '3px' }} />
+                      <Compass
+                        size={14}
+                        aria-hidden="true"
+                        style={{ flexShrink: 0, marginBlockStart: '3px' }}
+                      />
                       <span>
                         Exploring:{' '}
                         {(item.probe_hypothesis ?? 'Testing structural factor').replace(
@@ -383,7 +1015,7 @@ export function ForYouView({
 
                 <button
                   type="button"
-                  className="mini-chart-frame"
+                  className="mini-chart-frame is-feed"
                   aria-label={`Open ${item.symbol} and find similar setups`}
                   title={`Click to open ${item.symbol} on the main chart`}
                   onClick={() => onOpenAndFindSimilar(item)}
@@ -393,7 +1025,8 @@ export function ForYouView({
                     candles={item.mini_candles}
                     indicators={item.mini_indicators}
                     theme={theme}
-                    height={104}
+                    height={168}
+                    showPriceGuides
                   />
                 </button>
 
@@ -401,11 +1034,14 @@ export function ForYouView({
 
                 <div className="reason-line">
                   <span className="num">{format52wProximity(item.near_52w_high_pct)}</span>
-                  {item.reasons.slice(0, 3).map((reason) => (
-                    <span key={reason} className="reason-item">
-                      · {reason}
-                    </span>
-                  ))}
+                  {item.reasons
+                    .filter((reason) => !/52w\s+high/i.test(reason))
+                    .slice(0, 3)
+                    .map((reason) => (
+                      <span key={reason} className="reason-item">
+                        · {reason}
+                      </span>
+                    ))}
                 </div>
 
                 <div className="feed-card-footer">
@@ -415,7 +1051,7 @@ export function ForYouView({
                     title={`Open ${item.symbol} in the Chart workspace`}
                     onClick={() => onOpenAndFindSimilar(item)}
                   >
-                    <span>Open and find similar</span>
+                    <span>Open chart</span>
                     <ArrowUpRight size={14} aria-hidden="true" />
                   </button>
 
@@ -430,7 +1066,7 @@ export function ForYouView({
                       onClick={() => onFeedback(item, 'like')}
                     >
                       <ThumbsUp size={14} aria-hidden="true" />
-                      <span>Like</span>
+                      <span>{liked ? 'Liked' : 'Like'}</span>
                     </button>
                     <button
                       type="button"
@@ -442,12 +1078,28 @@ export function ForYouView({
                       onClick={() => onFeedback(item, 'dislike')}
                     >
                       <ThumbsDown size={14} aria-hidden="true" />
+                      <span>{disliked ? 'Disliked' : 'Dislike'}</span>
                     </button>
                   </div>
                 </div>
               </article>
             );
           })}
+        </div>
+      )}
+
+      {data && loadedItems.length > 0 && (
+        <div className="feed-scroll-footer">
+          <div ref={desktopSentinelRef} className="feed-sentinel" aria-hidden="true" />
+          {loadingMore ? (
+            <span className="num">Loading more setups...</span>
+          ) : hasMore ? (
+            <button type="button" className="btn-subtle" onClick={onLoadMore}>
+              Load more setups ({loadedItems.length} of {effectiveTotal})
+            </button>
+          ) : (
+            <span className="num">All {effectiveTotal} ranked setups loaded</span>
+          )}
         </div>
       )}
     </div>

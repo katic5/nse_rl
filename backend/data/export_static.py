@@ -18,6 +18,7 @@ import numpy as np
 from .bhavcopy import sync_latest_bhavcopy
 from .storage import (
     DEFAULT_DB_DIR,
+    INDEX_STRIP_SYMBOLS,
     OHLCV_COLUMNS,
     MarketDataStore,
     format_candle_time,
@@ -45,7 +46,7 @@ CANDLE_TAG_KEYS: list[str] = [
 DEFAULT_BAR_LIMITS: dict[str, int] = {
     "1D": 252,
     "1W": 104,
-    "1H": 75,
+    "1H": 68,
 }
 
 
@@ -318,6 +319,7 @@ def export_static_bundle(
         "version": SCHEMA_VERSION,
         "generated_at": datetime.now(UTC).isoformat(),
         "health": health_payload,
+        "index_strip_symbols": list(INDEX_STRIP_SYMBOLS),
         "factor_keys": factor_keys,
         "factor_labels": factor_labels,
         "sectors": store.get_sectors(),

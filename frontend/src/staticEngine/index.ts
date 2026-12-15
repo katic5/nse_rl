@@ -225,11 +225,12 @@ export const staticApi = {
   async getForYou(
     timeframe: Timeframe,
     mode: ForYouMode = 'all',
-    limit = 18,
+    limit = 24,
+    offset = 0,
   ): Promise<ForYouResponse> {
     const bundle = await loadTimeframeBundle(timeframe);
     const snapshots = isCloudSessionActive() ? getCachedCloudSnapshots() : loadStoredFeedback();
-    return runStaticForYou(bundle, snapshots, mode, limit);
+    return runStaticForYou(bundle, snapshots, mode, limit, offset);
   },
 
   async listLayouts(): Promise<LayoutListResponse> {

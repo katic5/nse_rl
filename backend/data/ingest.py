@@ -15,7 +15,9 @@ import yfinance as yf
 
 from .bhavcopy import NSE_HEADERS, NSEBhavcopyFetcher, sync_latest_bhavcopy
 from .storage import (
+    EXTRA_UNIVERSE_DEFINITIONS,
     INDEX_DEFINITIONS,
+    INDEX_STRIP_DEFINITIONS,
     MarketDataStore,
     _clean_ohlcv_df,
     _normalize_yfinance_frame,
@@ -33,8 +35,14 @@ NIFTY500_CSV_URLS: tuple[str, ...] = (
 NSE_INDEX_HISTORY_NAMES: dict[str, str] = {
     "NIFTY 50": "NIFTY 50",
     "NIFTY BANK": "NIFTY BANK",
-    "NIFTY SMLCAP 50": "NIFTY SMALLCAP 50",
+    "NIFTY NEXT 50": "NIFTY NEXT 50",
     "NIFTY MIDCAP 50": "NIFTY MIDCAP 50",
+    "NIFTY SMLCAP 50": "NIFTY SMALLCAP 50",
+    "NIFTY IT": "NIFTY IT",
+    "NIFTY AUTO": "NIFTY AUTO",
+    "NIFTY REALTY": "NIFTY REALTY",
+    "NIFTY PHARMA": "NIFTY PHARMA",
+    "NIFTY METAL": "NIFTY METAL",
 }
 
 
@@ -161,9 +169,17 @@ def ingest_all(
 
     logger.info("Fetching official NSE Nifty 500 constituent list...")
     stocks = fetch_nifty500_constituents()
-    universe_records = [*INDEX_DEFINITIONS, *stocks]
+    extra_syms = {item["symbol"] for item in EXTRA_UNIVERSE_DEFINITIONS}
+    deduped_stocks = [item for item in stocks if item["symbol"] not in extra_syms]
+    all_equities = [*EXTRA_UNIVERSE_DEFINITIONS, *deduped_stocks]
+    universe_records = [*INDEX_DEFINITIONS, *all_equities]
     target_store.save_universe_symbols(universe_records)
-    logger.info("Saved %d universe symbols (%d indices, %d stocks).", len(universe_records), len(INDEX_DEFINITIONS), len(stocks))
+    logger.info(
+        "Saved %d universe symbols (%d indices, %d stocks/ETFs).",
+        len(universe_records),
+        len(INDEX_DEFINITIONS),
+        len(all_equities),
+    )
 
     # 1. Fetch 1D history for benchmark indices
     daily_data: dict[str, pd.DataFrame] = {}
@@ -207,9 +223,9 @@ def ingest_all(
             daily_data[sym] = df_idx
             logger.info("Index 1D %-16s: %d bars", sym, len(df_idx))
 
-    # 2. Fetch 1D history for all Nifty 500 stocks in batches
-    stock_pairs = [(item["symbol"], item["yf_ticker"]) for item in stocks]
-    logger.info("Downloading 1D (%s) history for %d Nifty 500 stocks...", daily_period, len(stock_pairs))
+    # 2. Fetch 1D history for all Nifty 500 stocks and ETFs in batches
+    stock_pairs = [(item["symbol"], item["yf_ticker"]) for item in all_equities]
+    logger.info("Downloading 1D (%s) history for %d stocks/ETFs...", daily_period, len(stock_pairs))
     stock_daily = _batch_download_yfinance(
         stock_pairs,
         period=daily_period,
@@ -221,7 +237,7 @@ def ingest_all(
     missing_daily = [(sym, ticker) for sym, ticker in stock_pairs if sym not in stock_daily]
     if missing_daily:
         logger.info("Retrying %d missing 1D stocks individually...", len(missing_daily))
-        stock_by_sym = {item["symbol"]: item for item in stocks}
+        stock_by_sym = {item["symbol"]: item for item in all_equities}
         ticker_updated = False
         for sym, ticker in missing_daily:
             candidates = [ticker, f"{sym}.BO"]
@@ -245,7 +261,7 @@ def ingest_all(
                 except (OSError, ValueError, RuntimeError, KeyError):
                     continue
         if ticker_updated:
-            target_store.save_universe_symbols([*INDEX_DEFINITIONS, *stocks])
+            target_store.save_universe_symbols([*INDEX_DEFINITIONS, *all_equities])
 
     daily_data.update(stock_daily)
     daily_stats = target_store.save_daily_dataset(daily_data)
@@ -280,6 +296,105 @@ def ingest_all(
     }
 
 
+def ingest_strip_symbols(
+    store: MarketDataStore | None = None,
+    only_missing: bool = False,
+    daily_period: str = "2y",
+    hourly_period: str = "60d",
+) -> dict[str, Any]:
+    """Ingest or refresh the 12 index-strip symbols without re-downloading Nifty 500."""
+    t0 = time.perf_counter()
+    target_store = store or get_store()
+    target_store.save_universe_symbols(INDEX_STRIP_DEFINITIONS)
+
+    existing_1d = target_store.get_all_ohlcv("1D", min_bars=200)
+    existing_1h = target_store.get_all_ohlcv("1H", min_bars=40)
+    targets = [
+        item
+        for item in INDEX_STRIP_DEFINITIONS
+        if not only_missing
+        or item["symbol"] not in existing_1d
+        or item["symbol"] not in existing_1h
+    ]
+
+    fetcher = NSEBhavcopyFetcher(timeout=20.0)
+    today = date.today()
+    two_years_ago = today - timedelta(days=730)
+
+    daily_frames: list[pd.DataFrame] = []
+    hourly_updates: dict[str, pd.DataFrame] = dict(target_store.get_all_ohlcv("1H", min_bars=1))
+
+    for item in targets:
+        sym = item["symbol"]
+        yf_ticker = item["yf_ticker"]
+
+        df_1d = pd.DataFrame()
+        if sym == "NIFTY SMLCAP 50":
+            df_1d = _clean_ohlcv_df(
+                fetcher.fetch_nse_index_history("NIFTY SMALLCAP 50", two_years_ago, today)
+            )
+        if len(df_1d) < 200:
+            try:
+                raw = yf.download(
+                    yf_ticker,
+                    period=daily_period,
+                    interval="1d",
+                    auto_adjust=False,
+                    progress=False,
+                    threads=False,
+                )
+                yf_df = _normalize_yfinance_frame(raw)
+                if len(yf_df) > len(df_1d):
+                    df_1d = yf_df
+            except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                logger.warning("yfinance 1D download failed for %s: %s", sym, exc)
+
+        if len(df_1d) < 200 and sym in NSE_INDEX_HISTORY_NAMES:
+            nse_df = _clean_ohlcv_df(
+                fetcher.fetch_nse_index_history(NSE_INDEX_HISTORY_NAMES[sym], two_years_ago, today)
+            )
+            if len(nse_df) > len(df_1d):
+                df_1d = nse_df
+
+        if not df_1d.empty:
+            part = df_1d.copy()
+            part.insert(0, "symbol", sym)
+            daily_frames.append(part)
+            logger.info("Strip 1D %-16s: %d bars", sym, len(df_1d))
+
+        try:
+            raw_1h = yf.download(
+                yf_ticker,
+                period=hourly_period,
+                interval="60m",
+                auto_adjust=False,
+                progress=False,
+                threads=False,
+            )
+            cleaned_1h = _normalize_yfinance_frame(raw_1h)
+            if not cleaned_1h.empty:
+                hourly_updates[sym] = cleaned_1h
+                logger.info("Strip 1H %-16s: %d bars", sym, len(cleaned_1h))
+        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            logger.warning("yfinance 1H download failed for %s: %s", sym, exc)
+
+    daily_res = (
+        target_store.upsert_daily_bars(
+            pd.concat(daily_frames, ignore_index=True), source="index_strip_ingest"
+        )
+        if daily_frames
+        else {"rows_upserted": 0, "symbols_updated": 0}
+    )
+    hourly_res = target_store.save_hourly_dataset(hourly_updates)
+    return {
+        "elapsed_seconds": round(time.perf_counter() - t0, 2),
+        "targets_processed": [t["symbol"] for t in targets],
+        "daily": daily_res,
+        "hourly": hourly_res,
+        "health": target_store.get_health_summary(),
+    }
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -295,14 +410,26 @@ def main() -> None:
         help="Optional cap on number of stocks pre-cached for 1H (default: all Nifty 500)",
     )
     parser.add_argument("--batch-size", type=int, default=50, help="yfinance batch size (default: 50)")
+    parser.add_argument(
+        "--only-strip-missing",
+        action="store_true",
+        help="Ingest only missing symbols from the 12-item index strip.",
+    )
     args = parser.parse_args()
 
-    summary = ingest_all(
-        daily_period=args.daily_period,
-        hourly_period=args.hourly_period,
-        hourly_stock_limit=args.hourly_stock_limit,
-        batch_size=args.batch_size,
-    )
+    if args.only_strip_missing:
+        summary = ingest_strip_symbols(
+            only_missing=True,
+            daily_period=args.daily_period,
+            hourly_period=args.hourly_period,
+        )
+    else:
+        summary = ingest_all(
+            daily_period=args.daily_period,
+            hourly_period=args.hourly_period,
+            hourly_stock_limit=args.hourly_stock_limit,
+            batch_size=args.batch_size,
+        )
     logger.info("Ingestion complete: %s", summary)
 
 

@@ -142,7 +142,7 @@ export function SimilarSetupsPanel({
                     className="feedback-btn compact like"
                     aria-pressed={liked}
                     aria-label={`Like ${match.symbol}`}
-                    title={`Like ${match.symbol} setup to train For You`}
+                    title={`Like ${match.symbol} setup to train Feed`}
                     disabled={busy}
                     onClick={() => onFeedback(match, 'like')}
                   >
@@ -153,7 +153,7 @@ export function SimilarSetupsPanel({
                     className="feedback-btn compact dislike"
                     aria-pressed={disliked}
                     aria-label={`Dislike ${match.symbol}`}
-                    title={`Dislike ${match.symbol} setup to refine For You`}
+                    title={`Dislike ${match.symbol} setup to refine Feed`}
                     disabled={busy}
                     onClick={() => onFeedback(match, 'dislike')}
                   >

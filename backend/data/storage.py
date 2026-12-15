@@ -15,103 +15,48 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from .universe import (
+    BENCHMARK_FALLBACK_INDICES,
+    DEFAULT_SYMBOL,
+    EXTRA_UNIVERSE_DEFINITIONS,
+    INDEX_DEFINITIONS,
+    INDEX_STRIP_DEFINITIONS,
+    INDEX_STRIP_SYMBOLS,
+    INDEX_SYMBOLS,
+    SYMBOL_ALIASES,
+)
+
+__all__ = [
+    "BENCHMARK_FALLBACK_INDICES",
+    "DEFAULT_DB_DIR",
+    "DEFAULT_SYMBOL",
+    "EXTRA_UNIVERSE_DEFINITIONS",
+    "INDEX_DEFINITIONS",
+    "INDEX_STRIP_DEFINITIONS",
+    "INDEX_STRIP_SYMBOLS",
+    "INDEX_SYMBOLS",
+    "OHLCV_COLUMNS",
+    "SUPPORTED_TIMEFRAMES",
+    "SYMBOL_ALIASES",
+    "AssetType",
+    "MarketDataStore",
+    "SymbolInfo",
+    "Timeframe",
+    "df_to_candle_bars",
+    "empty_ohlcv_df",
+    "format_candle_time",
+    "get_store",
+    "normalize_symbol",
+    "resample_weekly",
+]
+
 logger = logging.getLogger(__name__)
 
 AssetType = Literal["index", "stock"]
 Timeframe = Literal["1H", "1D", "1W"]
 
-DEFAULT_SYMBOL = "NIFTY 50"
-INDEX_SYMBOLS: tuple[str, ...] = (
-    "NIFTY 50",
-    "NIFTY BANK",
-    "SENSEX",
-    "NIFTY SMLCAP 50",
-    "NIFTY MIDCAP 50",
-)
-BENCHMARK_FALLBACK_INDICES: tuple[str, ...] = (
-    "NIFTY BANK",
-    "SENSEX",
-    "NIFTY SMLCAP 50",
-)
 SUPPORTED_TIMEFRAMES: tuple[str, ...] = ("1H", "1D", "1W")
 OHLCV_COLUMNS: list[str] = ["timestamp", "open", "high", "low", "close", "volume"]
-
-INDEX_DEFINITIONS: list[dict[str, str]] = [
-    {
-        "symbol": "NIFTY 50",
-        "name": "Nifty 50",
-        "sector": "Benchmark Index",
-        "industry": "Benchmark Index",
-        "asset_type": "index",
-        "isin": "",
-        "yf_ticker": "^NSEI",
-    },
-    {
-        "symbol": "NIFTY BANK",
-        "name": "Nifty Bank",
-        "sector": "Benchmark Index",
-        "industry": "Benchmark Index",
-        "asset_type": "index",
-        "isin": "",
-        "yf_ticker": "^NSEBANK",
-    },
-    {
-        "symbol": "SENSEX",
-        "name": "BSE SENSEX",
-        "sector": "Benchmark Index",
-        "industry": "Benchmark Index",
-        "asset_type": "index",
-        "isin": "",
-        "yf_ticker": "^BSESN",
-    },
-    {
-        "symbol": "NIFTY SMLCAP 50",
-        "name": "Nifty Smallcap 50",
-        "sector": "Benchmark Index",
-        "industry": "Benchmark Index",
-        "asset_type": "index",
-        "isin": "",
-        "yf_ticker": "NIFTYSMLCAP50.NS",
-    },
-    {
-        "symbol": "NIFTY MIDCAP 50",
-        "name": "Nifty Midcap 50",
-        "sector": "Benchmark Index",
-        "industry": "Benchmark Index",
-        "asset_type": "index",
-        "isin": "",
-        "yf_ticker": "^NSEMDCP50",
-    },
-]
-
-SYMBOL_ALIASES: dict[str, str] = {
-    "NIFTY": "NIFTY 50",
-    "NIFTY50": "NIFTY 50",
-    "NIFTY_50": "NIFTY 50",
-    "NIFTY 50": "NIFTY 50",
-    "^NSEI": "NIFTY 50",
-    "BANKNIFTY": "NIFTY BANK",
-    "NIFTYBANK": "NIFTY BANK",
-    "NIFTY_BANK": "NIFTY BANK",
-    "NIFTY BANK": "NIFTY BANK",
-    "^NSEBANK": "NIFTY BANK",
-    "SENSEX": "SENSEX",
-    "BSESN": "SENSEX",
-    "BSE SENSEX": "SENSEX",
-    "^BSESN": "SENSEX",
-    "NIFTY SMLCAP 50": "NIFTY SMLCAP 50",
-    "NIFTYSMLCAP50": "NIFTY SMLCAP 50",
-    "NIFTY SMALLCAP 50": "NIFTY SMLCAP 50",
-    "NIFTY_SMLCAP_50": "NIFTY SMLCAP 50",
-    "SMALLCAP 50": "NIFTY SMLCAP 50",
-    "SMALLCAP50": "NIFTY SMLCAP 50",
-    "NIFTYSMLCAP50.NS": "NIFTY SMLCAP 50",
-    "^CNXSC": "NIFTY SMLCAP 50",
-    "NIFTY MIDCAP 50": "NIFTY MIDCAP 50",
-    "NIFTYMIDCAP50": "NIFTY MIDCAP 50",
-    "NIFTY_MIDCAP_50": "NIFTY MIDCAP 50",
-    "^NSEMDCP50": "NIFTY MIDCAP 50",
-}
 
 DEFAULT_DB_DIR = Path(__file__).resolve().parent.parent / "db"
 
