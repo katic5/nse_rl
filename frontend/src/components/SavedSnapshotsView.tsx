@@ -15,8 +15,6 @@ interface SavedSnapshotsViewProps {
   onGoToChart: () => void;
 }
 
-type VerdictFilter = 'all' | 'like' | 'dislike';
-
 export function SavedSnapshotsView({
   snapshots,
   loading,
@@ -25,19 +23,12 @@ export function SavedSnapshotsView({
   onOpenLiveChart,
   onGoToChart,
 }: SavedSnapshotsViewProps) {
-  const [filter, setFilter] = useState<VerdictFilter>('all');
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const likesCount = useMemo(
-    () => snapshots.filter((s) => s.action === 'like').length,
+  const likedSnapshots = useMemo(
+    () => snapshots.filter((s) => s.action === 'like'),
     [snapshots],
   );
-  const dislikesCount = snapshots.length - likesCount;
-
-  const filtered = useMemo(() => {
-    if (filter === 'all') return snapshots;
-    return snapshots.filter((s) => s.action === filter);
-  }, [snapshots, filter]);
 
   const handleDelete = async (id: string) => {
     setDeletingId(id);
@@ -54,36 +45,23 @@ export function SavedSnapshotsView({
         <div className="view-title-block">
           <h1 className="view-title">Saved</h1>
           <p className="view-subtitle">
-            Every chart you rated is stored as a frozen snapshot of its candles and active
+            Every chart you liked is stored as a frozen snapshot of its candles and active
             indicators at that exact moment.
           </p>
         </div>
 
-        <div className="view-controls">
-          <div className="segmented" role="group" aria-label="Snapshot rating filter">
-            {(
-              [
-                ['all', `All (${snapshots.length})`],
-                ['like', `Liked (${likesCount})`],
-                ['dislike', `Disliked (${dislikesCount})`],
-              ] as const
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                className="segmented-item"
-                aria-pressed={filter === value}
-                onClick={() => setFilter(value)}
-              >
-                {label}
-              </button>
-            ))}
+        {!loading && likedSnapshots.length > 0 && (
+          <div className="view-controls">
+            <span className="num text-muted" style={{ fontSize: 'var(--text-sm)' }}>
+              {likedSnapshots.length}{' '}
+              {likedSnapshots.length === 1 ? 'liked chart' : 'liked charts'}
+            </span>
           </div>
-        </div>
+        )}
       </div>
 
-      {loading && snapshots.length === 0 && (
-        <div className="card-grid" role="progressbar" aria-label="Loading saved charts">
+      {loading && likedSnapshots.length === 0 && (
+        <div className="card-grid" role="progressbar" aria-label="Loading liked charts">
           {[0, 1, 2].map((idx) => (
             <div key={idx} className="feed-card">
               <div className="skeleton-bar" style={{ inlineSize: '48%' }} />
@@ -94,17 +72,17 @@ export function SavedSnapshotsView({
         </div>
       )}
 
-      {!loading && snapshots.length === 0 && (
+      {!loading && likedSnapshots.length === 0 && (
         <div className="empty-state">
-          <h2 className="section-heading">No remembered charts yet</h2>
+          <h2 className="section-heading">No liked charts yet</h2>
           <p>
-            When you rate a chart, NiftyPulse freezes the exact candles and active indicators so the
-            preference engine learns chart structure rather than ticker names.
+            When you like a chart, NiftyPulse saves a frozen snapshot of its candles and active
+            indicators so you can revisit setups you liked and compare them against live prices.
           </p>
           <ol className="empty-steps">
             <li>Open NIFTY 50 or search any Nifty 500 stock on the Chart tab.</li>
-            <li>Click Like or Dislike on the main chart or any Similar setups card.</li>
-            <li>Return here anytime to review frozen snapshots or compare against live prices.</li>
+            <li>Click Like on the main chart, any Similar setups card, or in the Feed.</li>
+            <li>Return here anytime to review your liked snapshots or open their live charts.</li>
           </ol>
           <button type="button" className="btn-primary" onClick={onGoToChart}>
             Open chart workspace
@@ -112,19 +90,9 @@ export function SavedSnapshotsView({
         </div>
       )}
 
-      {!loading && snapshots.length > 0 && filtered.length === 0 && (
-        <div className="empty-state">
-          <h2 className="section-heading">No snapshots match this filter</h2>
-          <p>Choose All to see every chart snapshot you have rated.</p>
-          <button type="button" className="btn-subtle" onClick={() => setFilter('all')}>
-            Show all snapshots
-          </button>
-        </div>
-      )}
-
-      {filtered.length > 0 && (
+      {likedSnapshots.length > 0 && (
         <div className="card-grid">
-          {filtered.map((snap) => {
+          {likedSnapshots.map((snap) => {
             const isUp = snap.change_pct >= 0;
             const indText =
               snap.active_indicators.length > 0
@@ -134,9 +102,7 @@ export function SavedSnapshotsView({
             return (
               <article key={snap.id} className="feed-card">
                 <div className="feed-card-signal">
-                  <span className={`snapshot-verdict ${snap.action}`}>
-                    {snap.action === 'like' ? 'Liked setup' : 'Disliked setup'}
-                  </span>
+                  <span className="snapshot-verdict like">Liked setup</span>
                   <span className="num text-muted">
                     {snap.timeframe} · Snapshot {formatDateShort(snap.window_end)}
                   </span>

@@ -5,7 +5,6 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  Sparkles,
   Sun,
   ThumbsDown,
   ThumbsUp,
@@ -167,7 +166,6 @@ export function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastIdRef = useRef(1);
   const handledNoticeIdRef = useRef<number>(0);
-  const similarAnchorRef = useRef<HTMLDivElement | null>(null);
   const chartHandleRef = useRef<TradingViewChartHandle | null>(null);
 
   const pushToast = useCallback((text: string, tone: ToastMessage['tone'] = 'info') => {
@@ -1145,22 +1143,6 @@ export function App() {
                         <ThumbsDown size={15} aria-hidden="true" />
                         <span>{mainDisliked ? 'Disliked' : 'Dislike'}</span>
                       </button>
-
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        title="Scan Nifty 500 for charts resembling the current setup"
-                        onClick={() => {
-                          setSimilarRefreshNonce((n) => n + 1);
-                          similarAnchorRef.current?.scrollIntoView({
-                            behavior: 'smooth',
-                            block: 'start',
-                          });
-                        }}
-                      >
-                        <Sparkles size={15} aria-hidden="true" />
-                        <span>Find similar</span>
-                      </button>
                     </div>
                   </div>
 
@@ -1338,27 +1320,11 @@ export function App() {
                     <ThumbsUp size={15} aria-hidden="true" />
                     <span>{mainLiked ? 'Liked' : 'Like'}</span>
                   </button>
-
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    title="Jump to similar Nifty 500 setups"
-                    onClick={() => {
-                      setSimilarRefreshNonce((n) => n + 1);
-                      similarAnchorRef.current?.scrollIntoView({
-                        behavior: 'smooth',
-                        block: 'start',
-                      });
-                    }}
-                  >
-                    <Sparkles size={14} aria-hidden="true" />
-                    <span>Similar</span>
-                  </button>
                 </div>
               </section>
 
               {/* Right Rail: Similar Setups */}
-              <div ref={similarAnchorRef} className="similar-rail-wrap">
+              <div className="similar-rail-wrap">
                 <SimilarSetupsPanel
                   querySymbol={symbol}
                   data={similarData}

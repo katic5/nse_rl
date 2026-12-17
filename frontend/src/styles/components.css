@@ -2736,21 +2736,16 @@
 
     .chart-mobile-actions {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 8px;
       padding: 9px 10px 10px;
       border-block-start: 1px solid var(--border-hairline);
       background-color: var(--bg-surface);
     }
 
-    .chart-mobile-actions .feedback-btn,
-    .chart-mobile-actions .btn-primary {
+    .chart-mobile-actions .feedback-btn {
       min-block-size: 42px;
       inline-size: 100%;
-    }
-
-    .chart-mobile-actions .btn-primary {
-      padding: 0 14px;
     }
 
     .app-shell.is-feed-tab {
