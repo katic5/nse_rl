@@ -1202,7 +1202,7 @@ export function App() {
                         }
                       >
                         <Bookmark
-                          size={15}
+                          size={17}
                           aria-hidden="true"
                           fill={mainWatchlisted ? 'currentColor' : 'none'}
                         />
@@ -1424,7 +1424,7 @@ export function App() {
                     }
                   >
                     <Bookmark
-                      size={17}
+                      size={19}
                       aria-hidden="true"
                       fill={mainWatchlisted ? 'currentColor' : 'none'}
                     />

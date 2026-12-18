@@ -408,9 +408,9 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
-    min-block-size: 36px;
-    min-inline-size: 38px;
-    padding: 0 13px;
+    min-block-size: 38px;
+    min-inline-size: 42px;
+    padding: 0 15px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border-hairline);
     background-color: var(--bg-surface);
@@ -427,9 +427,9 @@
   }
 
   .watchlist-btn.compact {
-    min-block-size: 32px;
-    min-inline-size: 34px;
-    padding: 0 9px;
+    min-block-size: 36px;
+    min-inline-size: 40px;
+    padding: 0 10px;
   }
 
   .watchlist-btn:hover:not(:disabled) {
@@ -1764,8 +1764,8 @@
   }
 
   .feed-watchlist-btn {
-    min-block-size: 32px;
-    min-inline-size: 32px;
+    min-block-size: 38px;
+    min-inline-size: 42px;
     padding: 0;
     gap: 0;
     transition: background-color var(--dur-fast) var(--ease-out),
@@ -2834,8 +2834,8 @@
     }
 
     .chart-mobile-actions .chart-mobile-watchlist-btn {
-      min-block-size: 42px;
-      min-inline-size: 44px;
+      min-block-size: 44px;
+      min-inline-size: 52px;
       padding: 0;
     }
 

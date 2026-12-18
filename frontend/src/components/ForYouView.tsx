@@ -609,7 +609,7 @@ export function ForYouView({
               }}
             >
               <Bookmark
-                size={15}
+                size={19}
                 aria-hidden="true"
                 fill={currentWatchlisted ? 'currentColor' : 'none'}
               />
@@ -1097,7 +1097,7 @@ export function ForYouView({
                       onClick={() => onToggleWatchlist(toWatchlistPayload(item))}
                     >
                       <Bookmark
-                        size={14}
+                        size={17}
                         aria-hidden="true"
                         fill={watchlisted ? 'currentColor' : 'none'}
                       />
