@@ -42,7 +42,7 @@ import {
   saveCloudSnapshot,
   saveCloudWatchlistItem,
   updateCloudLayout,
-} from '../firebase/firestoreStore';
+} from '../firebase/cloudSession';
 
 const API_BASE = '/api';
 const IS_STATIC_MODE = import.meta.env.VITE_STATIC_MODE === 'true';
@@ -95,6 +95,17 @@ export const api = {
   getHealth(signal?: AbortSignal): Promise<HealthResponse> {
     if (IS_STATIC_MODE) return staticApi.getHealth();
     return request<HealthResponse>('/health', { signal });
+  },
+
+  getQuickUniverse(signal?: AbortSignal): Promise<UniverseResponse> {
+    if (IS_STATIC_MODE) return staticApi.getQuickUniverse();
+    return this.getUniverse({ asset_type: 'index', limit: 40 }, signal);
+  },
+
+  prefetchBackgroundData(timeframe?: Timeframe): void {
+    if (IS_STATIC_MODE) {
+      staticApi.prefetchBackgroundData(timeframe);
+    }
   },
 
   getUniverse(

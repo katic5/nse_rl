@@ -1,7 +1,9 @@
 import type {
   AssetType,
   CandleBar,
+  ChartResponse,
   HealthResponse,
+  SimilarResponse,
   Timeframe,
   UniverseItem,
 } from '../types/api';
@@ -71,6 +73,21 @@ export interface StaticUniverseMeta extends UniverseItem {
   prev_close?: number;
   high_52w?: number;
   low_52w?: number;
+}
+
+export interface StaticBootstrapPayload {
+  version: number;
+  generated_at: string;
+  health: HealthResponse;
+  index_strip: UniverseItem[];
+  default_chart: ChartResponse;
+  default_similar: SimilarResponse;
+}
+
+export type FetchPriority = 'high' | 'low' | 'auto';
+
+export interface StaticFetchOptions {
+  priority?: FetchPriority;
 }
 
 export interface StaticMetaJson {
@@ -196,14 +213,64 @@ const SYMBOL_ALIASES: Record<string, string> = {
   'GOLDBEES.NS': 'GOLDBEES',
 };
 
+let bootstrapPromise: Promise<StaticBootstrapPayload | null> | null = null;
 let metaPromise: Promise<StaticMetaJson> | null = null;
 let metaBySymbolCache: Map<string, StaticUniverseMeta> | null = null;
 const tfPromises = new Map<Timeframe, Promise<LoadedTimeframeBundle>>();
+
+type PriorityRequestInit = RequestInit & { priority?: FetchPriority };
+
+interface BootstrapWindow extends Window {
+  __NIFTY_BOOTSTRAP_PROMISE__?: Promise<StaticBootstrapPayload | null>;
+}
 
 function staticDataBaseUrl(): string {
   const base = import.meta.env.BASE_URL || '/';
   const normalized = base.endsWith('/') ? base : `${base}/`;
   return `${normalized}static-data`;
+}
+
+function fetchWithPriority(url: string, priority?: FetchPriority): Promise<Response> {
+  if (!priority) {
+    return fetch(url);
+  }
+  const init: PriorityRequestInit = { priority };
+  return fetch(url, init);
+}
+
+export function loadBootstrap(): Promise<StaticBootstrapPayload | null> {
+  if (!bootstrapPromise) {
+    const preloaded =
+      typeof window !== 'undefined'
+        ? (window as BootstrapWindow).__NIFTY_BOOTSTRAP_PROMISE__
+        : undefined;
+
+    const rawPromise: Promise<StaticBootstrapPayload | null> = preloaded
+      ? Promise.resolve(preloaded).catch(() => null)
+      : fetchWithPriority(`${staticDataBaseUrl()}/bootstrap.json`, 'high')
+          .then(async (res) => {
+            if (!res.ok) return null;
+            return (await res.json()) as StaticBootstrapPayload;
+          })
+          .catch(() => null);
+
+    bootstrapPromise = rawPromise
+      .then((payload) => {
+        if (
+          !payload ||
+          typeof payload !== 'object' ||
+          !payload.health ||
+          !Array.isArray(payload.index_strip) ||
+          !payload.default_chart ||
+          !payload.default_similar
+        ) {
+          return null;
+        }
+        return payload;
+      })
+      .catch(() => null);
+  }
+  return bootstrapPromise;
 }
 
 export function l2Normalize(values: ArrayLike<number>): Float64Array {
@@ -396,9 +463,12 @@ export function resolveSymbolName(raw: string): string {
   return trimmed;
 }
 
-export async function loadMeta(): Promise<StaticMetaJson> {
+export async function loadMeta(options?: StaticFetchOptions): Promise<StaticMetaJson> {
   if (!metaPromise) {
-    metaPromise = fetch(`${staticDataBaseUrl()}/meta.json`).then(async (res) => {
+    const promise = fetchWithPriority(
+      `${staticDataBaseUrl()}/meta.json`,
+      options?.priority ?? 'auto',
+    ).then(async (res) => {
       if (!res.ok) {
         throw new Error(`Failed to load static market metadata (${res.status})`);
       }
@@ -410,8 +480,18 @@ export async function loadMeta(): Promise<StaticMetaJson> {
       metaBySymbolCache = map;
       return data;
     });
+    metaPromise = promise;
+    promise.catch(() => {
+      if (metaPromise === promise) {
+        metaPromise = null;
+      }
+    });
   }
   return metaPromise;
+}
+
+export function prefetchMeta(): Promise<StaticMetaJson | null> {
+  return loadMeta({ priority: 'low' }).catch(() => null);
 }
 
 export async function getMetaBySymbol(): Promise<Map<string, StaticUniverseMeta>> {
@@ -421,36 +501,95 @@ export async function getMetaBySymbol(): Promise<Map<string, StaticUniverseMeta>
   return metaBySymbolCache ?? new Map();
 }
 
-export async function loadTimeframeBundle(timeframe: Timeframe): Promise<LoadedTimeframeBundle> {
+async function fetchRawOhlcvBin(
+  baseUrl: string,
+  tfKey: string,
+  timeframe: Timeframe,
+  priority?: FetchPriority,
+): Promise<ArrayBuffer> {
+  const binRes = await fetchWithPriority(`${baseUrl}/ohlcv_${tfKey}.bin`, priority);
+  if (!binRes.ok) {
+    throw new Error(`Failed to load ${timeframe} static OHLCV binary (${binRes.status})`);
+  }
+  return binRes.arrayBuffer();
+}
+
+async function fetchOhlcvBinary(
+  baseUrl: string,
+  tfKey: string,
+  timeframe: Timeframe,
+  priority?: FetchPriority,
+): Promise<{ buffer: ArrayBuffer; fromGz: boolean }> {
+  if (typeof DecompressionStream === 'function') {
+    try {
+      const gzRes = await fetchWithPriority(`${baseUrl}/ohlcv_${tfKey}.bin.gz`, priority);
+      if (gzRes.ok) {
+        const contentType = (gzRes.headers.get('content-type') ?? '').toLowerCase();
+        if (!contentType.includes('text/html')) {
+          const rawBuf = await gzRes.arrayBuffer();
+          const bytes = new Uint8Array(rawBuf);
+          if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+            const decompressed = await new Response(
+              new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')),
+            ).arrayBuffer();
+            if (decompressed.byteLength > 0 && decompressed.byteLength % 4 === 0) {
+              return { buffer: decompressed, fromGz: true };
+            }
+          } else if (
+            rawBuf.byteLength > 0 &&
+            rawBuf.byteLength % 4 === 0 &&
+            !contentType.includes('application/json') &&
+            !contentType.includes('text/plain')
+          ) {
+            return { buffer: rawBuf, fromGz: true };
+          }
+        }
+      }
+    } catch {
+      // Fall back to uncompressed .bin below
+    }
+  }
+
+  return {
+    buffer: await fetchRawOhlcvBin(baseUrl, tfKey, timeframe, priority),
+    fromGz: false,
+  };
+}
+
+export async function loadTimeframeBundle(
+  timeframe: Timeframe,
+  options?: StaticFetchOptions,
+): Promise<LoadedTimeframeBundle> {
   const existing = tfPromises.get(timeframe);
   if (existing) return existing;
 
   const promise = (async () => {
+    const priority = options?.priority ?? 'auto';
     const tfKey = timeframe.toLowerCase();
     const baseUrl = staticDataBaseUrl();
-    const [meta, tfRes, binRes] = await Promise.all([
-      loadMeta(),
-      fetch(`${baseUrl}/tf_${tfKey}.json`),
-      fetch(`${baseUrl}/ohlcv_${tfKey}.bin`),
+    const [meta, tfRes, binResult] = await Promise.all([
+      loadMeta(options),
+      fetchWithPriority(`${baseUrl}/tf_${tfKey}.json`, priority),
+      fetchOhlcvBinary(baseUrl, tfKey, timeframe, priority),
     ]);
 
     if (!tfRes.ok) {
       throw new Error(`Failed to load ${timeframe} static index (${tfRes.status})`);
     }
-    if (!binRes.ok) {
-      throw new Error(`Failed to load ${timeframe} static OHLCV binary (${binRes.status})`);
+
+    const tfJson = (await tfRes.json()) as StaticTimeframeJson;
+    const stride = tfJson.stride || 5;
+    const expectedBytes = (tfJson.total_bars || 0) * stride * 4;
+    let binBuf = binResult.buffer;
+    if (binResult.fromGz && expectedBytes > 0 && binBuf.byteLength !== expectedBytes) {
+      binBuf = await fetchRawOhlcvBin(baseUrl, tfKey, timeframe, priority);
     }
 
-    const [tfJson, binBuf] = await Promise.all([
-      tfRes.json() as Promise<StaticTimeframeJson>,
-      binRes.arrayBuffer(),
-    ]);
-
     const floats = new Float32Array(binBuf);
-    const stride = tfJson.stride || 5;
     const weights = tfJson.base_weights || [0.55, 0.25, 0.2];
     const factorKeys = tfJson.factor_keys?.length ? tfJson.factor_keys : [...FACTOR_KEYS];
     const tagKeys = tfJson.tag_keys?.length ? tfJson.tag_keys : [...TAG_KEYS];
+    const timesTable = tfJson.times;
 
     const metaMap = new Map<string, StaticUniverseMeta>();
     for (const u of meta.universe) {
@@ -465,23 +604,25 @@ export async function loadTimeframeBundle(timeframe: Timeframe): Promise<LoadedT
       const count = rec.count;
       if (count < 2) continue;
 
-      const open = new Float64Array(count);
-      const high = new Float64Array(count);
-      const low = new Float64Array(count);
-      const close = new Float64Array(count);
-      const volume = new Float64Array(count);
-
       const baseFloatIdx = rec.offset * stride;
-      for (let i = 0; i < count; i += 1) {
-        const idx = baseFloatIdx + i * stride;
-        open[i] = floats[idx];
-        high[i] = floats[idx + 1];
-        low[i] = floats[idx + 2];
-        close[i] = floats[idx + 3];
-        volume[i] = floats[idx + 4];
-      }
+      const barSlice = floats.subarray(baseFloatIdx, baseFloatIdx + count * stride);
+      const timeRuns = rec.time_runs;
 
-      const times = expandTimeRuns(tfJson.times, rec.time_runs, count);
+      let timesCache: Array<string | number> | null = null;
+      let openCache: Float64Array | null = null;
+      let highCache: Float64Array | null = null;
+      let lowCache: Float64Array | null = null;
+      let closeCache: Float64Array | null = null;
+      let volumeCache: Float64Array | null = null;
+
+      const extractCol = (colOffset: number): Float64Array => {
+        const arr = new Float64Array(count);
+        for (let i = 0; i < count; i += 1) {
+          arr[i] = barSlice[i * stride + colOffset];
+        }
+        return arr;
+      };
+
       const uMeta = metaMap.get(rec.symbol);
       const sector = uMeta?.sector ?? 'Unknown';
       const industry = uMeta?.industry ?? sector;
@@ -512,22 +653,13 @@ export async function loadTimeframeBundle(timeframe: Timeframe): Promise<LoadedT
       for (let i = 0; i < factorKeys.length; i += 1) {
         factorScores[factorKeys[i]] = rec.factors[i] ?? 0.5;
       }
-      if (factorKeys.length < FACTOR_KEYS.length) {
-        computeMissingSubtleFactors(open, high, low, close, rec.atr, factorScores);
-      }
-      for (let i = 0; i < FACTOR_KEYS.length; i += 1) {
-        factorVec[i] = factorScores[FACTOR_KEYS[i]] ?? 0.5;
-      }
 
       const candleTags: Record<string, number> = {};
       for (let i = 0; i < tagKeys.length; i += 1) {
         candleTags[tagKeys[i]] = rec.tags[i] ?? 0;
       }
 
-      const entryIdx = entries.length;
-      symbols.push(rec.symbol);
-      symbolToIdx.set(rec.symbol, entryIdx);
-      entries.push({
+      const entry: LoadedSymbolData = {
         symbol: rec.symbol,
         name,
         sector,
@@ -546,12 +678,33 @@ export async function loadTimeframeBundle(timeframe: Timeframe): Promise<LoadedT
         atrPct: rec.atr_pct,
         count,
         offset: rec.offset,
-        times,
-        open,
-        high,
-        low,
-        close,
-        volume,
+        get times(): Array<string | number> {
+          if (timesCache === null) {
+            timesCache = expandTimeRuns(timesTable, timeRuns, count);
+          }
+          return timesCache;
+        },
+        get open(): Float64Array {
+          if (openCache === null) openCache = extractCol(0);
+          return openCache;
+        },
+        get high(): Float64Array {
+          if (highCache === null) highCache = extractCol(1);
+          return highCache;
+        },
+        get low(): Float64Array {
+          if (lowCache === null) lowCache = extractCol(2);
+          return lowCache;
+        },
+        get close(): Float64Array {
+          if (closeCache === null) closeCache = extractCol(3);
+          return closeCache;
+        },
+        get volume(): Float64Array {
+          if (volumeCache === null) volumeCache = extractCol(4);
+          return volumeCache;
+        },
+        atrSeries: undefined,
         trajUnit,
         morphUnit,
         regimeUnit,
@@ -561,7 +714,26 @@ export async function loadTimeframeBundle(timeframe: Timeframe): Promise<LoadedT
         factorVec,
         factorScores,
         candleTags,
-      });
+      };
+
+      if (factorKeys.length < FACTOR_KEYS.length) {
+        computeMissingSubtleFactors(
+          entry.open,
+          entry.high,
+          entry.low,
+          entry.close,
+          rec.atr,
+          factorScores,
+        );
+      }
+      for (let i = 0; i < FACTOR_KEYS.length; i += 1) {
+        factorVec[i] = factorScores[FACTOR_KEYS[i]] ?? 0.5;
+      }
+
+      const entryIdx = entries.length;
+      symbols.push(rec.symbol);
+      symbolToIdx.set(rec.symbol, entryIdx);
+      entries.push(entry);
     }
 
     return {
@@ -581,21 +753,33 @@ export async function loadTimeframeBundle(timeframe: Timeframe): Promise<LoadedT
   return promise;
 }
 
+export function prefetchTimeframeBundle(
+  tf: Timeframe,
+): Promise<LoadedTimeframeBundle | null> {
+  return loadTimeframeBundle(tf, { priority: 'low' }).catch(() => null);
+}
+
 export function extractCandleBars(
   entry: LoadedSymbolData,
   tailBars?: number,
 ): CandleBar[] {
   const total = entry.count;
   const start = tailBars && tailBars > 0 ? Math.max(0, total - tailBars) : 0;
+  const times = entry.times;
+  const open = entry.open;
+  const high = entry.high;
+  const low = entry.low;
+  const close = entry.close;
+  const volume = entry.volume;
   const bars: CandleBar[] = [];
   for (let i = start; i < total; i += 1) {
     bars.push({
-      time: entry.times[i],
-      open: Math.round(entry.open[i] * 100) / 100,
-      high: Math.round(entry.high[i] * 100) / 100,
-      low: Math.round(entry.low[i] * 100) / 100,
-      close: Math.round(entry.close[i] * 100) / 100,
-      volume: Math.round(entry.volume[i] * 100) / 100,
+      time: times[i],
+      open: Math.round(open[i] * 100) / 100,
+      high: Math.round(high[i] * 100) / 100,
+      low: Math.round(low[i] * 100) / 100,
+      close: Math.round(close[i] * 100) / 100,
+      volume: Math.round(volume[i] * 100) / 100,
     });
   }
   return bars;

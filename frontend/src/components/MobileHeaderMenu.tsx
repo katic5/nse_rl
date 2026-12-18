@@ -12,7 +12,8 @@ import {
   UserRound,
   X,
 } from 'lucide-react';
-import { getProviderSummary, type User } from '../firebase/auth';
+import type { User } from 'firebase/auth';
+import { getProviderSummary } from '../firebase/config';
 import { useAuth } from '../firebase/useAuth';
 import { formatDateShort } from '../lib/format';
 import type { ResolvedTheme } from '../lib/theme';

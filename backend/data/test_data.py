@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import time
@@ -440,6 +441,10 @@ class TestStaticExport:
         for tf_lower, max_bars in (("1d", 252), ("1w", 104), ("1h", 68)):
             tf_doc = json.loads((out_dir / f"tf_{tf_lower}.json").read_text())
             bin_bytes = (out_dir / f"ohlcv_{tf_lower}.bin").read_bytes()
+            bin_gz_bytes = (out_dir / f"ohlcv_{tf_lower}.bin.gz").read_bytes()
+            assert bin_gz_bytes[:2] == b"\x1f\x8b"
+            assert bin_gz_bytes[4:8] == b"\x00\x00\x00\x00"
+            assert gzip.decompress(bin_gz_bytes) == bin_bytes
             f32 = np.frombuffer(bin_bytes, dtype="<f4")
             assert len(f32) == tf_doc["total_bars"] * 5
             assert len(tf_doc["factor_keys"]) == 18
@@ -461,7 +466,141 @@ class TestStaticExport:
             last_close_bin = float(f32[last_bar_offset + 3])
             assert last_close_bin == pytest.approx(first["last_close"], rel=1e-3)
 
+    def test_export_bootstrap_and_gzipped_binaries(self, tmp_path: Path) -> None:
+        from backend.api.schemas import (
+            ChartResponse,
+            HealthResponse,
+            SimilarResponse,
+            UniverseItem,
+        )
+
+        db_dir = tmp_path / "db"
+        out_dir = tmp_path / "static-data"
+        store = MarketDataStore(db_dir=db_dir)
+
+        universe_rows: list[dict[str, str]] = [
+            {
+                "symbol": "NIFTY 50",
+                "name": "Nifty 50",
+                "sector": "Benchmark Index",
+                "industry": "Benchmark Index",
+                "asset_type": "index",
+                "yf_ticker": "^NSEI",
+            },
+            {
+                "symbol": "NIFTY BANK",
+                "name": "Nifty Bank",
+                "sector": "Benchmark Index",
+                "industry": "Benchmark Index",
+                "asset_type": "index",
+                "yf_ticker": "^NSEBANK",
+            },
+            {
+                "symbol": "SENSEX",
+                "name": "BSE SENSEX",
+                "sector": "Benchmark Index",
+                "industry": "Benchmark Index",
+                "asset_type": "index",
+                "yf_ticker": "^BSESN",
+            },
+            {
+                "symbol": "GOLDBEES",
+                "name": "Nippon India ETF Gold BeES",
+                "sector": "Gold ETF",
+                "industry": "Gold ETF",
+                "asset_type": "stock",
+                "yf_ticker": "GOLDBEES.NS",
+            },
+        ]
+        for idx in range(1, 13):
+            sym = f"STOCK{idx:02d}"
+            universe_rows.append(
+                {
+                    "symbol": sym,
+                    "name": f"Synthetic Stock {idx:02d} Ltd.",
+                    "sector": "Information Technology",
+                    "industry": "IT Services",
+                    "asset_type": "stock",
+                    "yf_ticker": f"{sym}.NS",
+                }
+            )
+        store.save_universe_symbols(universe_rows)
+
+        daily_map: dict[str, pd.DataFrame] = {}
+        hourly_map: dict[str, pd.DataFrame] = {}
+        for seed_i, row in enumerate(universe_rows, start=1):
+            sym = row["symbol"]
+            daily_map[sym] = _make_synthetic_ohlcv(260, start="2025-01-01", seed=seed_i * 13)
+            df_h = _make_synthetic_ohlcv(80, start="2026-09-01", seed=seed_i * 17)
+            df_h["timestamp"] = pd.date_range("2026-10-01 09:15:00", periods=80, freq="h")
+            hourly_map[sym] = df_h
+        store.save_daily_dataset(daily_map)
+        store.save_hourly_dataset(hourly_map)
+
+        summary = export_static_bundle(out_dir=out_dir, db_dir=db_dir)
+
+        bootstrap_path = out_dir / "bootstrap.json"
+        assert bootstrap_path.exists()
+        assert summary["bootstrap_bytes"] == bootstrap_path.stat().st_size
+        assert "bootstrap.json" in summary["files"]
+
+        bootstrap = json.loads(bootstrap_path.read_text())
+        assert bootstrap["version"] == 1
+        assert isinstance(bootstrap["generated_at"], str)
+
+        health = HealthResponse.model_validate(bootstrap["health"])
+        assert health.status == "ok"
+        assert health.cache_ready is True
+        assert bootstrap["health"]["static_mode"] is True
+
+        strip = [UniverseItem.model_validate(item) for item in bootstrap["index_strip"]]
+        assert [item.symbol for item in strip] == ["NIFTY 50", "NIFTY BANK", "SENSEX", "GOLDBEES"]
+
+        chart = ChartResponse.model_validate(bootstrap["default_chart"])
+        assert chart.symbol == "NIFTY 50"
+        assert chart.timeframe == "1D"
+        assert len(chart.candles) == 180
+        assert chart.active_indicators == []
+        assert chart.indicators == []
+        assert chart.current_feedback is None
+        assert chart.stats.last_close > 0
+        assert chart.window_end == chart.candles[-1].time
+
+        similar = SimilarResponse.model_validate(bootstrap["default_similar"])
+        assert similar.query_symbol == "NIFTY 50"
+        assert similar.query_timeframe == "1D"
+        assert similar.query_window_end == chart.window_end
+        assert similar.candle_weight == pytest.approx(1.0)
+        assert similar.indicator_weight == pytest.approx(0.0)
+        assert similar.active_indicator_labels == []
+        assert len(similar.matches) == 12
+        assert all(m.symbol != "NIFTY 50" for m in similar.matches)
+        for match in similar.matches:
+            assert match.timeframe == "1D"
+            assert len(match.mini_candles) == 45
+            assert match.mini_indicators == []
+            assert match.current_feedback is None
+            assert 0.0 <= match.similarity_score <= 100.0
+            assert len(match.reasons) >= 1
+
+        for tf_lower in ("1d", "1w", "1h"):
+            bin_bytes = (out_dir / f"ohlcv_{tf_lower}.bin").read_bytes()
+            gz_path = out_dir / f"ohlcv_{tf_lower}.bin.gz"
+            assert gz_path.exists()
+            gz_bytes = gz_path.read_bytes()
+            assert gz_bytes[:2] == b"\x1f\x8b"
+            assert gz_bytes[4:8] == b"\x00\x00\x00\x00"
+            assert gzip.decompress(gz_bytes) == bin_bytes
+            assert len(gz_bytes) < len(bin_bytes)
+
     def test_generated_frontend_static_bundle_integrity(self) -> None:
+        from backend.api.schemas import (
+            ChartResponse,
+            HealthResponse,
+            SimilarResponse,
+            UniverseItem,
+        )
+
         static_dir = Path(__file__).resolve().parents[2] / "frontend" / "public" / "static-data"
         if not (static_dir / "meta.json").exists():
             pytest.skip("frontend/public/static-data not generated yet")
@@ -481,7 +620,29 @@ class TestStaticExport:
             assert p.exists(), f"Missing static bundle file: {name}"
             total_bytes += p.stat().st_size
 
-        assert total_bytes < 6 * 1024 * 1024, f"Static bundle exceeds 6 MB raw: {total_bytes}"
+        assert total_bytes < 7 * 1024 * 1024, f"Static bundle exceeds 7 MB raw: {total_bytes}"
+
+        bootstrap_path = static_dir / "bootstrap.json"
+        assert bootstrap_path.exists(), "Missing static bundle file: bootstrap.json"
+        bootstrap_raw = bootstrap_path.read_bytes()
+        assert len(bootstrap_raw) < 100 * 1024, f"bootstrap.json too large: {len(bootstrap_raw)}"
+        bootstrap_gz = gzip.compress(bootstrap_raw, compresslevel=6)
+        assert len(bootstrap_gz) < 25 * 1024, f"bootstrap.json gzip too large: {len(bootstrap_gz)}"
+
+        bootstrap = json.loads(bootstrap_raw)
+        assert bootstrap["version"] == 1
+        HealthResponse.model_validate(bootstrap["health"])
+        strip = [UniverseItem.model_validate(item) for item in bootstrap["index_strip"]]
+        assert [item.symbol for item in strip] == list(INDEX_STRIP_SYMBOLS)
+        chart = ChartResponse.model_validate(bootstrap["default_chart"])
+        assert chart.symbol == "NIFTY 50"
+        assert chart.timeframe == "1D"
+        assert len(chart.candles) == 180
+        similar = SimilarResponse.model_validate(bootstrap["default_similar"])
+        assert similar.query_symbol == "NIFTY 50"
+        assert similar.query_timeframe == "1D"
+        assert len(similar.matches) == 12
+        assert all(len(m.mini_candles) == 45 for m in similar.matches)
 
         meta = json.loads((static_dir / "meta.json").read_text())
         assert meta["health"]["static_mode"] is True
@@ -502,8 +663,11 @@ class TestStaticExport:
 
         for tf_lower, min_syms in (("1d", 510), ("1w", 510), ("1h", 505)):
             tf_doc = json.loads((static_dir / f"tf_{tf_lower}.json").read_text())
-            bin_size = (static_dir / f"ohlcv_{tf_lower}.bin").stat().st_size
-            assert bin_size == tf_doc["total_bars"] * 5 * 4
+            bin_bytes = (static_dir / f"ohlcv_{tf_lower}.bin").read_bytes()
+            gz_bytes = (static_dir / f"ohlcv_{tf_lower}.bin.gz").read_bytes()
+            assert gzip.decompress(gz_bytes) == bin_bytes
+            assert len(gz_bytes) < len(bin_bytes)
+            assert len(bin_bytes) == tf_doc["total_bars"] * 5 * 4
             assert len(tf_doc["factor_keys"]) == 18
             assert tf_doc["factor_keys"] == meta["factor_keys"]
             assert len(tf_doc["symbols"]) >= min_syms
@@ -513,7 +677,7 @@ class TestStaticExport:
             nifty = by_sym["NIFTY 50"]
             assert len(nifty["factors"]) == 18
             assert len(decode_time_runs(nifty["time_runs"])) == nifty["count"]
-            f32 = np.frombuffer((static_dir / f"ohlcv_{tf_lower}.bin").read_bytes(), dtype="<f4")
+            f32 = np.frombuffer(bin_bytes, dtype="<f4")
             last_close_bin = float(f32[(nifty["offset"] + nifty["count"] - 1) * 5 + 3])
             assert last_close_bin == pytest.approx(nifty["last_close"], rel=1e-3)
 

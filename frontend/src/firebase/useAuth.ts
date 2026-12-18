@@ -1,6 +1,6 @@
 import { createContext, useContext } from 'react';
-import type { User } from './auth';
-import type { CloudUserProfile } from './firestoreStore';
+import type { User } from 'firebase/auth';
+import type { CloudUserProfile } from './cloudSession';
 
 export type CloudSyncState = 'guest' | 'syncing' | 'synced' | 'error';
 export type AuthPromptReason = 'like' | 'watchlist' | 'engaged';

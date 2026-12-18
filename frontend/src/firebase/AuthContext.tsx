@@ -13,13 +13,13 @@ import {
   loadStoredLayouts,
   loadStoredWatchlist,
 } from '../staticEngine/storage';
-import { isFirebaseConfigured } from './app';
-import { signOutUser, subscribeAuthState, type User } from './auth';
+import type { User } from 'firebase/auth';
+import { isFirebaseConfigured } from './config';
 import {
   clearCloudSession,
   hydrateUserCloudState,
   type CloudUserProfile,
-} from './firestoreStore';
+} from './cloudSession';
 import {
   AuthContext,
   type AuthContextValue,
@@ -196,38 +196,82 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     let active = true;
     let initialResolved = false;
-    const unsubscribe = subscribeAuthState((nextUser) => {
+    let rafId: number | null = null;
+    let timerId: number | null = null;
+    let unsubscribe: (() => void) | null = null;
+
+    const startAuthListener = () => {
       if (!active) return;
+      void import('./auth')
+        .then(({ subscribeAuthState }) => {
+          if (!active) return;
+          unsubscribe = subscribeAuthState((nextUser) => {
+            if (!active) return;
 
-      const previousUid = prevUidRef.current;
-      prevUidRef.current = nextUser?.uid ?? null;
-      userRef.current = nextUser;
-      authReadyRef.current = true;
-      setUser(nextUser);
-      setAuthReady(true);
+            const previousUid = prevUidRef.current;
+            prevUidRef.current = nextUser?.uid ?? null;
+            userRef.current = nextUser;
+            authReadyRef.current = true;
+            setUser(nextUser);
+            setAuthReady(true);
 
-      if (nextUser) {
-        markAuthPromptSeen();
-        setAuthPromptReason(null);
-        const isNewInteractiveSignIn = initialResolved && previousUid !== nextUser.uid;
-        void hydrateForUser(nextUser, isNewInteractiveSignIn);
-      } else {
-        runCounterRef.current += 1;
-        clearCloudSession();
-        setCloudProfile(null);
-        setSyncState('guest');
-        setSyncError(null);
-        if (previousUid !== null) {
-          setAuthRevision((r) => r + 1);
-          emitNotice('Signed out. Guest mode is now active.', 'info');
-        }
-      }
-      initialResolved = true;
-    });
+            if (nextUser) {
+              markAuthPromptSeen();
+              setAuthPromptReason(null);
+              const isNewInteractiveSignIn = initialResolved && previousUid !== nextUser.uid;
+              void hydrateForUser(nextUser, isNewInteractiveSignIn);
+            } else {
+              runCounterRef.current += 1;
+              clearCloudSession();
+              setCloudProfile(null);
+              setSyncState('guest');
+              setSyncError(null);
+              if (previousUid !== null) {
+                setAuthRevision((r) => r + 1);
+                emitNotice('Signed out. Guest mode is now active.', 'info');
+              }
+            }
+            initialResolved = true;
+          });
+        })
+        .catch(() => {
+          if (!active) return;
+          authReadyRef.current = true;
+          setAuthReady(true);
+          setSyncState('guest');
+        });
+    };
+
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        timerId = window.setTimeout(() => {
+          timerId = null;
+          startAuthListener();
+        }, 0);
+      });
+    } else {
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        startAuthListener();
+      }, 0);
+    }
 
     return () => {
       active = false;
-      unsubscribe();
+      if (
+        rafId !== null &&
+        typeof window !== 'undefined' &&
+        typeof window.cancelAnimationFrame === 'function'
+      ) {
+        window.cancelAnimationFrame(rafId);
+      }
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      if (unsubscribe) {
+        unsubscribe();
+      }
     };
   }, [hydrateForUser, emitNotice]);
 
@@ -343,6 +387,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     try {
+      const { signOutUser } = await import('./auth');
       await signOutUser();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Sign-out failed';

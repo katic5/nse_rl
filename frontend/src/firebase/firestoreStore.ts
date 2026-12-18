@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  getFirestore,
   orderBy,
   query,
   setDoc,
@@ -14,7 +15,6 @@ import type {
   AssetType,
   CandleBar,
   ChartLayout,
-  CurrentFeedback,
   FeedbackSnapshot,
   IndicatorConfig,
   LayoutCreateRequest,
@@ -24,27 +24,55 @@ import type {
   WatchlistAddRequest,
   WatchlistItem,
 } from '../types/api';
-import { firestoreDb } from './app';
+import { firebaseApp } from './app';
+import {
+  clearCloudSession,
+  getActiveCloudUid,
+  getCachedCloudLayouts,
+  getCachedCloudProfile,
+  getCachedCloudSnapshots,
+  getCachedCloudWatchlist,
+  isCloudSessionActive,
+  isCloudWatchlistAvailable,
+  lookupCloudFeedback,
+  setCachedCloudLayouts,
+  setCachedCloudProfile,
+  setCachedCloudSnapshots,
+  setCachedCloudWatchlist,
+  setCloudSessionState,
+  setCloudWatchlistAvailable,
+  type CloudUserProfile,
+  type StoredThemePref,
+} from './cloudSession';
 
-function requireDb(): Firestore {
-  if (!firestoreDb) {
-    throw new Error('Cloud Firestore is not configured in this environment.');
+export {
+  clearCloudSession,
+  getActiveCloudUid,
+  getCachedCloudLayouts,
+  getCachedCloudSnapshots,
+  getCachedCloudWatchlist,
+  isCloudSessionActive,
+  lookupCloudFeedback,
+  type CloudUserProfile,
+  type StoredThemePref,
+};
+
+let firestoreDbInstance: Firestore | null = null;
+
+export function getFirestoreDb(): Firestore | null {
+  if (!firebaseApp) return null;
+  if (!firestoreDbInstance) {
+    firestoreDbInstance = getFirestore(firebaseApp);
   }
-  return firestoreDb;
+  return firestoreDbInstance;
 }
 
-export type StoredThemePref = 'light' | 'dark' | 'system';
-
-export interface CloudUserProfile {
-  uid: string;
-  email: string | null;
-  phoneNumber: string | null;
-  displayName: string | null;
-  photoURL: string | null;
-  theme: StoredThemePref;
-  quickStartDismissed: boolean;
-  createdAt: string;
-  updatedAt: string;
+function requireDb(): Firestore {
+  const db = getFirestoreDb();
+  if (!db) {
+    throw new Error('Cloud Firestore is not configured in this environment.');
+  }
+  return db;
 }
 
 interface FirestoreSnapshotDoc {
@@ -86,13 +114,6 @@ interface FirestoreWatchlistDoc {
   change_pct: number;
   created_at: string;
 }
-
-let activeUid: string | null = null;
-let cachedProfile: CloudUserProfile | null = null;
-let cachedSnapshots: FeedbackSnapshot[] = [];
-let cachedLayouts: ChartLayout[] = [];
-let cachedWatchlist: WatchlistItem[] = [];
-let cloudWatchlistAvailable = true;
 
 const CLOUD_FALLBACK_WATCHLIST_PREFIX = 'niftypulse_cloud_fallback_watchlist_v1_';
 const fallbackMemoryWatchlistByUid = new Map<string, WatchlistItem[]>();
@@ -537,52 +558,6 @@ function buildStarterLayouts(): ChartLayout[] {
 }
 
 // ---------------------------------------------------------------------------
-// Active Session Accessors (for instant reads by staticEngine & api client)
-// ---------------------------------------------------------------------------
-
-export function getActiveCloudUid(): string | null {
-  return activeUid;
-}
-
-export function isCloudSessionActive(): boolean {
-  return activeUid !== null;
-}
-
-export function getCachedCloudSnapshots(): FeedbackSnapshot[] {
-  return cachedSnapshots;
-}
-
-export function getCachedCloudLayouts(): ChartLayout[] {
-  return cachedLayouts;
-}
-
-export function getCachedCloudWatchlist(): WatchlistItem[] {
-  return cachedWatchlist;
-}
-
-export function lookupCloudFeedback(
-  symbol: string,
-  timeframe: string,
-  windowEnd: string,
-): CurrentFeedback | null {
-  if (!activeUid) return null;
-  const match = cachedSnapshots.find(
-    (s) => s.symbol === symbol && s.timeframe === timeframe && s.window_end === windowEnd,
-  );
-  if (!match) return null;
-  return { id: match.id, action: match.action, created_at: match.created_at };
-}
-
-export function clearCloudSession(): void {
-  activeUid = null;
-  cachedProfile = null;
-  cachedSnapshots = [];
-  cachedLayouts = [];
-  cachedWatchlist = [];
-  cloudWatchlistAvailable = true;
-}
-
-// ---------------------------------------------------------------------------
 // Hydration, Guest Migration & Cloud CRUD
 // ---------------------------------------------------------------------------
 
@@ -730,12 +705,14 @@ export async function hydrateUserCloudState(
     layouts = starters;
   }
 
-  activeUid = uid;
-  cachedProfile = profile;
-  cachedSnapshots = snapshots;
-  cachedLayouts = layouts;
-  cachedWatchlist = watchlist;
-  cloudWatchlistAvailable = watchlistReadable;
+  setCloudSessionState({
+    activeUid: uid,
+    cachedProfile: profile,
+    cachedSnapshots: snapshots,
+    cachedLayouts: layouts,
+    cachedWatchlist: watchlist,
+    cloudWatchlistAvailable: watchlistReadable,
+  });
 
   return { profile, snapshots, layouts, watchlist, migratedCount };
 }
@@ -744,26 +721,31 @@ export async function updateCloudUserPrefs(patch: {
   theme?: StoredThemePref;
   quickStartDismissed?: boolean;
 }): Promise<void> {
-  if (!firestoreDb || !activeUid || !cachedProfile) return;
+  const db = getFirestoreDb();
+  const uid = getActiveCloudUid();
+  const profile = getCachedCloudProfile();
+  if (!db || !uid || !profile) return;
   const next: CloudUserProfile = {
-    ...cachedProfile,
-    theme: patch.theme ?? cachedProfile.theme,
+    ...profile,
+    theme: patch.theme ?? profile.theme,
     quickStartDismissed:
       patch.quickStartDismissed !== undefined
         ? patch.quickStartDismissed
-        : cachedProfile.quickStartDismissed,
+        : profile.quickStartDismissed,
     updatedAt: utcNowIso(),
   };
-  cachedProfile = next;
-  await setDoc(doc(firestoreDb, 'users', activeUid), next);
+  setCachedCloudProfile(next);
+  await setDoc(doc(db, 'users', uid), next);
 }
 
 export async function saveCloudSnapshot(snapshot: FeedbackSnapshot): Promise<FeedbackSnapshot> {
   const db = requireDb();
-  if (!activeUid) {
+  const uid = getActiveCloudUid();
+  if (!uid) {
     throw new Error('No signed-in Firebase user for cloud snapshot save.');
   }
-  const existing = cachedSnapshots.find(
+  const currentSnapshots = getCachedCloudSnapshots();
+  const existing = currentSnapshots.find(
     (item) =>
       item.symbol === snapshot.symbol &&
       item.timeframe === snapshot.timeframe &&
@@ -778,47 +760,56 @@ export async function saveCloudSnapshot(snapshot: FeedbackSnapshot): Promise<Fee
   };
 
   const payload = toFirestoreSnapshotDoc(saved, docId);
-  await setDoc(doc(db, 'users', activeUid, 'snapshots', docId), payload);
-  cachedSnapshots = [saved, ...cachedSnapshots.filter((item) => item.id !== docId)];
+  await setDoc(doc(db, 'users', uid, 'snapshots', docId), payload);
+  setCachedCloudSnapshots([saved, ...currentSnapshots.filter((item) => item.id !== docId)]);
   return saved;
 }
 
 export async function deleteCloudSnapshot(id: string): Promise<boolean> {
   const db = requireDb();
-  if (!activeUid) {
+  const uid = getActiveCloudUid();
+  if (!uid) {
     throw new Error('No signed-in Firebase user for cloud snapshot delete.');
   }
-  await deleteDoc(doc(db, 'users', activeUid, 'snapshots', id));
-  const before = cachedSnapshots.length;
-  cachedSnapshots = cachedSnapshots.filter((item) => item.id !== id);
-  return cachedSnapshots.length !== before;
+  await deleteDoc(doc(db, 'users', uid, 'snapshots', id));
+  const currentSnapshots = getCachedCloudSnapshots();
+  const nextSnapshots = currentSnapshots.filter((item) => item.id !== id);
+  setCachedCloudSnapshots(nextSnapshots);
+  return nextSnapshots.length !== currentSnapshots.length;
 }
 
 export async function listCloudSnapshotsFresh(): Promise<FeedbackSnapshot[]> {
-  if (!firestoreDb || !activeUid) return [];
+  const db = getFirestoreDb();
+  const uid = getActiveCloudUid();
+  if (!db || !uid) return [];
   const snap = await getDocs(
-    query(collection(firestoreDb, 'users', activeUid, 'snapshots'), orderBy('created_at', 'desc')),
+    query(collection(db, 'users', uid, 'snapshots'), orderBy('created_at', 'desc')),
   );
-  cachedSnapshots = snap.docs.map((d) =>
+  const nextSnapshots = snap.docs.map((d) =>
     fromFirestoreSnapshotDoc(d.data() as Record<string, unknown>, d.id),
   );
-  return cachedSnapshots;
+  setCachedCloudSnapshots(nextSnapshots);
+  return nextSnapshots;
 }
 
 export async function listCloudLayoutsFresh(): Promise<ChartLayout[]> {
-  if (!firestoreDb || !activeUid) return [];
+  const db = getFirestoreDb();
+  const uid = getActiveCloudUid();
+  if (!db || !uid) return [];
   const snap = await getDocs(
-    query(collection(firestoreDb, 'users', activeUid, 'layouts'), orderBy('created_at', 'desc')),
+    query(collection(db, 'users', uid, 'layouts'), orderBy('created_at', 'desc')),
   );
-  cachedLayouts = snap.docs.map((d) =>
+  const nextLayouts = snap.docs.map((d) =>
     fromFirestoreLayoutDoc(d.data() as Record<string, unknown>, d.id),
   );
-  return cachedLayouts;
+  setCachedCloudLayouts(nextLayouts);
+  return nextLayouts;
 }
 
 export async function createCloudLayout(req: LayoutCreateRequest): Promise<ChartLayout> {
   const db = requireDb();
-  if (!activeUid) {
+  const uid = getActiveCloudUid();
+  if (!uid) {
     throw new Error('No signed-in Firebase user for cloud layout save.');
   }
   const docId = generateId('layout');
@@ -834,17 +825,18 @@ export async function createCloudLayout(req: LayoutCreateRequest): Promise<Chart
     updated_at: now,
   };
 
+  const currentLayouts = getCachedCloudLayouts();
   const writes: Promise<void>[] = [
-    setDoc(doc(db, 'users', activeUid, 'layouts', docId), toFirestoreLayoutDoc(created, docId)),
+    setDoc(doc(db, 'users', uid, 'layouts', docId), toFirestoreLayoutDoc(created, docId)),
   ];
 
   if (created.is_default) {
-    for (const prev of cachedLayouts) {
+    for (const prev of currentLayouts) {
       if (prev.is_default) {
         const demoted = { ...prev, is_default: false, updated_at: now };
         writes.push(
           setDoc(
-            doc(db, 'users', activeUid, 'layouts', prev.id),
+            doc(db, 'users', uid, 'layouts', prev.id),
             toFirestoreLayoutDoc(demoted, prev.id),
           ),
         );
@@ -854,9 +846,9 @@ export async function createCloudLayout(req: LayoutCreateRequest): Promise<Chart
 
   await Promise.all(writes);
   const adjusted = created.is_default
-    ? cachedLayouts.map((l) => ({ ...l, is_default: false }))
-    : cachedLayouts;
-  cachedLayouts = [created, ...adjusted];
+    ? currentLayouts.map((l) => ({ ...l, is_default: false }))
+    : currentLayouts;
+  setCachedCloudLayouts([created, ...adjusted]);
   return created;
 }
 
@@ -865,10 +857,12 @@ export async function updateCloudLayout(
   req: LayoutUpdateRequest,
 ): Promise<ChartLayout | null> {
   const db = requireDb();
-  if (!activeUid) {
+  const uid = getActiveCloudUid();
+  if (!uid) {
     throw new Error('No signed-in Firebase user for cloud layout update.');
   }
-  const existing = cachedLayouts.find((l) => l.id === id);
+  const currentLayouts = getCachedCloudLayouts();
+  const existing = currentLayouts.find((l) => l.id === id);
   if (!existing) return null;
   const now = utcNowIso();
   const updated: ChartLayout = {
@@ -882,15 +876,15 @@ export async function updateCloudLayout(
   };
 
   const writes: Promise<void>[] = [
-    setDoc(doc(db, 'users', activeUid, 'layouts', id), toFirestoreLayoutDoc(updated, id)),
+    setDoc(doc(db, 'users', uid, 'layouts', id), toFirestoreLayoutDoc(updated, id)),
   ];
   if (updated.is_default) {
-    for (const prev of cachedLayouts) {
+    for (const prev of currentLayouts) {
       if (prev.id !== id && prev.is_default) {
         const demoted = { ...prev, is_default: false, updated_at: now };
         writes.push(
           setDoc(
-            doc(db, 'users', activeUid, 'layouts', prev.id),
+            doc(db, 'users', uid, 'layouts', prev.id),
             toFirestoreLayoutDoc(demoted, prev.id),
           ),
         );
@@ -898,43 +892,53 @@ export async function updateCloudLayout(
     }
   }
   await Promise.all(writes);
-  cachedLayouts = cachedLayouts.map((l) => {
-    if (l.id === id) return updated;
-    return updated.is_default ? { ...l, is_default: false } : l;
-  });
+  setCachedCloudLayouts(
+    currentLayouts.map((l) => {
+      if (l.id === id) return updated;
+      return updated.is_default ? { ...l, is_default: false } : l;
+    }),
+  );
   return updated;
 }
 
 export async function deleteCloudLayout(id: string): Promise<boolean> {
   const db = requireDb();
-  if (!activeUid) {
+  const uid = getActiveCloudUid();
+  if (!uid) {
     throw new Error('No signed-in Firebase user for cloud layout delete.');
   }
-  await deleteDoc(doc(db, 'users', activeUid, 'layouts', id));
-  const before = cachedLayouts.length;
-  cachedLayouts = cachedLayouts.filter((l) => l.id !== id);
-  return cachedLayouts.length !== before;
+  await deleteDoc(doc(db, 'users', uid, 'layouts', id));
+  const currentLayouts = getCachedCloudLayouts();
+  const nextLayouts = currentLayouts.filter((l) => l.id !== id);
+  setCachedCloudLayouts(nextLayouts);
+  return nextLayouts.length !== currentLayouts.length;
 }
 
 export async function listCloudWatchlistFresh(): Promise<WatchlistItem[]> {
-  if (!firestoreDb || !activeUid) return [];
-  if (!cloudWatchlistAvailable) {
-    cachedWatchlist = loadFallbackWatchlist(activeUid, cachedWatchlist);
-    return cachedWatchlist;
+  const db = getFirestoreDb();
+  const uid = getActiveCloudUid();
+  if (!db || !uid) return [];
+  const currentWatchlist = getCachedCloudWatchlist();
+  if (!isCloudWatchlistAvailable()) {
+    const fallback = loadFallbackWatchlist(uid, currentWatchlist);
+    setCachedCloudWatchlist(fallback);
+    return fallback;
   }
   try {
     const snap = await getDocs(
-      query(collection(firestoreDb, 'users', activeUid, 'watchlist'), orderBy('created_at', 'desc')),
+      query(collection(db, 'users', uid, 'watchlist'), orderBy('created_at', 'desc')),
     );
-    cachedWatchlist = snap.docs
+    const nextWatchlist = snap.docs
       .map((d) => fromFirestoreWatchlistDoc(d.data() as Record<string, unknown>))
       .filter((item) => item.symbol.length > 0);
-    return cachedWatchlist;
+    setCachedCloudWatchlist(nextWatchlist);
+    return nextWatchlist;
   } catch (err) {
     if (isPermissionDeniedError(err)) {
-      cloudWatchlistAvailable = false;
-      cachedWatchlist = loadFallbackWatchlist(activeUid, cachedWatchlist);
-      return cachedWatchlist;
+      setCloudWatchlistAvailable(false);
+      const fallback = loadFallbackWatchlist(uid, currentWatchlist);
+      setCachedCloudWatchlist(fallback);
+      return fallback;
     }
     throw err;
   }
@@ -942,14 +946,16 @@ export async function listCloudWatchlistFresh(): Promise<WatchlistItem[]> {
 
 export async function saveCloudWatchlistItem(payload: WatchlistAddRequest): Promise<WatchlistItem> {
   const db = requireDb();
-  if (!activeUid) {
+  const uid = getActiveCloudUid();
+  if (!uid) {
     throw new Error('No signed-in Firebase user for cloud watchlist save.');
   }
   const symbol = normalizeWatchlistSymbol(payload.symbol);
   if (!symbol) {
     throw new Error('Watchlist symbol cannot be empty.');
   }
-  const existing = cachedWatchlist.find(
+  const currentWatchlist = getCachedCloudWatchlist();
+  const existing = currentWatchlist.find(
     (item) => normalizeWatchlistSymbol(item.symbol) === symbol,
   );
   const now = utcNowIso();
@@ -980,25 +986,25 @@ export async function saveCloudWatchlistItem(payload: WatchlistAddRequest): Prom
     created_at: docPayload.created_at,
   };
 
-  if (!cloudWatchlistAvailable) {
-    const localSaved = upsertFallbackWatchlistItem(activeUid, normalizedSaved);
-    cachedWatchlist = loadFallbackWatchlist(activeUid);
+  if (!isCloudWatchlistAvailable()) {
+    const localSaved = upsertFallbackWatchlistItem(uid, normalizedSaved);
+    setCachedCloudWatchlist(loadFallbackWatchlist(uid));
     return localSaved;
   }
 
   try {
-    await setDoc(doc(db, 'users', activeUid, 'watchlist', docId), docPayload);
-    cachedWatchlist = [
+    await setDoc(doc(db, 'users', uid, 'watchlist', docId), docPayload);
+    setCachedCloudWatchlist([
       normalizedSaved,
-      ...cachedWatchlist.filter((item) => normalizeWatchlistSymbol(item.symbol) !== symbol),
-    ];
+      ...currentWatchlist.filter((item) => normalizeWatchlistSymbol(item.symbol) !== symbol),
+    ]);
     return normalizedSaved;
   } catch (err) {
     if (isPermissionDeniedError(err)) {
-      cloudWatchlistAvailable = false;
-      loadFallbackWatchlist(activeUid, cachedWatchlist);
-      const localSaved = upsertFallbackWatchlistItem(activeUid, normalizedSaved);
-      cachedWatchlist = loadFallbackWatchlist(activeUid);
+      setCloudWatchlistAvailable(false);
+      loadFallbackWatchlist(uid, currentWatchlist);
+      const localSaved = upsertFallbackWatchlistItem(uid, normalizedSaved);
+      setCachedCloudWatchlist(loadFallbackWatchlist(uid));
       return localSaved;
     }
     throw err;
@@ -1007,33 +1013,35 @@ export async function saveCloudWatchlistItem(payload: WatchlistAddRequest): Prom
 
 export async function deleteCloudWatchlistItem(symbol: string): Promise<boolean> {
   const db = requireDb();
-  if (!activeUid) {
+  const uid = getActiveCloudUid();
+  if (!uid) {
     throw new Error('No signed-in Firebase user for cloud watchlist delete.');
   }
   const normalized = normalizeWatchlistSymbol(symbol);
   if (!normalized) {
     throw new Error('Watchlist symbol cannot be empty.');
   }
-  if (!cloudWatchlistAvailable) {
-    const deletedLocal = deleteFallbackWatchlistItem(activeUid, normalized);
-    cachedWatchlist = loadFallbackWatchlist(activeUid);
+  const currentWatchlist = getCachedCloudWatchlist();
+  if (!isCloudWatchlistAvailable()) {
+    const deletedLocal = deleteFallbackWatchlistItem(uid, normalized);
+    setCachedCloudWatchlist(loadFallbackWatchlist(uid));
     return deletedLocal;
   }
 
   const docId = symbolToWatchlistDocId(normalized);
   try {
-    await deleteDoc(doc(db, 'users', activeUid, 'watchlist', docId));
-    const before = cachedWatchlist.length;
-    cachedWatchlist = cachedWatchlist.filter(
+    await deleteDoc(doc(db, 'users', uid, 'watchlist', docId));
+    const nextWatchlist = currentWatchlist.filter(
       (item) => normalizeWatchlistSymbol(item.symbol) !== normalized,
     );
-    return cachedWatchlist.length !== before;
+    setCachedCloudWatchlist(nextWatchlist);
+    return nextWatchlist.length !== currentWatchlist.length;
   } catch (err) {
     if (isPermissionDeniedError(err)) {
-      cloudWatchlistAvailable = false;
-      loadFallbackWatchlist(activeUid, cachedWatchlist);
-      const deletedLocal = deleteFallbackWatchlistItem(activeUid, normalized);
-      cachedWatchlist = loadFallbackWatchlist(activeUid);
+      setCloudWatchlistAvailable(false);
+      loadFallbackWatchlist(uid, currentWatchlist);
+      const deletedLocal = deleteFallbackWatchlistItem(uid, normalized);
+      setCachedCloudWatchlist(loadFallbackWatchlist(uid));
       return deletedLocal;
     }
     throw err;

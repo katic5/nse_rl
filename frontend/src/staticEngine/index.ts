@@ -28,8 +28,11 @@ import { normalizeIndicator } from '../lib/indicators';
 import {
   extractCandleBars,
   getMetaBySymbol,
+  loadBootstrap,
   loadMeta,
   loadTimeframeBundle,
+  prefetchMeta,
+  prefetchTimeframeBundle,
   resolveSymbolName,
 } from './loader';
 import {
@@ -38,12 +41,6 @@ import {
   buildMiniIndicators,
   roundDec,
 } from './indicators';
-import { runStaticSimilar } from './similarity';
-import {
-  buildStaticFeedItemForSymbol,
-  computeTasteProfile,
-  runStaticForYou,
-} from './recommender';
 import {
   createStoredLayout,
   deleteStoredFeedback,
@@ -71,14 +68,35 @@ import {
   saveCloudSnapshot,
   saveCloudWatchlistItem,
   updateCloudLayout,
-} from '../firebase/firestoreStore';
+} from '../firebase/cloudSession';
 
 const SNAPSHOT_BARS = 60;
 
 export const staticApi = {
   async getHealth(): Promise<HealthResponse> {
+    const bootstrap = await loadBootstrap();
+    if (bootstrap?.health) {
+      return bootstrap.health;
+    }
     const meta = await loadMeta();
     return meta.health;
+  },
+
+  async getQuickUniverse(): Promise<UniverseResponse> {
+    const bootstrap = await loadBootstrap();
+    if (bootstrap?.index_strip && bootstrap.index_strip.length > 0) {
+      return {
+        items: bootstrap.index_strip,
+        total: bootstrap.index_strip.length,
+        sectors: [],
+      };
+    }
+    return staticApi.getUniverse({ asset_type: 'index' });
+  },
+
+  prefetchBackgroundData(tf: Timeframe = '1D'): void {
+    void prefetchMeta();
+    void prefetchTimeframeBundle(tf);
   },
 
   async getUniverse(params?: {
@@ -121,6 +139,23 @@ export const staticApi = {
     bars = 180,
   ): Promise<ChartResponse> {
     const canonical = resolveSymbolName(symbol);
+    const active = indicators
+      .filter((i) => i.visible !== false)
+      .map((i, k) => normalizeIndicator(i, k));
+
+    if (canonical === 'NIFTY 50' && timeframe === '1D' && active.length === 0 && bars === 180) {
+      const bootstrap = await loadBootstrap();
+      const dc = bootstrap?.default_chart;
+      if (dc && dc.symbol === canonical && dc.timeframe === timeframe) {
+        return {
+          ...dc,
+          current_feedback: isCloudSessionActive()
+            ? lookupCloudFeedback(dc.symbol, dc.timeframe, dc.window_end)
+            : lookupCurrentFeedback(dc.symbol, dc.timeframe, dc.window_end),
+        };
+      }
+    }
+
     const [bundle, metaMap] = await Promise.all([
       loadTimeframeBundle(timeframe),
       getMetaBySymbol(),
@@ -130,9 +165,6 @@ export const staticApi = {
       throw new Error(`No ${timeframe} candles available for '${symbol}'.`);
     }
     const entry = bundle.entries[idx];
-    const active = indicators
-      .filter((i) => i.visible !== false)
-      .map((i, k) => normalizeIndicator(i, k));
 
     return {
       symbol: entry.symbol,
@@ -154,13 +186,46 @@ export const staticApi = {
 
   async findSimilar(payload: SimilarRequest): Promise<SimilarResponse> {
     const canonical = resolveSymbolName(payload.symbol);
-    const bundle = await loadTimeframeBundle(payload.timeframe);
+    const visibleIndicators = (payload.active_indicators ?? []).filter(
+      (i) => i.visible !== false,
+    );
+    const limit = payload.limit ?? 12;
+
+    if (
+      canonical === 'NIFTY 50' &&
+      payload.timeframe === '1D' &&
+      visibleIndicators.length === 0 &&
+      limit <= 12
+    ) {
+      const bootstrap = await loadBootstrap();
+      const ds = bootstrap?.default_similar;
+      if (ds && ds.query_symbol === canonical && ds.query_timeframe === payload.timeframe) {
+        const cloudActive = isCloudSessionActive();
+        return {
+          ...ds,
+          matches: ds.matches.slice(0, Math.max(0, limit)).map((m) => ({
+            ...m,
+            current_feedback: cloudActive
+              ? lookupCloudFeedback(m.symbol, m.timeframe, m.window_end)
+              : lookupCurrentFeedback(m.symbol, m.timeframe, m.window_end),
+          })),
+        };
+      }
+    }
+
+    const [bundle, { runStaticSimilar }] = await Promise.all([
+      loadTimeframeBundle(payload.timeframe),
+      import('./similarity'),
+    ]);
     return runStaticSimilar(bundle, canonical, payload);
   },
 
   async createFeedback(payload: FeedbackCreateRequest): Promise<FeedbackCreateResponse> {
     const canonical = resolveSymbolName(payload.symbol);
-    const bundle = await loadTimeframeBundle(payload.timeframe);
+    const [bundle, { computeTasteProfile }] = await Promise.all([
+      loadTimeframeBundle(payload.timeframe),
+      import('./recommender'),
+    ]);
     const idx = bundle.symbolToIdx.get(canonical);
     if (idx === undefined) {
       throw new Error(`Symbol '${payload.symbol}' not found on timeframe '${payload.timeframe}'.`);
@@ -219,6 +284,7 @@ export const staticApi = {
   },
 
   async deleteFeedback(id: string): Promise<FeedbackDeleteResponse> {
+    const { computeTasteProfile } = await import('./recommender');
     if (isCloudSessionActive()) {
       const deleted = await deleteCloudSnapshot(id);
       const remaining = getCachedCloudSnapshots();
@@ -243,7 +309,10 @@ export const staticApi = {
     limit = 24,
     offset = 0,
   ): Promise<ForYouResponse> {
-    const bundle = await loadTimeframeBundle(timeframe);
+    const [bundle, { runStaticForYou }] = await Promise.all([
+      loadTimeframeBundle(timeframe),
+      import('./recommender'),
+    ]);
     const snapshots = isCloudSessionActive() ? getCachedCloudSnapshots() : loadStoredFeedback();
     return runStaticForYou(bundle, snapshots, mode, limit, offset);
   },
@@ -254,7 +323,10 @@ export const staticApi = {
     template?: Partial<ForYouItem> | null,
   ): Promise<ForYouItem | null> {
     const canonical = resolveSymbolName(symbol);
-    const bundle = await loadTimeframeBundle(timeframe);
+    const [bundle, { buildStaticFeedItemForSymbol }] = await Promise.all([
+      loadTimeframeBundle(timeframe),
+      import('./recommender'),
+    ]);
     const snapshots = isCloudSessionActive() ? getCachedCloudSnapshots() : loadStoredFeedback();
     return buildStaticFeedItemForSymbol(bundle, canonical, snapshots, template);
   },
@@ -294,6 +366,9 @@ export const staticApi = {
     const rawItems = isCloudSessionActive()
       ? await listCloudWatchlistFresh()
       : loadStoredWatchlist();
+    if (rawItems.length === 0) {
+      return { items: [] };
+    }
     try {
       const metaMap = await getMetaBySymbol();
       const items = rawItems.map((item) => {

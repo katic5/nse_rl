@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   Compass,
@@ -53,17 +53,13 @@ import {
 } from './components/TradingViewChart';
 import { ChartCanvasActions } from './components/ChartCanvasActions';
 import { SimilarSetupsPanel } from './components/SimilarSetupsPanel';
-import { SymbolSearchDialog } from './components/SymbolSearchDialog';
 import { IndicatorsPopover } from './components/IndicatorsPopover';
 import { LayoutsControl } from './components/LayoutsControl';
-import { ForYouView } from './components/ForYouView';
-import { WatchlistView } from './components/WatchlistView';
 import { BrandLogo } from './components/BrandLogo';
 import { AccountMenu } from './components/AccountMenu';
 import { MobileHeaderMenu } from './components/MobileHeaderMenu';
-import { AuthModal } from './components/AuthModal';
 import { useAuth } from './firebase/useAuth';
-import { isCloudSessionActive, updateCloudUserPrefs } from './firebase/firestoreStore';
+import { isCloudSessionActive, updateCloudUserPrefs } from './firebase/cloudSession';
 import {
   buildRouteHash,
   isAppRouteState,
@@ -78,6 +74,19 @@ interface ToastMessage {
   text: string;
   tone: 'info' | 'success' | 'error';
 }
+
+const ForYouView = lazy(() =>
+  import('./components/ForYouView').then((m) => ({ default: m.ForYouView })),
+);
+const WatchlistView = lazy(() =>
+  import('./components/WatchlistView').then((m) => ({ default: m.WatchlistView })),
+);
+const SymbolSearchDialog = lazy(() =>
+  import('./components/SymbolSearchDialog').then((m) => ({ default: m.SymbolSearchDialog })),
+);
+const AuthModal = lazy(() =>
+  import('./components/AuthModal').then((m) => ({ default: m.AuthModal })),
+);
 
 const DEFAULT_SYMBOL = 'NIFTY 50';
 const DEFAULT_TIMEFRAME: Timeframe = '1D';
@@ -105,7 +114,8 @@ function readGuideDismissed(): boolean {
 
 export function App() {
   const { resolvedTheme, toggleTheme, applyThemePreference } = useColorScheme();
-  const { syncState, cloudProfile, authRevision, lastNotice, promptAuthIfNeeded } = useAuth();
+  const { syncState, cloudProfile, authRevision, authModalOpen, lastNotice, promptAuthIfNeeded } =
+    useAuth();
   const [initialRoute] = useState<AppRouteState>(() => getInitialRoute());
 
   // Navigation state (initialized from URL hash for deep-link & Back/Forward support)
@@ -156,7 +166,14 @@ export function App() {
   const feedLoadMoreLockRef = useRef(false);
   const feedNextOffsetRef = useRef(0);
   const pendingPinnedFeedRef = useRef<{ symbol: string; template: ForYouItem | null } | null>(null);
+  const [hasVisitedFeed, setHasVisitedFeed] = useState<boolean>(initialRoute.tab === 'for-you');
+  const [hasVisitedWatchlist, setHasVisitedWatchlist] = useState<boolean>(
+    initialRoute.tab === 'watchlist',
+  );
   const hasVisitedFeedRef = useRef<boolean>(initialRoute.tab === 'for-you');
+  const fullUniverseLoadedRef = useRef(false);
+  const fullUniversePromiseRef = useRef<Promise<void> | null>(null);
+  const backgroundPrefetchedRef = useRef(false);
 
   // Feedback snapshots (for Feed taste engine & onboarding) and Watchlist state
   const [snapshots, setSnapshots] = useState<FeedbackSnapshot[]>([]);
@@ -248,6 +265,10 @@ export function App() {
         }
         if (next.tab === 'for-you') {
           hasVisitedFeedRef.current = true;
+          setHasVisitedFeed(true);
+        }
+        if (next.tab === 'watchlist') {
+          setHasVisitedWatchlist(true);
         }
       }
 
@@ -343,19 +364,42 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Initial load: health, universe, layouts, feedback snapshots, watchlist
+  const ensureFullUniverse = useCallback((force = false) => {
+    if (!force && (fullUniverseLoadedRef.current || fullUniversePromiseRef.current)) return;
+
+    const pending = api
+      .getUniverse({ limit: 600 })
+      .then((u) => {
+        fullUniverseLoadedRef.current = true;
+        setUniverse(u.items);
+      })
+      .catch(() => {
+        // keep quick index strip if background universe fetch fails
+      })
+      .finally(() => {
+        if (fullUniversePromiseRef.current === pending) {
+          fullUniversePromiseRef.current = null;
+        }
+      });
+
+    fullUniversePromiseRef.current = pending;
+  }, []);
+
+  // Initial load: health, quick index universe, layouts, feedback snapshots, watchlist
   const loadInitialMetadata = useCallback(async () => {
     setWatchlistLoading(true);
     try {
       const [h, u, l, fb, wl] = await Promise.all([
         api.getHealth(),
-        api.getUniverse({ limit: 600 }),
+        api.getQuickUniverse(),
         api.listLayouts(),
         api.listFeedback(),
         api.listWatchlist(),
       ]);
       setHealth(h);
-      setUniverse(u.items);
+      if (!fullUniverseLoadedRef.current) {
+        setUniverse(u.items);
+      }
       setLayouts(l.items);
       setSnapshots(fb.items);
       setWatchlist(wl.items);
@@ -370,6 +414,74 @@ export function App() {
   useEffect(() => {
     void loadInitialMetadata();
   }, [loadInitialMetadata]);
+
+  // Immediately fetch full 600-symbol universe when Search, Feed, or Watchlist needs it
+  useEffect(() => {
+    if (searchOpen || activeTab === 'for-you' || activeTab === 'watchlist') {
+      ensureFullUniverse();
+    }
+  }, [searchOpen, activeTab, ensureFullUniverse]);
+
+  // Lazily warm full universe & static market bundles after initial chart paints
+  useEffect(() => {
+    if (chartLoading || similarLoading) return;
+    if (fullUniverseLoadedRef.current && backgroundPrefetchedRef.current) return;
+
+    let cancelled = false;
+    let rafId1: number | null = null;
+    let rafId2: number | null = null;
+    let idleHandle: number | null = null;
+    let timeoutHandle: number | null = null;
+
+    const runWarmup = () => {
+      if (cancelled) return;
+      if (!backgroundPrefetchedRef.current) {
+        backgroundPrefetchedRef.current = true;
+        api.prefetchBackgroundData(timeframe);
+      }
+      ensureFullUniverse();
+    };
+
+    const scheduleWarmup = () => {
+      if (cancelled) return;
+      const win = window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+        cancelIdleCallback?: (id: number) => void;
+      };
+      if (typeof win.requestIdleCallback === 'function') {
+        idleHandle = win.requestIdleCallback(runWarmup, { timeout: 1500 });
+      } else {
+        timeoutHandle = window.setTimeout(runWarmup, 150);
+      }
+    };
+
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      rafId1 = window.requestAnimationFrame(() => {
+        rafId1 = null;
+        rafId2 = window.requestAnimationFrame(() => {
+          rafId2 = null;
+          scheduleWarmup();
+        });
+      });
+    } else {
+      scheduleWarmup();
+    }
+
+    return () => {
+      cancelled = true;
+      if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        if (rafId1 !== null) window.cancelAnimationFrame(rafId1);
+        if (rafId2 !== null) window.cancelAnimationFrame(rafId2);
+      }
+      const win = window as Window & { cancelIdleCallback?: (id: number) => void };
+      if (idleHandle !== null && typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleHandle);
+      }
+      if (timeoutHandle !== null) {
+        window.clearTimeout(timeoutHandle);
+      }
+    };
+  }, [chartLoading, similarLoading, timeframe, ensureFullUniverse]);
 
   // Refresh user-scoped layouts, snapshots, watchlist, and recommendations whenever auth state changes
   useEffect(() => {
@@ -444,8 +556,12 @@ export function App() {
     return () => controller.abort();
   }, [symbol, timeframe, activeIndicators, similarRefreshNonce]);
 
+  // Defer Feed ranking until user visits the Feed tab (avoids contending with initial Home chart)
+  const feedEnabled = activeTab === 'for-you' || hasVisitedFeed;
+
   // Fetch Feed page 0 whenever filters or explicit refreshes change (keeping pinnedSymbol on TF switch)
   useEffect(() => {
+    if (!feedEnabled) return;
     const controller = new AbortController();
     feedSessionRef.current += 1;
     const sessionId = feedSessionRef.current;
@@ -507,7 +623,7 @@ export function App() {
     })();
 
     return () => controller.abort();
-  }, [forYouTimeframe, forYouRefreshNonce]);
+  }, [feedEnabled, forYouTimeframe, forYouRefreshNonce]);
 
   const handleLoadMoreFeed = useCallback(() => {
     if (!forYouData || forYouLoading || feedLoadMoreLockRef.current) return;
@@ -979,7 +1095,10 @@ export function App() {
     try {
       const res = await api.refreshBhavcopy();
       pushToast(res.message || `Synced ${res.updated_symbols} symbols`, 'success');
+      fullUniverseLoadedRef.current = false;
+      fullUniversePromiseRef.current = null;
       await loadInitialMetadata();
+      ensureFullUniverse(true);
       setChartRefreshNonce((n) => n + 1);
       setSimilarRefreshNonce((n) => n + 1);
       setForYouRefreshNonce((n) => n + 1);
@@ -989,7 +1108,7 @@ export function App() {
     } finally {
       setSyncingBhavcopy(false);
     }
-  }, [loadInitialMetadata, pushToast]);
+  }, [ensureFullUniverse, loadInitialMetadata, pushToast]);
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const order: ActiveTab[] = ['chart', 'for-you', 'watchlist'];
@@ -1619,31 +1738,54 @@ export function App() {
           aria-labelledby="tab-for-you"
           hidden={activeTab !== 'for-you'}
         >
-          <ForYouView
-            isActive={activeTab === 'for-you'}
-            data={forYouData}
-            loading={forYouLoading}
-            loadingMore={forYouLoadingMore}
-            hasMore={feedHasMore}
-            totalEligible={feedTotalEligible}
-            dirty={forYouDirty}
-            error={forYouError}
-            timeframe={forYouTimeframe}
-            activeIndicators={feedIndicators}
-            theme={resolvedTheme}
-            onChangeTimeframe={handleFeedTimeframeChange}
-            onToggleIndicatorPreset={handleToggleFeedIndicatorPreset}
-            onAddCustomIndicator={handleAddCustomFeedIndicator}
-            onRefresh={() => setForYouRefreshNonce((n) => n + 1)}
-            onLoadMore={handleLoadMoreFeed}
-            onOpenAndFindSimilar={handleOpenFromForYou}
-            onFeedback={handleForYouFeedback}
-            pendingFeedbackKey={pendingFeedbackKey}
-            watchlistedSymbols={watchlistedSymbols}
-            pendingWatchlistSymbol={pendingWatchlistSymbol}
-            onToggleWatchlist={handleToggleWatchlist}
-            onShare={handleForYouShare}
-          />
+          {(activeTab === 'for-you' || hasVisitedFeed) && (
+            <Suspense
+              fallback={
+                <div className="page-container feed-page">
+                  <div className="view-header">
+                    <div className="view-title-block">
+                      <h1 className="view-title">Feed</h1>
+                    </div>
+                  </div>
+                  <div className="card-grid" role="progressbar" aria-label="Loading Feed">
+                    {[0, 1, 2].map((idx) => (
+                      <div key={idx} className="feed-card">
+                        <div className="skeleton-bar" style={{ inlineSize: '52%' }} />
+                        <div className="skeleton-chart" style={{ blockSize: '160px' }} />
+                        <div className="skeleton-bar" style={{ inlineSize: '68%' }} />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              }
+            >
+              <ForYouView
+                isActive={activeTab === 'for-you'}
+                data={forYouData}
+                loading={forYouLoading}
+                loadingMore={forYouLoadingMore}
+                hasMore={feedHasMore}
+                totalEligible={feedTotalEligible}
+                dirty={forYouDirty}
+                error={forYouError}
+                timeframe={forYouTimeframe}
+                activeIndicators={feedIndicators}
+                theme={resolvedTheme}
+                onChangeTimeframe={handleFeedTimeframeChange}
+                onToggleIndicatorPreset={handleToggleFeedIndicatorPreset}
+                onAddCustomIndicator={handleAddCustomFeedIndicator}
+                onRefresh={() => setForYouRefreshNonce((n) => n + 1)}
+                onLoadMore={handleLoadMoreFeed}
+                onOpenAndFindSimilar={handleOpenFromForYou}
+                onFeedback={handleForYouFeedback}
+                pendingFeedbackKey={pendingFeedbackKey}
+                watchlistedSymbols={watchlistedSymbols}
+                pendingWatchlistSymbol={pendingWatchlistSymbol}
+                onToggleWatchlist={handleToggleWatchlist}
+                onShare={handleForYouShare}
+              />
+            </Suspense>
+          )}
         </div>
 
         <div
@@ -1652,32 +1794,63 @@ export function App() {
           aria-labelledby="tab-watchlist"
           hidden={activeTab !== 'watchlist'}
         >
-          <WatchlistView
-            isActive={activeTab === 'watchlist'}
-            items={watchlist}
-            loading={watchlistLoading}
-            universeBySymbol={universeBySymbol}
-            theme={resolvedTheme}
-            pendingWatchlistSymbol={pendingWatchlistSymbol}
-            onRemoveSymbol={handleRemoveFromWatchlist}
-            onOpenChart={handleOpenFromWatchlist}
-            onGoToFeed={() => navigate({ tab: 'for-you' }, 'push')}
-            onGoToChart={() => navigate({ tab: 'chart' }, 'push')}
-          />
+          {(activeTab === 'watchlist' || hasVisitedWatchlist) && (
+            <Suspense
+              fallback={
+                <div className="page-container">
+                  <div className="view-header">
+                    <div className="view-title-block">
+                      <h1 className="view-title">Watchlist</h1>
+                    </div>
+                  </div>
+                  <div className="card-grid" role="progressbar" aria-label="Loading watchlist">
+                    {[0, 1, 2].map((idx) => (
+                      <div key={idx} className="feed-card">
+                        <div className="skeleton-bar" style={{ inlineSize: '48%' }} />
+                        <div className="skeleton-chart" style={{ blockSize: '104px' }} />
+                        <div className="skeleton-bar" style={{ inlineSize: '64%' }} />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              }
+            >
+              <WatchlistView
+                isActive={activeTab === 'watchlist'}
+                items={watchlist}
+                loading={watchlistLoading}
+                universeBySymbol={universeBySymbol}
+                theme={resolvedTheme}
+                pendingWatchlistSymbol={pendingWatchlistSymbol}
+                onRemoveSymbol={handleRemoveFromWatchlist}
+                onOpenChart={handleOpenFromWatchlist}
+                onGoToFeed={() => navigate({ tab: 'for-you' }, 'push')}
+                onGoToChart={() => navigate({ tab: 'chart' }, 'push')}
+              />
+            </Suspense>
+          )}
         </div>
       </main>
 
-      <SymbolSearchDialog
-        open={searchOpen}
-        onClose={() => setSearchOpen(false)}
-        universe={universe}
-        activeSymbol={symbol}
-        onSelectSymbol={(nextSymbol) => {
-          navigate({ tab: 'chart', symbol: nextSymbol }, 'push');
-        }}
-      />
+      {searchOpen && (
+        <Suspense fallback={null}>
+          <SymbolSearchDialog
+            open={searchOpen}
+            onClose={() => setSearchOpen(false)}
+            universe={universe}
+            activeSymbol={symbol}
+            onSelectSymbol={(nextSymbol) => {
+              navigate({ tab: 'chart', symbol: nextSymbol }, 'push');
+            }}
+          />
+        </Suspense>
+      )}
 
-      <AuthModal theme={resolvedTheme} />
+      {authModalOpen && (
+        <Suspense fallback={null}>
+          <AuthModal theme={resolvedTheme} />
+        </Suspense>
+      )}
 
       {/* Centralized polite live region for feedback & layout toasts */}
       <div className="toast-region" aria-live="polite" aria-atomic="true">

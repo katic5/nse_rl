@@ -26,7 +26,7 @@ import {
   roundDec,
 } from './indicators';
 import { lookupCurrentFeedback } from './storage';
-import { isCloudSessionActive, lookupCloudFeedback } from '../firebase/firestoreStore';
+import { isCloudSessionActive, lookupCloudFeedback } from '../firebase/cloudSession';
 
 const BENCHMARK_FALLBACK_INDICES = [
   'NIFTY BANK',

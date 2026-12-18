@@ -2,6 +2,7 @@ import {
   GoogleAuthProvider,
   RecaptchaVerifier,
   createUserWithEmailAndPassword,
+  getAuth,
   onAuthStateChanged,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
@@ -14,15 +15,27 @@ import {
   type Unsubscribe,
   type User,
 } from 'firebase/auth';
-import { firebaseAuth } from './app';
+import { firebaseApp } from './app';
 
+export { getProviderSummary } from './config';
 export type { ConfirmationResult, User };
 
+let firebaseAuthInstance: Auth | null = null;
+
+export function getFirebaseAuth(): Auth | null {
+  if (!firebaseApp) return null;
+  if (!firebaseAuthInstance) {
+    firebaseAuthInstance = getAuth(firebaseApp);
+  }
+  return firebaseAuthInstance;
+}
+
 function requireAuth(): Auth {
-  if (!firebaseAuth) {
+  const auth = getFirebaseAuth();
+  if (!auth) {
     throw new Error('Firebase authentication is not configured in this environment.');
   }
-  return firebaseAuth;
+  return auth;
 }
 
 export function normalizePhoneToE164(raw: string): string {
@@ -160,22 +173,16 @@ export async function verifyPhoneOtp(
 }
 
 export async function signOutUser(): Promise<void> {
-  if (!firebaseAuth) return;
-  await signOut(firebaseAuth);
+  const auth = getFirebaseAuth();
+  if (!auth) return;
+  await signOut(auth);
 }
 
 export function subscribeAuthState(callback: (user: User | null) => void): Unsubscribe {
-  if (!firebaseAuth) {
+  const auth = getFirebaseAuth();
+  if (!auth) {
     queueMicrotask(() => callback(null));
     return () => {};
   }
-  return onAuthStateChanged(firebaseAuth, callback);
-}
-
-export function getProviderSummary(user: User): string {
-  const ids = user.providerData.map((p) => p.providerId);
-  if (ids.includes('google.com')) return 'Google account';
-  if (ids.includes('phone')) return 'Phone number';
-  if (ids.includes('password')) return 'Email and password';
-  return 'Firebase account';
+  return onAuthStateChanged(auth, callback);
 }

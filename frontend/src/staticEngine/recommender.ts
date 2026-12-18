@@ -24,7 +24,7 @@ import {
 } from './loader';
 import { buildMiniIndicators, roundDec } from './indicators';
 import { lookupCurrentFeedback } from './storage';
-import { isCloudSessionActive, lookupCloudFeedback } from '../firebase/firestoreStore';
+import { isCloudSessionActive, lookupCloudFeedback } from '../firebase/cloudSession';
 
 const CLUSTER_SPLIT_THRESHOLD = 0.62;
 const MAX_CLUSTERS = 6;
