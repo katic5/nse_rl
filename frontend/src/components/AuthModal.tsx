@@ -322,12 +322,12 @@ export function AuthModal({ theme }: AuthModalProps) {
     >
       <div className="modal-header">
         <h1 id={titleId} className="modal-title">
-          Sign in to NiftyPulse
+          Sign in or sign up
         </h1>
         <button
           type="button"
           className="btn-subtle btn-icon-only"
-          aria-label="Close sign in dialog"
+          aria-label="Close sign in or sign up dialog"
           onClick={() => dialogRef.current?.close()}
         >
           <X size={16} aria-hidden="true" />
@@ -612,8 +612,17 @@ export function AuthModal({ theme }: AuthModalProps) {
           </form>
         )}
 
+        <button
+          type="button"
+          className="btn-subtle auth-guest-btn"
+          disabled={isBusy}
+          onClick={() => dialogRef.current?.close()}
+        >
+          Continue as guest
+        </button>
+
         <p className="auth-guest-note">
-          Prefer not to sign in? Close this window to continue in guest mode on this device.
+          Guest mode saves your watchlist and taste profile on this device.
         </p>
           </>
         )}

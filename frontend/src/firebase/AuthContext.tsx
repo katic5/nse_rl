@@ -29,12 +29,29 @@ import {
 
 const IS_STATIC_MODE = import.meta.env.VITE_STATIC_MODE === 'true';
 const GUIDE_STORAGE_KEY = 'niftypulse-guide-dismissed';
+const AUTH_PROMPT_SEEN_KEY = 'niftypulse-auth-prompt-seen';
 
 function readGuideDismissed(): boolean {
   try {
     return window.localStorage.getItem(GUIDE_STORAGE_KEY) === '1';
   } catch {
     return false;
+  }
+}
+
+function readAuthPromptSeen(): boolean {
+  try {
+    return window.localStorage.getItem(AUTH_PROMPT_SEEN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markAuthPromptSeen(): void {
+  try {
+    window.localStorage.setItem(AUTH_PROMPT_SEEN_KEY, '1');
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -167,12 +184,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    let active = true;
     let initialResolved = false;
     const unsubscribe = subscribeAuthState((nextUser) => {
+      if (!active) return;
+
       const previousUid = prevUidRef.current;
       prevUidRef.current = nextUser?.uid ?? null;
       setUser(nextUser);
       setAuthReady(true);
+
+      if (!initialResolved) {
+        if (nextUser) {
+          markAuthPromptSeen();
+        } else if (!readAuthPromptSeen()) {
+          markAuthPromptSeen();
+          setAuthModalOpen(true);
+        }
+      }
 
       if (nextUser) {
         const isNewInteractiveSignIn = initialResolved && previousUid !== nextUser.uid;
@@ -191,11 +220,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       initialResolved = true;
     });
 
-    return () => unsubscribe();
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [hydrateForUser, emitNotice]);
 
-  const openAuthModal = useCallback(() => setAuthModalOpen(true), []);
-  const closeAuthModal = useCallback(() => setAuthModalOpen(false), []);
+  const openAuthModal = useCallback(() => {
+    markAuthPromptSeen();
+    setAuthModalOpen(true);
+  }, []);
+  const closeAuthModal = useCallback(() => {
+    markAuthPromptSeen();
+    setAuthModalOpen(false);
+  }, []);
 
   const signOut = useCallback(async () => {
     try {
