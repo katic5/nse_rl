@@ -146,7 +146,12 @@ export function SimilarSetupsPanel({
                     disabled={busy}
                     onClick={() => onFeedback(match, 'like')}
                   >
-                    <ThumbsUp size={13} aria-hidden="true" />
+                    <ThumbsUp
+                      size={13}
+                      strokeWidth={1.85}
+                      aria-hidden="true"
+                      fill={liked ? 'currentColor' : 'none'}
+                    />
                   </button>
                   <button
                     type="button"
@@ -157,7 +162,12 @@ export function SimilarSetupsPanel({
                     disabled={busy}
                     onClick={() => onFeedback(match, 'dislike')}
                   >
-                    <ThumbsDown size={13} aria-hidden="true" />
+                    <ThumbsDown
+                      size={13}
+                      strokeWidth={1.85}
+                      aria-hidden="true"
+                      fill={disliked ? 'currentColor' : 'none'}
+                    />
                   </button>
                 </div>
               </div>

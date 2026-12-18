@@ -24,12 +24,16 @@ import {
   AuthContext,
   type AuthContextValue,
   type AuthNotice,
+  type AuthPromptReason,
   type CloudSyncState,
 } from './useAuth';
 
 const IS_STATIC_MODE = import.meta.env.VITE_STATIC_MODE === 'true';
 const GUIDE_STORAGE_KEY = 'niftypulse-guide-dismissed';
 const AUTH_PROMPT_SEEN_KEY = 'niftypulse-auth-prompt-seen';
+const ENGAGEMENT_PROMPT_DELAY_MS = 120_000;
+
+let memoryPromptSeen = false;
 
 function readGuideDismissed(): boolean {
   try {
@@ -43,7 +47,7 @@ function readAuthPromptSeen(): boolean {
   try {
     return window.localStorage.getItem(AUTH_PROMPT_SEEN_KEY) === '1';
   } catch {
-    return false;
+    return memoryPromptSeen;
   }
 }
 
@@ -51,7 +55,7 @@ function markAuthPromptSeen(): void {
   try {
     window.localStorage.setItem(AUTH_PROMPT_SEEN_KEY, '1');
   } catch {
-    // ignore storage errors
+    memoryPromptSeen = true;
   }
 }
 
@@ -115,11 +119,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [cloudProfile, setCloudProfile] = useState<CloudUserProfile | null>(null);
   const [authRevision, setAuthRevision] = useState(0);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authPromptReason, setAuthPromptReason] = useState<AuthPromptReason | null>(null);
   const [lastNotice, setLastNotice] = useState<AuthNotice | null>(null);
 
   const runCounterRef = useRef(0);
   const noticeIdRef = useRef(1);
   const prevUidRef = useRef<string | null>(null);
+  const authReadyRef = useRef(false);
+  const userRef = useRef<User | null>(null);
+  const authModalOpenRef = useRef(false);
 
   const emitNotice = useCallback((text: string, tone: AuthNotice['tone']) => {
     const id = noticeIdRef.current;
@@ -150,6 +158,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setCloudProfile(hydrated.profile);
         setSyncState('synced');
         setSyncError(null);
+        authModalOpenRef.current = false;
         setAuthModalOpen(false);
         setAuthRevision((r) => r + 1);
 
@@ -179,6 +188,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!isFirebaseConfigured) {
       clearCloudSession();
+      authReadyRef.current = true;
       setAuthReady(true);
       setSyncState('guest');
       return;
@@ -191,19 +201,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const previousUid = prevUidRef.current;
       prevUidRef.current = nextUser?.uid ?? null;
+      userRef.current = nextUser;
+      authReadyRef.current = true;
       setUser(nextUser);
       setAuthReady(true);
 
-      if (!initialResolved) {
-        if (nextUser) {
-          markAuthPromptSeen();
-        } else if (!readAuthPromptSeen()) {
-          markAuthPromptSeen();
-          setAuthModalOpen(true);
-        }
-      }
-
       if (nextUser) {
+        markAuthPromptSeen();
+        setAuthPromptReason(null);
         const isNewInteractiveSignIn = initialResolved && previousUid !== nextUser.uid;
         void hydrateForUser(nextUser, isNewInteractiveSignIn);
       } else {
@@ -228,12 +233,113 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const openAuthModal = useCallback(() => {
     markAuthPromptSeen();
+    setAuthPromptReason(null);
+    authModalOpenRef.current = true;
     setAuthModalOpen(true);
   }, []);
+
   const closeAuthModal = useCallback(() => {
     markAuthPromptSeen();
+    setAuthPromptReason(null);
+    authModalOpenRef.current = false;
     setAuthModalOpen(false);
   }, []);
+
+  const promptAuthIfNeeded = useCallback((reason: AuthPromptReason): boolean => {
+    if (
+      !isFirebaseConfigured ||
+      !authReadyRef.current ||
+      userRef.current !== null ||
+      authModalOpenRef.current ||
+      readAuthPromptSeen()
+    ) {
+      return false;
+    }
+    markAuthPromptSeen();
+    authModalOpenRef.current = true;
+    setAuthPromptReason(reason);
+    setAuthModalOpen(true);
+    return true;
+  }, []);
+
+  useEffect(() => {
+    if (
+      !isFirebaseConfigured ||
+      !authReady ||
+      user !== null ||
+      authModalOpen ||
+      readAuthPromptSeen()
+    ) {
+      return;
+    }
+
+    let accumulatedMs = 0;
+    let visibleSince: number | null = null;
+    let timerId: number | null = null;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleIfVisible = () => {
+      clearTimer();
+      if (readAuthPromptSeen()) {
+        visibleSince = null;
+        return;
+      }
+      if (document.visibilityState !== 'visible') {
+        visibleSince = null;
+        return;
+      }
+      const remaining = ENGAGEMENT_PROMPT_DELAY_MS - accumulatedMs;
+      if (remaining <= 0) {
+        visibleSince = null;
+        promptAuthIfNeeded('engaged');
+        return;
+      }
+      visibleSince = Date.now();
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        if (document.visibilityState !== 'visible') {
+          if (visibleSince !== null) {
+            accumulatedMs += Math.max(0, Date.now() - visibleSince);
+            visibleSince = null;
+          }
+          return;
+        }
+        visibleSince = null;
+        accumulatedMs = ENGAGEMENT_PROMPT_DELAY_MS;
+        promptAuthIfNeeded('engaged');
+      }, remaining);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        if (visibleSince !== null) {
+          accumulatedMs += Math.max(0, Date.now() - visibleSince);
+          visibleSince = null;
+        }
+        scheduleIfVisible();
+      } else {
+        if (visibleSince !== null) {
+          accumulatedMs += Math.max(0, Date.now() - visibleSince);
+          visibleSince = null;
+        }
+        clearTimer();
+      }
+    };
+
+    scheduleIfVisible();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      clearTimer();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [authReady, user, authModalOpen, promptAuthIfNeeded]);
 
   const signOut = useCallback(async () => {
     try {
@@ -259,9 +365,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       cloudProfile,
       authRevision,
       authModalOpen,
+      authPromptReason,
       lastNotice,
       openAuthModal,
       closeAuthModal,
+      promptAuthIfNeeded,
       signOut,
       retryCloudSync,
     }),
@@ -273,9 +381,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       cloudProfile,
       authRevision,
       authModalOpen,
+      authPromptReason,
       lastNotice,
       openAuthModal,
       closeAuthModal,
+      promptAuthIfNeeded,
       signOut,
       retryCloudSync,
     ],

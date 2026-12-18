@@ -13,7 +13,7 @@ import {
   signUpWithEmail,
   verifyPhoneOtp,
 } from '../firebase/auth';
-import { useAuth } from '../firebase/useAuth';
+import { useAuth, type AuthPromptReason } from '../firebase/useAuth';
 import type { ResolvedTheme } from '../lib/theme';
 
 interface AuthModalProps {
@@ -23,6 +23,17 @@ interface AuthModalProps {
 type AuthMethod = 'email' | 'phone';
 type EmailMode = 'signin' | 'signup' | 'reset';
 type PhoneStep = 'enter_phone' | 'enter_otp';
+
+const AUTH_INTRO_BY_REASON: Record<AuthPromptReason, string> = {
+  like: 'Sign in or create an account to save your liked setups and sync your taste profile across devices.',
+  watchlist:
+    'Sign in or create an account to save your watchlist and access it across devices.',
+  engaged:
+    'Enjoying NiftyPulse? Sign in or create an account to save your watchlist, liked setups, and layouts across devices.',
+};
+
+const DEFAULT_AUTH_INTRO =
+  'Sync your watchlist, taste profile, custom layouts, and theme across devices.';
 
 function GoogleGlyph() {
   return (
@@ -48,7 +59,7 @@ function GoogleGlyph() {
 }
 
 export function AuthModal({ theme }: AuthModalProps) {
-  const { authModalOpen, closeAuthModal, firebaseConfigured } = useAuth();
+  const { authModalOpen, authPromptReason, closeAuthModal, firebaseConfigured } = useAuth();
 
   const titleId = useId();
   const nameId = useId();
@@ -307,6 +318,7 @@ export function AuthModal({ theme }: AuthModalProps) {
   };
 
   const isBusy = busyAction !== null;
+  const authIntro = authPromptReason ? AUTH_INTRO_BY_REASON[authPromptReason] : DEFAULT_AUTH_INTRO;
 
   return (
     <dialog
@@ -356,9 +368,7 @@ export function AuthModal({ theme }: AuthModalProps) {
           </>
         ) : (
           <>
-            <p className="auth-intro">
-              Sync your watchlist, taste profile, custom layouts, and theme across devices.
-            </p>
+            <p className="auth-intro">{authIntro}</p>
 
         <button
           type="button"

@@ -47,7 +47,12 @@ export function ChartCanvasActions({
         disabled={disabled || feedbackBusy}
         onClick={onLike}
       >
-        <ThumbsUp size={18} aria-hidden="true" fill={liked ? 'currentColor' : 'none'} />
+        <ThumbsUp
+          size={19}
+          strokeWidth={1.85}
+          aria-hidden="true"
+          fill={liked ? 'currentColor' : 'none'}
+        />
       </button>
 
       <button
@@ -59,8 +64,15 @@ export function ChartCanvasActions({
         disabled={disabled || feedbackBusy}
         onClick={onDislike}
       >
-        <ThumbsDown size={18} aria-hidden="true" fill={disliked ? 'currentColor' : 'none'} />
+        <ThumbsDown
+          size={19}
+          strokeWidth={1.85}
+          aria-hidden="true"
+          fill={disliked ? 'currentColor' : 'none'}
+        />
       </button>
+
+      <span className="canvas-actions-divider" aria-hidden="true" />
 
       <button
         type="button"
@@ -71,7 +83,12 @@ export function ChartCanvasActions({
         disabled={disabled || watchlistBusy}
         onClick={onToggleWatchlist}
       >
-        <Bookmark size={18} aria-hidden="true" fill={watchlisted ? 'currentColor' : 'none'} />
+        <Bookmark
+          size={19}
+          strokeWidth={1.85}
+          aria-hidden="true"
+          fill={watchlisted ? 'currentColor' : 'none'}
+        />
       </button>
 
       <button
@@ -82,7 +99,7 @@ export function ChartCanvasActions({
         disabled={disabled}
         onClick={onShare}
       >
-        <Send size={17} aria-hidden="true" />
+        <Send size={18} strokeWidth={1.85} aria-hidden="true" />
       </button>
     </div>
   );

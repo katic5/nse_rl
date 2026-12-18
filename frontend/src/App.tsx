@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
-  CandlestickChart,
   Compass,
   Database,
+  Home,
   Moon,
   RefreshCw,
   RotateCcw,
@@ -20,6 +20,7 @@ import { api } from './api/client';
 import type {
   ChartLayout,
   ChartResponse,
+  CurrentFeedback,
   FeedbackAction,
   FeedbackSnapshot,
   ForYouItem,
@@ -104,7 +105,7 @@ function readGuideDismissed(): boolean {
 
 export function App() {
   const { resolvedTheme, toggleTheme, applyThemePreference } = useColorScheme();
-  const { syncState, cloudProfile, authRevision, lastNotice } = useAuth();
+  const { syncState, cloudProfile, authRevision, lastNotice, promptAuthIfNeeded } = useAuth();
   const [initialRoute] = useState<AppRouteState>(() => getInitialRoute());
 
   // Navigation state (initialized from URL hash for deep-link & Back/Forward support)
@@ -689,10 +690,60 @@ export function App() {
       indicatorsForSnapshot: IndicatorConfig[],
       windowEnd?: string | null,
       preserveFeedOrder = false,
+      existingFeedback?: CurrentFeedback | null,
     ) => {
       const key = `${targetSymbol}:${targetTimeframe}`;
+      const isToggleOff = Boolean(existingFeedback && existingFeedback.action === action);
       setPendingFeedbackKey(key);
       try {
+        if (existingFeedback && existingFeedback.action === action) {
+          const res = await api.deleteFeedback(existingFeedback.id);
+
+          setChartData((prev) =>
+            prev &&
+            ((prev.symbol === targetSymbol && prev.timeframe === targetTimeframe) ||
+              prev.current_feedback?.id === existingFeedback.id)
+              ? { ...prev, current_feedback: null }
+              : prev,
+          );
+          setSimilarData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  matches: prev.matches.map((m) =>
+                    (m.symbol === targetSymbol && m.timeframe === targetTimeframe) ||
+                    m.current_feedback?.id === existingFeedback.id
+                      ? { ...m, current_feedback: null }
+                      : m,
+                  ),
+                }
+              : prev,
+          );
+          setForYouData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  taste_profile: res.taste_profile,
+                  items: prev.items.map((item) =>
+                    (item.symbol === targetSymbol && item.timeframe === targetTimeframe) ||
+                    item.current_feedback?.id === existingFeedback.id
+                      ? { ...item, current_feedback: null }
+                      : item,
+                  ),
+                }
+              : prev,
+          );
+
+          setSnapshots((prev) => prev.filter((s) => s.id !== existingFeedback.id));
+
+          if (preserveFeedOrder || hasVisitedFeedRef.current) {
+            setForYouDirty(true);
+          } else {
+            setForYouRefreshNonce((n) => n + 1);
+          }
+          return;
+        }
+
         const res = await api.createFeedback({
           symbol: targetSymbol,
           timeframe: targetTimeframe,
@@ -745,14 +796,23 @@ export function App() {
         } else {
           setForYouRefreshNonce((n) => n + 1);
         }
+
+        if (action === 'like') {
+          promptAuthIfNeeded('like');
+        }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to save feedback snapshot';
+        const msg =
+          err instanceof Error
+            ? err.message
+            : isToggleOff
+              ? 'Failed to remove feedback snapshot'
+              : 'Failed to save feedback snapshot';
         pushToast(msg, 'error');
       } finally {
         setPendingFeedbackKey(null);
       }
     },
-    [pushToast],
+    [pushToast, promptAuthIfNeeded],
   );
 
   const handleMainFeedback = useCallback(
@@ -763,9 +823,18 @@ export function App() {
         action,
         activeIndicators,
         chartData?.window_end ?? null,
+        false,
+        chartData?.current_feedback ?? null,
       );
     },
-    [submitFeedback, symbol, timeframe, activeIndicators, chartData?.window_end],
+    [
+      submitFeedback,
+      symbol,
+      timeframe,
+      activeIndicators,
+      chartData?.window_end,
+      chartData?.current_feedback,
+    ],
   );
 
   const handleSimilarFeedback = useCallback(
@@ -776,6 +845,8 @@ export function App() {
         action,
         activeIndicators,
         match.window_end,
+        false,
+        match.current_feedback,
       );
     },
     [submitFeedback, activeIndicators],
@@ -790,6 +861,7 @@ export function App() {
         feedIndicators,
         item.window_end,
         true,
+        item.current_feedback,
       );
     },
     [submitFeedback, feedIndicators],
@@ -818,6 +890,7 @@ export function App() {
             ),
           ]);
           pushToast(`Added ${added.symbol || targetSymbol} to Watchlist`, 'success');
+          promptAuthIfNeeded('watchlist');
         }
       } catch (err) {
         const msg =
@@ -832,7 +905,7 @@ export function App() {
         setPendingWatchlistSymbol(null);
       }
     },
-    [watchlistedSymbols, pushToast],
+    [watchlistedSymbols, pushToast, promptAuthIfNeeded],
   );
 
   const handleRemoveFromWatchlist = useCallback(
@@ -1041,9 +1114,9 @@ export function App() {
                 onClick={() => navigate({ tab: 'chart' }, 'push')}
               >
                 <span className="workspace-tab-icon" aria-hidden="true">
-                  <CandlestickChart size={21} />
+                  <Home size={21} />
                 </span>
-                <span className="workspace-tab-label">Chart</span>
+                <span className="workspace-tab-label">Home</span>
               </button>
 
               <button
@@ -1295,6 +1368,7 @@ export function App() {
                       >
                         <Bookmark
                           size={17}
+                          strokeWidth={1.85}
                           aria-hidden="true"
                           fill={mainWatchlisted ? 'currentColor' : 'none'}
                         />
@@ -1307,9 +1381,18 @@ export function App() {
                         aria-pressed={mainLiked}
                         disabled={mainFeedbackBusy || !chartData}
                         onClick={() => handleMainFeedback('like')}
-                        title="Save this chart pattern as a setup you like"
+                        title={
+                          mainLiked
+                            ? 'Remove like from this setup'
+                            : 'Save this chart pattern as a setup you like'
+                        }
                       >
-                        <ThumbsUp size={15} aria-hidden="true" />
+                        <ThumbsUp
+                          size={15}
+                          strokeWidth={1.85}
+                          aria-hidden="true"
+                          fill={mainLiked ? 'currentColor' : 'none'}
+                        />
                         <span>{mainLiked ? 'Liked' : 'Like'}</span>
                       </button>
 
@@ -1319,9 +1402,18 @@ export function App() {
                         aria-pressed={mainDisliked}
                         disabled={mainFeedbackBusy || !chartData}
                         onClick={() => handleMainFeedback('dislike')}
-                        title="Save this chart pattern as a setup to avoid"
+                        title={
+                          mainDisliked
+                            ? 'Remove dislike from this setup'
+                            : 'Save this chart pattern as a setup to avoid'
+                        }
                       >
-                        <ThumbsDown size={15} aria-hidden="true" />
+                        <ThumbsDown
+                          size={15}
+                          strokeWidth={1.85}
+                          aria-hidden="true"
+                          fill={mainDisliked ? 'currentColor' : 'none'}
+                        />
                         <span>{mainDisliked ? 'Disliked' : 'Dislike'}</span>
                       </button>
 
@@ -1333,7 +1425,7 @@ export function App() {
                         disabled={!chartData}
                         onClick={handleMainShare}
                       >
-                        <Send size={15} aria-hidden="true" />
+                        <Send size={15} strokeWidth={1.85} aria-hidden="true" />
                       </button>
                     </div>
                   </div>

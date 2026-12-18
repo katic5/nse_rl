@@ -3,6 +3,7 @@ import type { User } from './auth';
 import type { CloudUserProfile } from './firestoreStore';
 
 export type CloudSyncState = 'guest' | 'syncing' | 'synced' | 'error';
+export type AuthPromptReason = 'like' | 'watchlist' | 'engaged';
 
 export interface AuthNotice {
   id: number;
@@ -19,9 +20,11 @@ export interface AuthContextValue {
   cloudProfile: CloudUserProfile | null;
   authRevision: number;
   authModalOpen: boolean;
+  authPromptReason: AuthPromptReason | null;
   lastNotice: AuthNotice | null;
   openAuthModal: () => void;
   closeAuthModal: () => void;
+  promptAuthIfNeeded: (reason: AuthPromptReason) => boolean;
   signOut: () => Promise<void>;
   retryCloudSync: () => Promise<void>;
 }

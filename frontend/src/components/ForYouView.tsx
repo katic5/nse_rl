@@ -382,7 +382,12 @@ export function ForYouView({
   const handleMobileFeedback = (item: ForYouItem, action: FeedbackAction, idx: number) => {
     cancelSwipeHintRef.current?.();
     clearAutoAdvance();
+    const isToggleOff = item.current_feedback?.action === action;
     onFeedback(item, action);
+
+    if (isToggleOff) {
+      return;
+    }
 
     if (idx + 1 >= visibleItems.length - 5 && hasMore && !loadingMore && !loading) {
       onLoadMore();
@@ -657,7 +662,11 @@ export function ForYouView({
                         activeIndicators={activeIndicators}
                         theme={theme}
                         onOpenChart={() => onOpenAndFindSimilar(item)}
-                        onDoubleTapLike={() => handleMobileFeedback(item, 'like', idx)}
+                        onDoubleTapLike={() => {
+                          if (!liked) {
+                            handleMobileFeedback(item, 'like', idx);
+                          }
+                        }}
                         overlayActions={
                           <ChartCanvasActions
                             symbol={item.symbol}
@@ -1051,7 +1060,12 @@ export function ForYouView({
                       disabled={busy}
                       onClick={() => onFeedback(item, 'like')}
                     >
-                      <ThumbsUp size={14} aria-hidden="true" />
+                      <ThumbsUp
+                        size={14}
+                        strokeWidth={1.85}
+                        aria-hidden="true"
+                        fill={liked ? 'currentColor' : 'none'}
+                      />
                       <span>{liked ? 'Liked' : 'Like'}</span>
                     </button>
                     <button
@@ -1063,7 +1077,12 @@ export function ForYouView({
                       disabled={busy}
                       onClick={() => onFeedback(item, 'dislike')}
                     >
-                      <ThumbsDown size={14} aria-hidden="true" />
+                      <ThumbsDown
+                        size={14}
+                        strokeWidth={1.85}
+                        aria-hidden="true"
+                        fill={disliked ? 'currentColor' : 'none'}
+                      />
                       <span>{disliked ? 'Disliked' : 'Dislike'}</span>
                     </button>
                     <button
@@ -1081,6 +1100,7 @@ export function ForYouView({
                     >
                       <Bookmark
                         size={17}
+                        strokeWidth={1.85}
                         aria-hidden="true"
                         fill={watchlisted ? 'currentColor' : 'none'}
                       />
@@ -1092,7 +1112,7 @@ export function ForYouView({
                       title={`Share ${item.symbol} chart link`}
                       onClick={() => onShare(item)}
                     >
-                      <Send size={15} aria-hidden="true" />
+                      <Send size={15} strokeWidth={1.85} aria-hidden="true" />
                     </button>
                   </div>
                 </div>
