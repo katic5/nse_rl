@@ -150,6 +150,32 @@
     border-block-end: 2px solid var(--accent-primary);
   }
 
+  .tab-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 18px;
+    block-size: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background-color: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    transition: background-color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out);
+  }
+
+  .workspace-tab[aria-selected='true'] .tab-count {
+    background-color: var(--accent-primary-bg);
+    border-color: var(--accent-primary-border);
+    color: var(--accent-primary);
+  }
+
   .header-right {
     display: flex;
     align-items: center;
@@ -374,6 +400,68 @@
     background-color: color-mix(in srgb, var(--dislike-active-bg) 90%, black);
     border-color: color-mix(in srgb, var(--dislike-active-bg) 90%, black);
     color: var(--dislike-active-ink);
+  }
+
+  /* Watchlist bookmark toggle control */
+  .watchlist-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-block-size: 36px;
+    min-inline-size: 38px;
+    padding: 0 13px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-hairline);
+    background-color: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    line-height: 1.1;
+    white-space: nowrap;
+    transition: background-color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out),
+      transform var(--dur-fast) var(--ease-out),
+      box-shadow var(--dur-fast) var(--ease-out);
+  }
+
+  .watchlist-btn.compact {
+    min-block-size: 32px;
+    min-inline-size: 34px;
+    padding: 0 9px;
+  }
+
+  .watchlist-btn:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+    transform: translateY(-1px);
+    box-shadow: var(--shadow-soft);
+  }
+
+  .watchlist-btn:active:not(:disabled) {
+    transform: translateY(0);
+  }
+
+  .watchlist-btn[aria-pressed='true'] {
+    background-color: var(--accent-warm-bg);
+    border-color: var(--accent-warm-border);
+    color: var(--accent-warm-text);
+  }
+
+  .watchlist-btn[aria-pressed='true']:hover:not(:disabled) {
+    background-color: var(--accent-warm-bg);
+    background-color: color-mix(in srgb, var(--accent-warm) 16%, var(--bg-surface));
+    border-color: var(--accent-warm-border);
+    border-color: color-mix(in srgb, var(--accent-warm) 48%, var(--border-hairline));
+    color: var(--accent-warm-text);
+    box-shadow: 0 3px 10px color-mix(in srgb, var(--accent-warm) 16%, transparent);
+  }
+
+  .watchlist-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
   }
 
   /* Connected Segmented Control with clear active state */
@@ -1289,7 +1377,7 @@
     white-space: nowrap;
   }
 
-  /* FEED & SAVED FULL WORKSPACE VIEWS */
+  /* FEED & WATCHLIST FULL WORKSPACE VIEWS */
   .tab-panel[hidden] {
     display: none !important;
   }
@@ -1516,7 +1604,7 @@
     border-radius: 999px;
   }
 
-  /* Multi-column Chart Grid (Feed & Saved Snapshots) */
+  /* Multi-column Chart Grid (Feed & Watchlist) */
   .card-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(368px, 1fr));
@@ -1675,18 +1763,36 @@
     line-height: 1;
   }
 
-  .feed-taste-btn {
+  .feed-watchlist-btn {
     min-block-size: 32px;
-    padding: 0 9px;
-    gap: 5px;
+    min-inline-size: 32px;
+    padding: 0;
+    gap: 0;
+    transition: background-color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out);
   }
 
-  .feed-taste-dot {
-    inline-size: 6px;
-    block-size: 6px;
-    border-radius: 999px;
-    background-color: var(--accent-primary);
-    flex-shrink: 0;
+  .feed-watchlist-btn:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .feed-watchlist-btn[aria-pressed='true'],
+  .feed-watchlist-btn.is-watchlisted {
+    background-color: var(--accent-warm-bg);
+    border-color: var(--accent-warm-border);
+    color: var(--accent-warm-text);
+  }
+
+  .feed-watchlist-btn[aria-pressed='true']:hover:not(:disabled),
+  .feed-watchlist-btn.is-watchlisted:hover:not(:disabled) {
+    background-color: var(--accent-warm-bg);
+    background-color: color-mix(in srgb, var(--accent-warm) 16%, var(--bg-surface));
+    border-color: var(--accent-warm-border);
+    border-color: color-mix(in srgb, var(--accent-warm) 48%, var(--border-hairline));
+    color: var(--accent-warm-text);
   }
 
   .feed-mobile-refresh-btn {
@@ -1911,20 +2017,6 @@
     color: var(--text-secondary);
   }
 
-  /* Native Taste Profile Sheet Dialog on Mobile */
-  .modal-dialog.taste-dialog {
-    inline-size: min(560px, calc(100vw - 20px));
-    max-block-size: calc(100dvh - 32px);
-    overflow-y: auto;
-  }
-
-  .taste-dialog-body {
-    padding: var(--space-4);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
-  }
-
   .feed-card {
     display: flex;
     flex-direction: column;
@@ -1996,17 +2088,10 @@
     border-block-start: 1px solid var(--border-hairline);
   }
 
-  .snapshot-verdict {
+  .watchlist-badge {
     font-size: var(--text-sm);
     font-weight: 600;
-  }
-
-  .snapshot-verdict.like {
-    color: var(--bull-text);
-  }
-
-  .snapshot-verdict.dislike {
-    color: var(--bear-text);
+    color: var(--accent-warm-text);
   }
 
   /* Saved Layout List */
@@ -2736,7 +2821,7 @@
 
     .chart-mobile-actions {
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
       gap: 8px;
       padding: 9px 10px 10px;
       border-block-start: 1px solid var(--border-hairline);
@@ -2746,6 +2831,12 @@
     .chart-mobile-actions .feedback-btn {
       min-block-size: 42px;
       inline-size: 100%;
+    }
+
+    .chart-mobile-actions .chart-mobile-watchlist-btn {
+      min-block-size: 42px;
+      min-inline-size: 44px;
+      padding: 0;
     }
 
     .app-shell.is-feed-tab {
@@ -2786,10 +2877,13 @@
 
     .brand-emblem,
     .workspace-tab,
+    .tab-count,
     .search-trigger,
     .btn-subtle,
     .btn-primary,
     .feedback-btn,
+    .watchlist-btn,
+    .feed-watchlist-btn,
     .segmented-item,
     .index-chip,
     .setup-row,
@@ -2821,6 +2915,18 @@
     .feed-mobile-shell[data-swipe-hint='true'] .feed-swipe-cue-pill svg {
       transition: none;
       animation: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .watchlist-btn[aria-pressed='true'],
+    .feed-watchlist-btn[aria-pressed='true'],
+    .feed-watchlist-btn.is-watchlisted,
+    .workspace-tab[aria-selected='true'] .tab-count {
+      forced-color-adjust: none;
+      background-color: Highlight;
+      border-color: Highlight;
+      color: HighlightText;
     }
   }
 }

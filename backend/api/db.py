@@ -21,6 +21,7 @@ from backend.api.schemas import (
     LayoutCreateRequest,
     LayoutUpdateRequest,
     MiniIndicatorSeries,
+    WatchlistItem,
 )
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "db" / "app_state.db"
@@ -99,6 +100,20 @@ class AppStateDB:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS watchlist (
+                    symbol TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    sector TEXT NOT NULL,
+                    asset_type TEXT NOT NULL DEFAULT 'stock',
+                    timeframe TEXT NOT NULL DEFAULT '1D',
+                    last_close REAL NOT NULL DEFAULT 0.0,
+                    change_pct REAL NOT NULL DEFAULT 0.0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_watchlist_created
+                    ON watchlist (created_at DESC);
                 """
             )
             self._seed_default_layouts(conn)
@@ -491,3 +506,66 @@ class AppStateDB:
                         (fallback["id"],),
                     )
             return True
+
+    # ------------------------------------------------------------------
+    # Watchlist
+    # ------------------------------------------------------------------
+
+    def _row_to_watchlist_item(self, row: sqlite3.Row) -> WatchlistItem:
+        return WatchlistItem(
+            symbol=row["symbol"],
+            name=row["name"],
+            sector=row["sector"],
+            asset_type=row["asset_type"],
+            timeframe=row["timeframe"],
+            last_close=float(row["last_close"]),
+            change_pct=float(row["change_pct"]),
+            created_at=row["created_at"],
+        )
+
+    def list_watchlist(self) -> list[WatchlistItem]:
+        """Return all watchlisted symbols sorted newest first."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM watchlist ORDER BY created_at DESC, rowid DESC"
+            ).fetchall()
+            return [self._row_to_watchlist_item(row) for row in rows]
+
+    def upsert_watchlist_item(self, item: WatchlistItem) -> WatchlistItem:
+        """Insert or update a watchlisted symbol."""
+        now = item.created_at or _utc_now_iso()
+        saved = item.model_copy(update={"created_at": now})
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO watchlist (
+                    symbol, name, sector, asset_type, timeframe,
+                    last_close, change_pct, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    name = excluded.name,
+                    sector = excluded.sector,
+                    asset_type = excluded.asset_type,
+                    timeframe = excluded.timeframe,
+                    last_close = excluded.last_close,
+                    change_pct = excluded.change_pct,
+                    created_at = excluded.created_at
+                """,
+                (
+                    saved.symbol,
+                    saved.name,
+                    saved.sector,
+                    saved.asset_type,
+                    saved.timeframe,
+                    saved.last_close,
+                    saved.change_pct,
+                    saved.created_at,
+                ),
+            )
+            return saved
+
+    def delete_watchlist_item(self, symbol: str) -> bool:
+        """Delete a watchlisted symbol. Returns True if a row was removed."""
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute("DELETE FROM watchlist WHERE symbol = ?", (symbol,))
+            return cursor.rowcount > 0

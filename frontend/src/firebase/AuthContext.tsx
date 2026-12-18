@@ -6,9 +6,13 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import type { ChartLayout, FeedbackSnapshot } from '../types/api';
+import type { ChartLayout, FeedbackSnapshot, WatchlistItem } from '../types/api';
 import { readStoredThemePreference } from '../lib/theme';
-import { loadStoredFeedback, loadStoredLayouts } from '../staticEngine/storage';
+import {
+  loadStoredFeedback,
+  loadStoredLayouts,
+  loadStoredWatchlist,
+} from '../staticEngine/storage';
 import { isFirebaseConfigured } from './app';
 import { signOutUser, subscribeAuthState, type User } from './auth';
 import {
@@ -37,18 +41,21 @@ function readGuideDismissed(): boolean {
 async function gatherGuestData(): Promise<{
   snapshots: FeedbackSnapshot[];
   layouts: ChartLayout[];
+  watchlist: WatchlistItem[];
 }> {
   if (IS_STATIC_MODE) {
     return {
       snapshots: loadStoredFeedback(),
       layouts: loadStoredLayouts(),
+      watchlist: loadStoredWatchlist(),
     };
   }
 
   try {
-    const [fbRes, layRes] = await Promise.all([
+    const [fbRes, layRes, wlRes] = await Promise.all([
       fetch('/api/feedback'),
       fetch('/api/layouts'),
+      fetch('/api/watchlist'),
     ]);
     const snapshots = fbRes.ok
       ? (((await fbRes.json()) as { items?: FeedbackSnapshot[] }).items ?? [])
@@ -56,9 +63,12 @@ async function gatherGuestData(): Promise<{
     const layouts = layRes.ok
       ? (((await layRes.json()) as { items?: ChartLayout[] }).items ?? [])
       : [];
-    return { snapshots, layouts };
+    const watchlist = wlRes.ok
+      ? (((await wlRes.json()) as { items?: WatchlistItem[] }).items ?? [])
+      : [];
+    return { snapshots, layouts, watchlist };
   } catch {
-    return { snapshots: [], layouts: [] };
+    return { snapshots: [], layouts: [], watchlist: [] };
   }
 }
 
@@ -114,6 +124,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           firebaseUser,
           guest.snapshots,
           guest.layouts,
+          guest.watchlist,
           readStoredThemePreference(),
           readGuideDismissed(),
         );
@@ -128,7 +139,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (announce) {
           if (hydrated.migratedCount > 0) {
             emitNotice(
-              `Signed in and synced ${hydrated.migratedCount} saved chart snapshots to your account`,
+              `Signed in and synced ${hydrated.migratedCount} saved items to your account`,
               'success',
             );
           } else {

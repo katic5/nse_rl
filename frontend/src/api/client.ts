@@ -21,23 +21,37 @@ import type {
   TasteProfile,
   Timeframe,
   UniverseResponse,
+  WatchlistAddRequest,
+  WatchlistDeleteResponse,
+  WatchlistItem,
+  WatchlistListResponse,
 } from '../types/api';
 import { staticApi } from '../staticEngine';
+import { resolveSymbolName } from '../staticEngine/loader';
 import {
   createCloudLayout,
   deleteCloudLayout,
   deleteCloudSnapshot,
+  deleteCloudWatchlistItem,
   getCachedCloudSnapshots,
   isCloudSessionActive,
   listCloudLayoutsFresh,
   listCloudSnapshotsFresh,
+  listCloudWatchlistFresh,
   lookupCloudFeedback,
   saveCloudSnapshot,
+  saveCloudWatchlistItem,
   updateCloudLayout,
 } from '../firebase/firestoreStore';
 
 const API_BASE = '/api';
 const IS_STATIC_MODE = import.meta.env.VITE_STATIC_MODE === 'true';
+
+function normalizeWatchlistSymbol(raw: string): string {
+  const collapsed = raw.trim().replace(/\s+/g, ' ');
+  if (!collapsed) return '';
+  return resolveSymbolName(collapsed);
+}
 
 export class ApiError extends Error {
   status: number;
@@ -305,6 +319,44 @@ export const api = {
       return { deleted: await deleteCloudLayout(id), id };
     }
     return request<LayoutDeleteResponse>(`/layouts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async listWatchlist(signal?: AbortSignal): Promise<WatchlistListResponse> {
+    if (IS_STATIC_MODE) return staticApi.listWatchlist();
+    if (isCloudSessionActive()) {
+      return { items: await listCloudWatchlistFresh() };
+    }
+    return request<WatchlistListResponse>('/watchlist', { signal });
+  },
+
+  async addToWatchlist(payload: WatchlistAddRequest): Promise<WatchlistItem> {
+    if (IS_STATIC_MODE) return staticApi.addToWatchlist(payload);
+    const canonical = normalizeWatchlistSymbol(payload.symbol);
+    if (!canonical) {
+      throw new ApiError(400, 'Symbol cannot be empty');
+    }
+    const normalizedPayload: WatchlistAddRequest = { ...payload, symbol: canonical };
+    if (isCloudSessionActive()) {
+      return saveCloudWatchlistItem(normalizedPayload);
+    }
+    return request<WatchlistItem>('/watchlist', {
+      method: 'POST',
+      body: JSON.stringify(normalizedPayload),
+    });
+  },
+
+  async removeFromWatchlist(symbol: string): Promise<WatchlistDeleteResponse> {
+    if (IS_STATIC_MODE) return staticApi.removeFromWatchlist(symbol);
+    const canonical = normalizeWatchlistSymbol(symbol);
+    if (!canonical) {
+      throw new ApiError(400, 'Symbol cannot be empty');
+    }
+    if (isCloudSessionActive()) {
+      return { deleted: await deleteCloudWatchlistItem(canonical), symbol: canonical };
+    }
+    return request<WatchlistDeleteResponse>(`/watchlist/${encodeURIComponent(canonical)}`, {
       method: 'DELETE',
     });
   },

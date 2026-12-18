@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bookmark,
   Database,
   Moon,
   RefreshCw,
@@ -26,6 +27,8 @@ import type {
   SimilarResponse,
   Timeframe,
   UniverseItem,
+  WatchlistAddRequest,
+  WatchlistItem,
 } from './types/api';
 import {
   QUICK_INDICES,
@@ -49,7 +52,7 @@ import { SymbolSearchDialog } from './components/SymbolSearchDialog';
 import { IndicatorsPopover } from './components/IndicatorsPopover';
 import { LayoutsControl } from './components/LayoutsControl';
 import { ForYouView } from './components/ForYouView';
-import { SavedSnapshotsView } from './components/SavedSnapshotsView';
+import { WatchlistView } from './components/WatchlistView';
 import { BrandLogo } from './components/BrandLogo';
 import { AccountMenu } from './components/AccountMenu';
 import { AuthModal } from './components/AuthModal';
@@ -103,7 +106,7 @@ export function App() {
   const tabRefs = useRef<Record<ActiveTab, HTMLButtonElement | null>>({
     chart: null,
     'for-you': null,
-    snapshots: null,
+    watchlist: null,
   });
 
   // First-time quick guide state
@@ -148,16 +151,19 @@ export function App() {
   const pendingPinnedFeedRef = useRef<{ symbol: string; template: ForYouItem | null } | null>(null);
   const hasVisitedFeedRef = useRef<boolean>(initialRoute.tab === 'for-you');
 
-  // Saved state
+  // Feedback snapshots (for Feed taste engine & onboarding) and Watchlist state
   const [snapshots, setSnapshots] = useState<FeedbackSnapshot[]>([]);
-  const [snapshotsLoading, setSnapshotsLoading] = useState(true);
+  const [watchlist, setWatchlist] = useState<WatchlistItem[]>([]);
+  const [watchlistLoading, setWatchlistLoading] = useState(true);
+  const [pendingWatchlistSymbol, setPendingWatchlistSymbol] = useState<string | null>(null);
+  const pendingWatchlistRef = useRef<string | null>(null);
 
   // Browser history & per-tab scroll preservation refs
   const routeRef = useRef<AppRouteState>(initialRoute);
   const tabWindowScrollRef = useRef<Record<ActiveTab, number>>({
     chart: 0,
     'for-you': 0,
-    snapshots: 0,
+    watchlist: 0,
   });
   const similarScrollTopRef = useRef(0);
 
@@ -305,7 +311,7 @@ export function App() {
     } else if (activeTab === 'for-you') {
       document.title = 'Feed | NiftyPulse';
     } else {
-      document.title = 'Saved | NiftyPulse';
+      document.title = 'Watchlist | NiftyPulse';
     }
   }, [activeTab, symbol, timeframe]);
 
@@ -330,25 +336,27 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Initial load: health, universe, layouts, saved snapshots
+  // Initial load: health, universe, layouts, feedback snapshots, watchlist
   const loadInitialMetadata = useCallback(async () => {
-    setSnapshotsLoading(true);
+    setWatchlistLoading(true);
     try {
-      const [h, u, l, fb] = await Promise.all([
+      const [h, u, l, fb, wl] = await Promise.all([
         api.getHealth(),
         api.getUniverse({ limit: 600 }),
         api.listLayouts(),
         api.listFeedback(),
+        api.listWatchlist(),
       ]);
       setHealth(h);
       setUniverse(u.items);
       setLayouts(l.items);
       setSnapshots(fb.items);
+      setWatchlist(wl.items);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to reach market API';
       pushToast(msg, 'error');
     } finally {
-      setSnapshotsLoading(false);
+      setWatchlistLoading(false);
     }
   }, [pushToast]);
 
@@ -356,15 +364,16 @@ export function App() {
     void loadInitialMetadata();
   }, [loadInitialMetadata]);
 
-  // Refresh user-scoped layouts, snapshots, and recommendations whenever auth state changes
+  // Refresh user-scoped layouts, snapshots, watchlist, and recommendations whenever auth state changes
   useEffect(() => {
     if (authRevision === 0) return;
     let cancelled = false;
-    void Promise.all([api.listLayouts(), api.listFeedback()])
-      .then(([l, fb]) => {
+    void Promise.all([api.listLayouts(), api.listFeedback(), api.listWatchlist()])
+      .then(([l, fb, wl]) => {
         if (cancelled) return;
         setLayouts(l.items);
         setSnapshots(fb.items);
+        setWatchlist(wl.items);
         setActiveLayoutId(null);
         setChartRefreshNonce((n) => n + 1);
         setSimilarRefreshNonce((n) => n + 1);
@@ -553,6 +562,11 @@ export function App() {
     }
     return map;
   }, [universe]);
+
+  const watchlistedSymbols = useMemo(
+    () => new Set(watchlist.map((item) => item.symbol)),
+    [watchlist],
+  );
 
   const handleToggleIndicatorPreset = useCallback((preset: IndicatorConfig) => {
     setActiveLayoutId(null);
@@ -775,32 +789,63 @@ export function App() {
     [submitFeedback, feedIndicators],
   );
 
-  const handleDeleteSnapshot = useCallback(
-    async (id: string) => {
+  const handleToggleWatchlist = useCallback(
+    async (item: WatchlistAddRequest) => {
+      if (pendingWatchlistRef.current !== null) return;
+      const targetSymbol = item.symbol;
+      const alreadySaved = watchlistedSymbols.has(targetSymbol);
+      pendingWatchlistRef.current = targetSymbol;
+      setPendingWatchlistSymbol(targetSymbol);
       try {
-        const res = await api.deleteFeedback(id);
-        setSnapshots((prev) => prev.filter((s) => s.id !== id));
-        setChartData((prev) =>
-          prev && prev.current_feedback?.id === id ? { ...prev, current_feedback: null } : prev,
-        );
-        setSimilarData((prev) =>
-          prev
-            ? {
-                ...prev,
-                matches: prev.matches.map((m) =>
-                  m.current_feedback?.id === id ? { ...m, current_feedback: null } : m,
-                ),
-              }
-            : prev,
-        );
-        setForYouData((prev) =>
-          prev ? { ...prev, taste_profile: res.taste_profile } : prev,
-        );
-        setForYouRefreshNonce((n) => n + 1);
-        pushToast('Deleted snapshot from taste engine', 'info');
+        if (alreadySaved) {
+          const res = await api.removeFromWatchlist(targetSymbol);
+          setWatchlist((prev) =>
+            prev.filter((entry) => entry.symbol !== targetSymbol && entry.symbol !== res.symbol),
+          );
+          pushToast(`Removed ${targetSymbol} from Watchlist`, 'info');
+        } else {
+          const added = await api.addToWatchlist(item);
+          setWatchlist((prev) => [
+            added,
+            ...prev.filter(
+              (entry) => entry.symbol !== added.symbol && entry.symbol !== targetSymbol,
+            ),
+          ]);
+          pushToast(`Added ${added.symbol || targetSymbol} to Watchlist`, 'success');
+        }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Could not delete snapshot';
+        const msg =
+          err instanceof Error
+            ? err.message
+            : alreadySaved
+              ? 'Could not remove from Watchlist'
+              : 'Could not add to Watchlist';
         pushToast(msg, 'error');
+      } finally {
+        pendingWatchlistRef.current = null;
+        setPendingWatchlistSymbol(null);
+      }
+    },
+    [watchlistedSymbols, pushToast],
+  );
+
+  const handleRemoveFromWatchlist = useCallback(
+    async (targetSymbol: string) => {
+      if (pendingWatchlistRef.current !== null) return;
+      pendingWatchlistRef.current = targetSymbol;
+      setPendingWatchlistSymbol(targetSymbol);
+      try {
+        const res = await api.removeFromWatchlist(targetSymbol);
+        setWatchlist((prev) =>
+          prev.filter((entry) => entry.symbol !== targetSymbol && entry.symbol !== res.symbol),
+        );
+        pushToast(`Removed ${targetSymbol} from Watchlist`, 'info');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not remove from Watchlist';
+        pushToast(msg, 'error');
+      } finally {
+        pendingWatchlistRef.current = null;
+        setPendingWatchlistSymbol(null);
       }
     },
     [pushToast],
@@ -813,11 +858,9 @@ export function App() {
     [navigate],
   );
 
-  const handleOpenFromSnapshot = useCallback(
-    (snap: FeedbackSnapshot) => {
-      setActiveIndicators(snap.active_indicators.map((ind, idx) => normalizeIndicator(ind, idx)));
-      setActiveLayoutId(null);
-      navigate({ tab: 'chart', symbol: snap.symbol, timeframe: snap.timeframe }, 'push');
+  const handleOpenFromWatchlist = useCallback(
+    (item: WatchlistItem) => {
+      navigate({ tab: 'chart', symbol: item.symbol, timeframe: item.timeframe }, 'push');
     },
     [navigate],
   );
@@ -850,7 +893,7 @@ export function App() {
   }, [loadInitialMetadata, pushToast]);
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const order: ActiveTab[] = ['chart', 'for-you', 'snapshots'];
+    const order: ActiveTab[] = ['chart', 'for-you', 'watchlist'];
     const currentIdx = order.indexOf(activeTab);
     let nextIdx: number | null = null;
     if (e.key === 'ArrowRight') nextIdx = (currentIdx + 1) % order.length;
@@ -871,6 +914,22 @@ export function App() {
   const mainLiked = chartData?.current_feedback?.action === 'like';
   const mainDisliked = chartData?.current_feedback?.action === 'dislike';
   const mainFeedbackBusy = pendingFeedbackKey === `${symbol}:${timeframe}`;
+  const mainSymbol = chartData?.symbol ?? symbol;
+  const mainWatchlisted = watchlistedSymbols.has(mainSymbol);
+  const mainWatchlistBusy = pendingWatchlistSymbol === mainSymbol;
+
+  const handleMainWatchlistToggle = useCallback(() => {
+    if (!chartData) return;
+    void handleToggleWatchlist({
+      symbol: mainSymbol,
+      name: chartData.name,
+      sector: chartData.sector,
+      asset_type: chartData.asset_type,
+      timeframe,
+      last_close: chartData.stats.last_close,
+      change_pct: chartData.stats.change_pct,
+    });
+  }, [chartData, mainSymbol, timeframe, handleToggleWatchlist]);
 
   const showOnboarding = !guideDismissed && snapshots.length === 0;
   const nextThemeLabel = resolvedTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
@@ -935,17 +994,22 @@ export function App() {
 
               <button
                 ref={(el) => {
-                  tabRefs.current.snapshots = el;
+                  tabRefs.current.watchlist = el;
                 }}
-                id="tab-snapshots"
+                id="tab-watchlist"
                 type="button"
                 role="tab"
                 className="workspace-tab"
-                aria-selected={activeTab === 'snapshots'}
-                tabIndex={activeTab === 'snapshots' ? 0 : -1}
-                onClick={() => navigate({ tab: 'snapshots' }, 'push')}
+                aria-selected={activeTab === 'watchlist'}
+                tabIndex={activeTab === 'watchlist' ? 0 : -1}
+                onClick={() => navigate({ tab: 'watchlist' }, 'push')}
               >
-                Saved
+                <span>Watchlist</span>
+                {watchlist.length > 0 && (
+                  <span className="tab-count num" aria-hidden="true">
+                    {watchlist.length}
+                  </span>
+                )}
               </button>
             </div>
           </nav>
@@ -1011,7 +1075,11 @@ export function App() {
             </button>
           </div>
 
-          <AccountMenu snapshotCount={snapshots.length} layoutCount={layouts.length} />
+          <AccountMenu
+            snapshotCount={snapshots.length}
+            watchlistCount={watchlist.length}
+            layoutCount={layouts.length}
+          />
         </div>
       </header>
 
@@ -1120,6 +1188,27 @@ export function App() {
                     </div>
 
                     <div className="chart-actions">
+                      <button
+                        type="button"
+                        className="watchlist-btn"
+                        aria-pressed={mainWatchlisted}
+                        aria-label={`Watchlist ${mainSymbol}`}
+                        disabled={mainWatchlistBusy || !chartData}
+                        onClick={handleMainWatchlistToggle}
+                        title={
+                          mainWatchlisted
+                            ? `Remove ${mainSymbol} from Watchlist`
+                            : `Add ${mainSymbol} to Watchlist`
+                        }
+                      >
+                        <Bookmark
+                          size={15}
+                          aria-hidden="true"
+                          fill={mainWatchlisted ? 'currentColor' : 'none'}
+                        />
+                        <span>{mainWatchlisted ? 'Watchlisted' : 'Watchlist'}</span>
+                      </button>
+
                       <button
                         type="button"
                         className="feedback-btn like"
@@ -1320,6 +1409,26 @@ export function App() {
                     <ThumbsUp size={15} aria-hidden="true" />
                     <span>{mainLiked ? 'Liked' : 'Like'}</span>
                   </button>
+
+                  <button
+                    type="button"
+                    className="watchlist-btn chart-mobile-watchlist-btn"
+                    aria-pressed={mainWatchlisted}
+                    aria-label={`Watchlist ${mainSymbol}`}
+                    disabled={mainWatchlistBusy || !chartData}
+                    onClick={handleMainWatchlistToggle}
+                    title={
+                      mainWatchlisted
+                        ? `Remove ${mainSymbol} from Watchlist`
+                        : `Add ${mainSymbol} to Watchlist`
+                    }
+                  >
+                    <Bookmark
+                      size={17}
+                      aria-hidden="true"
+                      fill={mainWatchlisted ? 'currentColor' : 'none'}
+                    />
+                  </button>
                 </div>
               </section>
 
@@ -1366,21 +1475,28 @@ export function App() {
             onOpenAndFindSimilar={handleOpenFromForYou}
             onFeedback={handleForYouFeedback}
             pendingFeedbackKey={pendingFeedbackKey}
+            watchlistedSymbols={watchlistedSymbols}
+            pendingWatchlistSymbol={pendingWatchlistSymbol}
+            onToggleWatchlist={handleToggleWatchlist}
           />
         </div>
 
         <div
           className="tab-panel"
           role="tabpanel"
-          aria-labelledby="tab-snapshots"
-          hidden={activeTab !== 'snapshots'}
+          aria-labelledby="tab-watchlist"
+          hidden={activeTab !== 'watchlist'}
         >
-          <SavedSnapshotsView
-            snapshots={snapshots}
-            loading={snapshotsLoading}
+          <WatchlistView
+            isActive={activeTab === 'watchlist'}
+            items={watchlist}
+            loading={watchlistLoading}
+            universeBySymbol={universeBySymbol}
             theme={resolvedTheme}
-            onDeleteSnapshot={handleDeleteSnapshot}
-            onOpenLiveChart={handleOpenFromSnapshot}
+            pendingWatchlistSymbol={pendingWatchlistSymbol}
+            onRemoveSymbol={handleRemoveFromWatchlist}
+            onOpenChart={handleOpenFromWatchlist}
+            onGoToFeed={() => navigate({ tab: 'for-you' }, 'push')}
             onGoToChart={() => navigate({ tab: 'chart' }, 'push')}
           />
         </div>

@@ -1,6 +1,6 @@
 import type { Timeframe } from '../types/api';
 
-export type ActiveTab = 'chart' | 'for-you' | 'snapshots';
+export type ActiveTab = 'chart' | 'for-you' | 'watchlist';
 
 export interface AppRouteState {
   tab: ActiveTab;
@@ -21,8 +21,8 @@ export function buildRouteHash(state: AppRouteState): string {
   if (state.tab === 'for-you') {
     return `#feed/${encodeURIComponent(state.feedTimeframe)}`;
   }
-  if (state.tab === 'snapshots') {
-    return '#saved';
+  if (state.tab === 'watchlist') {
+    return '#watchlist';
   }
   return `#chart/${encodeURIComponent(state.symbol)}/${encodeURIComponent(state.timeframe)}`;
 }
@@ -45,10 +45,10 @@ export function parseRouteHash(
     };
   }
 
-  if (head === 'saved' || head === 'snapshots') {
+  if (head === 'watchlist' || head === 'saved' || head === 'snapshots') {
     return {
       ...defaults,
-      tab: 'snapshots',
+      tab: 'watchlist',
     };
   }
 
@@ -81,7 +81,7 @@ export function isAppRouteState(value: unknown): value is AppRouteState {
   if (!value || typeof value !== 'object') return false;
   const v = value as Record<string, unknown>;
   return (
-    (v.tab === 'chart' || v.tab === 'for-you' || v.tab === 'snapshots') &&
+    (v.tab === 'chart' || v.tab === 'for-you' || v.tab === 'watchlist') &&
     typeof v.symbol === 'string' &&
     typeof v.timeframe === 'string' &&
     VALID_TIMEFRAMES.has(v.timeframe) &&

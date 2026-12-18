@@ -343,8 +343,8 @@ export function AuthModal({ theme }: AuthModalProps) {
               cloud sync.
             </div>
             <p className="auth-intro">
-              Guest mode works without sign-in and stores snapshots and layouts locally on this
-              device.
+              Guest mode works without sign-in and stores your watchlist, layouts, and taste
+              feedback locally on this device.
             </p>
             <button
               type="button"
@@ -357,7 +357,7 @@ export function AuthModal({ theme }: AuthModalProps) {
         ) : (
           <>
             <p className="auth-intro">
-              Sync your saved chart snapshots, custom layouts, and theme across devices.
+              Sync your watchlist, taste profile, custom layouts, and theme across devices.
             </p>
 
         <button

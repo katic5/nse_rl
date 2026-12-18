@@ -4,13 +4,17 @@ import type {
   FeedbackSnapshot,
   LayoutCreateRequest,
   LayoutUpdateRequest,
+  WatchlistAddRequest,
+  WatchlistItem,
 } from '../types/api';
 
 const FEEDBACK_KEY = 'niftypulse_static_feedback_v1';
 const LAYOUTS_KEY = 'niftypulse_static_layouts_v1';
+const WATCHLIST_KEY = 'niftypulse_static_watchlist_v1';
 
 let memoryFeedback: FeedbackSnapshot[] | null = null;
 let memoryLayouts: ChartLayout[] | null = null;
+let memoryWatchlist: WatchlistItem[] | null = null;
 
 function utcNowIso(): string {
   return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -240,6 +244,66 @@ export function deleteStoredLayout(id: string): boolean {
   const deleted = next.length !== existing.length;
   if (deleted) {
     saveStoredLayouts(next);
+  }
+  return deleted;
+}
+
+export function loadStoredWatchlist(): WatchlistItem[] {
+  const stored = readJson<WatchlistItem[]>(WATCHLIST_KEY);
+  if (Array.isArray(stored)) {
+    memoryWatchlist = stored;
+    return stored;
+  }
+  if (memoryWatchlist !== null) return memoryWatchlist;
+  memoryWatchlist = [];
+  return [];
+}
+
+function saveStoredWatchlist(items: WatchlistItem[]): void {
+  memoryWatchlist = items;
+  writeJson(WATCHLIST_KEY, items);
+}
+
+function normalizeStoredWatchlistSymbol(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ').toUpperCase();
+}
+
+export function upsertStoredWatchlistItem(payload: WatchlistAddRequest): WatchlistItem {
+  const symbol = normalizeStoredWatchlistSymbol(payload.symbol);
+  if (!symbol) {
+    throw new Error('Watchlist symbol cannot be empty.');
+  }
+  const existing = loadStoredWatchlist();
+  const now = utcNowIso();
+  const prev = existing.find((item) => normalizeStoredWatchlistSymbol(item.symbol) === symbol);
+
+  const saved: WatchlistItem = {
+    symbol,
+    name: (payload.name ?? prev?.name ?? symbol).trim() || symbol,
+    sector: payload.sector ?? prev?.sector ?? 'NSE',
+    asset_type: payload.asset_type ?? prev?.asset_type ?? 'stock',
+    timeframe: payload.timeframe ?? prev?.timeframe ?? '1D',
+    last_close: payload.last_close ?? prev?.last_close ?? 0,
+    change_pct: payload.change_pct ?? prev?.change_pct ?? 0,
+    created_at: now,
+  };
+
+  const next = [
+    saved,
+    ...existing.filter((item) => normalizeStoredWatchlistSymbol(item.symbol) !== symbol),
+  ];
+  saveStoredWatchlist(next);
+  return saved;
+}
+
+export function deleteStoredWatchlistItem(symbol: string): boolean {
+  const normalized = normalizeStoredWatchlistSymbol(symbol);
+  if (!normalized) return false;
+  const existing = loadStoredWatchlist();
+  const next = existing.filter((item) => normalizeStoredWatchlistSymbol(item.symbol) !== normalized);
+  const deleted = next.length !== existing.length;
+  if (deleted) {
+    saveStoredWatchlist(next);
   }
   return deleted;
 }

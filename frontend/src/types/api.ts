@@ -301,6 +301,36 @@ export interface LayoutDeleteResponse {
   id: string;
 }
 
+export interface WatchlistItem {
+  symbol: string;
+  name: string;
+  sector: string;
+  asset_type: AssetType;
+  timeframe: Timeframe;
+  last_close: number;
+  change_pct: number;
+  created_at: string;
+}
+
+export interface WatchlistAddRequest {
+  symbol: string;
+  name?: string;
+  sector?: string;
+  asset_type?: AssetType;
+  timeframe?: Timeframe;
+  last_close?: number;
+  change_pct?: number;
+}
+
+export interface WatchlistListResponse {
+  items: WatchlistItem[];
+}
+
+export interface WatchlistDeleteResponse {
+  deleted: boolean;
+  symbol: string;
+}
+
 export interface RefreshBhavcopyResponse {
   status: 'ok' | 'partial' | 'error';
   updated_symbols: number;

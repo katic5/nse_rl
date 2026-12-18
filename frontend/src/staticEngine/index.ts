@@ -19,6 +19,10 @@ import type {
   SimilarResponse,
   Timeframe,
   UniverseResponse,
+  WatchlistAddRequest,
+  WatchlistDeleteResponse,
+  WatchlistItem,
+  WatchlistListResponse,
 } from '../types/api';
 import { normalizeIndicator } from '../lib/indicators';
 import {
@@ -44,22 +48,28 @@ import {
   createStoredLayout,
   deleteStoredFeedback,
   deleteStoredLayout,
+  deleteStoredWatchlistItem,
   loadStoredFeedback,
   loadStoredLayouts,
+  loadStoredWatchlist,
   lookupCurrentFeedback,
   updateStoredLayout,
   upsertStoredFeedback,
+  upsertStoredWatchlistItem,
 } from './storage';
 import {
   createCloudLayout,
   deleteCloudLayout,
   deleteCloudSnapshot,
+  deleteCloudWatchlistItem,
   getCachedCloudSnapshots,
   isCloudSessionActive,
   listCloudLayoutsFresh,
   listCloudSnapshotsFresh,
+  listCloudWatchlistFresh,
   lookupCloudFeedback,
   saveCloudSnapshot,
+  saveCloudWatchlistItem,
   updateCloudLayout,
 } from '../firebase/firestoreStore';
 
@@ -278,6 +288,64 @@ export const staticApi = {
       return { deleted: await deleteCloudLayout(id), id };
     }
     return { deleted: deleteStoredLayout(id), id };
+  },
+
+  async listWatchlist(): Promise<WatchlistListResponse> {
+    const rawItems = isCloudSessionActive()
+      ? await listCloudWatchlistFresh()
+      : loadStoredWatchlist();
+    try {
+      const metaMap = await getMetaBySymbol();
+      const items = rawItems.map((item) => {
+        const meta = metaMap.get(item.symbol);
+        if (!meta) return item;
+        return {
+          ...item,
+          name: meta.name || item.name,
+          sector: meta.sector || item.sector,
+          asset_type: meta.asset_type || item.asset_type,
+          last_close: meta.last_close,
+          change_pct: meta.change_pct,
+        };
+      });
+      return { items };
+    } catch {
+      return { items: rawItems };
+    }
+  },
+
+  async addToWatchlist(payload: WatchlistAddRequest): Promise<WatchlistItem> {
+    const canonical = resolveSymbolName(payload.symbol);
+    let enriched: WatchlistAddRequest = { ...payload, symbol: canonical };
+    try {
+      const metaMap = await getMetaBySymbol();
+      const meta = metaMap.get(canonical);
+      if (meta) {
+        enriched = {
+          symbol: canonical,
+          name: meta.name,
+          sector: meta.sector,
+          asset_type: meta.asset_type,
+          timeframe: payload.timeframe ?? '1D',
+          last_close: meta.last_close,
+          change_pct: meta.change_pct,
+        };
+      }
+    } catch {
+      // keep caller-provided fields
+    }
+    if (isCloudSessionActive()) {
+      return saveCloudWatchlistItem(enriched);
+    }
+    return upsertStoredWatchlistItem(enriched);
+  },
+
+  async removeFromWatchlist(symbol: string): Promise<WatchlistDeleteResponse> {
+    const canonical = resolveSymbolName(symbol);
+    if (isCloudSessionActive()) {
+      return { deleted: await deleteCloudWatchlistItem(canonical), symbol: canonical };
+    }
+    return { deleted: deleteStoredWatchlistItem(canonical), symbol: canonical };
   },
 
   async refreshBhavcopy(): Promise<RefreshBhavcopyResponse> {

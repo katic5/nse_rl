@@ -1,12 +1,12 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  Bookmark,
   ChevronsUp,
   Compass,
   RefreshCw,
   ThumbsDown,
   ThumbsUp,
-  X,
 } from 'lucide-react';
 import type {
   FeedbackAction,
@@ -14,6 +14,7 @@ import type {
   ForYouResponse,
   IndicatorConfig,
   Timeframe,
+  WatchlistAddRequest,
 } from '../types/api';
 import type { ResolvedTheme } from '../lib/theme';
 import { format52wProximity, formatPct, formatPrice, formatScore } from '../lib/format';
@@ -44,6 +45,9 @@ interface ForYouViewProps {
   onOpenAndFindSimilar: (item: ForYouItem) => void;
   onFeedback: (item: ForYouItem, action: FeedbackAction) => void;
   pendingFeedbackKey: string | null;
+  watchlistedSymbols: ReadonlySet<string>;
+  pendingWatchlistSymbol: string | null;
+  onToggleWatchlist: (item: WatchlistAddRequest) => void;
 }
 
 const STAGE_LABEL: Record<string, string> = {
@@ -55,6 +59,18 @@ const STAGE_LABEL: Record<string, string> = {
 
 const SWIPE_HINT_START_DELAY_MS = 1000;
 const SWIPE_HINT_SCROLL_ARM_MS = 180;
+
+function toWatchlistPayload(item: ForYouItem): WatchlistAddRequest {
+  return {
+    symbol: item.symbol,
+    name: item.name,
+    sector: item.sector,
+    asset_type: item.asset_type,
+    timeframe: item.timeframe,
+    last_close: item.last_close,
+    change_pct: item.change_pct,
+  };
+}
 
 function useIsMobileFeed(): boolean {
   const [isMobile, setIsMobile] = useState<boolean>(() =>
@@ -91,13 +107,15 @@ export function ForYouView({
   onOpenAndFindSimilar,
   onFeedback,
   pendingFeedbackKey,
+  watchlistedSymbols,
+  pendingWatchlistSymbol,
+  onToggleWatchlist,
 }: ForYouViewProps) {
   const isMobile = useIsMobileFeed();
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
   const [showAllFactors, setShowAllFactors] = useState(false);
 
   // Mobile vertical snap feed state
-  const [tasteSheetOpen, setTasteSheetOpen] = useState(false);
   const [activeSlideIndex, setActiveSlideIndex] = useState(0);
 
   const desktopGridRef = useRef<HTMLDivElement | null>(null);
@@ -105,8 +123,6 @@ export function ForYouView({
   const mobileShellRef = useRef<HTMLDivElement | null>(null);
   const mobileScrollerRef = useRef<HTMLDivElement | null>(null);
   const nudgeTargetRef = useRef<HTMLDivElement | null>(null);
-  const tasteDialogRef = useRef<HTMLDialogElement | null>(null);
-  const tasteTitleId = useId();
   const scrollRafRef = useRef<number | null>(null);
   const autoAdvanceTimerRef = useRef<number | null>(null);
   const savedMobileScrollTopRef = useRef<number>(0);
@@ -135,10 +151,12 @@ export function ForYouView({
   const loadedItems = useMemo(() => data?.items ?? [], [data]);
   const effectiveTotal = Math.max(totalEligible, loadedItems.length);
 
+  const effectiveClusterId = isMobile ? null : selectedClusterId;
+
   const visibleItems = useMemo(() => {
-    if (!selectedClusterId) return loadedItems;
-    return loadedItems.filter((item) => item.cluster_id === selectedClusterId);
-  }, [loadedItems, selectedClusterId]);
+    if (!effectiveClusterId) return loadedItems;
+    return loadedItems.filter((item) => item.cluster_id === effectiveClusterId);
+  }, [loadedItems, effectiveClusterId]);
 
   const safeSlideIdx =
     visibleItems.length > 0 ? Math.min(activeSlideIndex, visibleItems.length - 1) : 0;
@@ -196,47 +214,6 @@ export function ForYouView({
       onLoadMore();
     }
   }, [isActive, isMobile, safeSlideIdx, visibleItems.length, hasMore, loadingMore, loading, onLoadMore]);
-
-  // Native <dialog> sync for mobile Taste Profile sheet
-  useEffect(() => {
-    const dialog = tasteDialogRef.current;
-    if (!dialog) return;
-    if (tasteSheetOpen) {
-      if (!dialog.open) dialog.showModal();
-    } else if (dialog.open) {
-      dialog.close();
-    }
-  }, [tasteSheetOpen]);
-
-  // Safari fallback for closedby="any" light dismiss
-  useEffect(() => {
-    if (!isMobile) return;
-    const dialog = tasteDialogRef.current;
-    if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
-
-    const isOutside = (e: PointerEvent) => {
-      const r = dialog.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
-
-    let pressedOutside = false;
-    const onPointerDown = (e: PointerEvent) => {
-      pressedOutside = isOutside(e);
-    };
-    const onPointerUp = (e: PointerEvent) => {
-      if (pressedOutside && isOutside(e)) {
-        dialog.close();
-      }
-      pressedOutside = false;
-    };
-
-    dialog.addEventListener('pointerdown', onPointerDown);
-    dialog.addEventListener('pointerup', onPointerUp);
-    return () => {
-      dialog.removeEventListener('pointerdown', onPointerDown);
-      dialog.removeEventListener('pointerup', onPointerUp);
-    };
-  }, [isMobile]);
 
   const clearAutoAdvance = () => {
     if (autoAdvanceTimerRef.current !== null) {
@@ -557,7 +534,14 @@ export function ForYouView({
   // Mobile View (<= 768px): Full-Bleed TradingView Vertical Snap Feed
   // -------------------------------------------------------------------------
   if (isMobile) {
-    const displayTotal = selectedClusterId ? visibleItems.length : effectiveTotal;
+    const displayTotal = effectiveTotal;
+    const currentMobileItem = visibleItems[safeSlideIdx] ?? null;
+    const currentWatchlisted = currentMobileItem
+      ? watchlistedSymbols.has(currentMobileItem.symbol)
+      : false;
+    const currentWatchlistBusy = currentMobileItem
+      ? pendingWatchlistSymbol === currentMobileItem.symbol
+      : false;
 
     return (
       <div ref={mobileShellRef} className="feed-mobile-shell" aria-label="Feed">
@@ -603,17 +587,32 @@ export function ForYouView({
 
             <button
               type="button"
-              className={`btn-subtle feed-taste-btn${selectedClusterId ? ' is-active' : ''}`}
+              className={`btn-subtle feed-watchlist-btn${currentWatchlisted ? ' is-watchlisted' : ''}`}
+              aria-pressed={currentWatchlisted}
+              aria-label={
+                currentMobileItem
+                  ? `Watchlist ${currentMobileItem.symbol}`
+                  : 'Watchlist current stock'
+              }
+              title={
+                currentMobileItem
+                  ? currentWatchlisted
+                    ? `Remove ${currentMobileItem.symbol} from Watchlist`
+                    : `Add ${currentMobileItem.symbol} to Watchlist`
+                  : 'Add to Watchlist'
+              }
+              disabled={!currentMobileItem || currentWatchlistBusy}
               onClick={() => {
                 cancelSwipeHintRef.current?.();
-                setTasteSheetOpen(true);
+                if (!currentMobileItem) return;
+                onToggleWatchlist(toWatchlistPayload(currentMobileItem));
               }}
-              aria-label="Open Taste profile"
-              title="View your Taste profile and factor affinities"
             >
-              <Compass size={14} aria-hidden="true" />
-              <span>Taste</span>
-              {totalFeedback > 0 && <span className="feed-taste-dot" aria-hidden="true" />}
+              <Bookmark
+                size={15}
+                aria-hidden="true"
+                fill={currentWatchlisted ? 'currentColor' : 'none'}
+              />
             </button>
 
             <span className="feed-mobile-counter num" aria-live="polite">
@@ -649,24 +648,11 @@ export function ForYouView({
           </div>
         ) : visibleItems.length === 0 ? (
           <div className="feed-mobile-empty">
-            <h2 className="section-heading">No setups match this filter</h2>
-            <p>Switch to All styles to browse Nifty 500 setups.</p>
-            {selectedClusterId ? (
-              <button
-                type="button"
-                className="btn-subtle"
-                onClick={() => {
-                  setSelectedClusterId(null);
-                  resetMobileScroll();
-                }}
-              >
-                Show all styles
-              </button>
-            ) : (
-              <button type="button" className="btn-subtle" onClick={handleRefreshClick}>
-                Refresh feed
-              </button>
-            )}
+            <h2 className="section-heading">No setups available</h2>
+            <p>Refresh to browse ranked Nifty 500 setups.</p>
+            <button type="button" className="btn-subtle" onClick={handleRefreshClick}>
+              Refresh feed
+            </button>
           </div>
         ) : (
           <div
@@ -770,113 +756,6 @@ export function ForYouView({
             <ChevronsUp size={20} />
           </span>
         </div>
-
-        {/* Native Taste Profile Sheet Dialog */}
-        <dialog
-          ref={tasteDialogRef}
-          className="modal-dialog taste-dialog"
-          aria-labelledby={tasteTitleId}
-          onClose={() => {
-            if (tasteDialogRef.current) tasteDialogRef.current.returnValue = '';
-            setTasteSheetOpen(false);
-          }}
-          {...({ closedby: 'any' } as Record<string, string>)}
-        >
-          <div className="modal-header">
-            <h2 id={tasteTitleId} className="modal-title">
-              Taste profile
-            </h2>
-            <button
-              type="button"
-              className="btn-subtle"
-              aria-label="Close taste profile"
-              onClick={() => tasteDialogRef.current?.close()}
-            >
-              <X size={16} aria-hidden="true" />
-            </button>
-          </div>
-
-          {profile && (
-            <div className="taste-dialog-body">
-              <div className="taste-col">
-                <span className="text-accent" style={{ fontSize: 'var(--text-sm)', fontWeight: 600 }}>
-                  {STAGE_LABEL[profile.learning_stage] ?? profile.learning_stage}
-                </span>
-
-                <p className="taste-summary">
-                  {totalFeedback === 0
-                    ? 'Like or dislike a few setups in the Feed to teach the engine your eye. Showing diverse Nifty 500 archetypes to start.'
-                    : profile.summary}
-                </p>
-
-                <div className="taste-counts">
-                  <span>
-                    <strong className="num text-bull">{profile.total_likes}</strong> liked
-                  </span>
-                  <span>
-                    <strong className="num text-bear">{profile.total_dislikes}</strong> disliked
-                  </span>
-                  {data && <span className="num">{Math.round(data.compute_ms)}ms scan</span>}
-                </div>
-
-                {profile.clusters.length > 0 && (
-                  <div>
-                    <p className="popover-group-title">Discovered preference clusters</p>
-                    <div className="cluster-filters">
-                      <button
-                        type="button"
-                        className="cluster-filter-btn"
-                        aria-pressed={selectedClusterId === null}
-                        onClick={() => {
-                          setSelectedClusterId(null);
-                          resetMobileScroll();
-                          tasteDialogRef.current?.close();
-                        }}
-                      >
-                        All styles ({effectiveTotal})
-                      </button>
-                      {profile.clusters.map((cluster) => (
-                        <button
-                          key={cluster.id}
-                          type="button"
-                          className="cluster-filter-btn"
-                          aria-pressed={selectedClusterId === cluster.id}
-                          onClick={() => {
-                            setSelectedClusterId((prev) =>
-                              prev === cluster.id ? null : cluster.id,
-                            );
-                            resetMobileScroll();
-                            tasteDialogRef.current?.close();
-                          }}
-                        >
-                          <span>{cluster.label}</span>
-                          <span className="num text-muted">({cluster.size})</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <div className="taste-col">
-                <div className="factor-head-row">
-                  <h3 className="section-heading">Factor affinities</h3>
-                  {sortedBeliefs.length > 8 && (
-                    <button
-                      type="button"
-                      className="factor-toggle-btn num"
-                      aria-expanded={showAllFactors}
-                      onClick={() => setShowAllFactors((prev) => !prev)}
-                    >
-                      {showAllFactors ? 'Show fewer' : `Show all ${sortedBeliefs.length} factors`}
-                    </button>
-                  )}
-                </div>
-                {renderFactorBars()}
-              </div>
-            </div>
-          )}
-        </dialog>
       </div>
     );
   }
@@ -1096,6 +975,8 @@ export function ForYouView({
             const liked = item.current_feedback?.action === 'like';
             const disliked = item.current_feedback?.action === 'dislike';
             const busy = pendingFeedbackKey === `${item.symbol}:${item.timeframe}`;
+            const watchlisted = watchlistedSymbols.has(item.symbol);
+            const watchlistBusy = pendingWatchlistSymbol === item.symbol;
 
             return (
               <article
@@ -1202,6 +1083,25 @@ export function ForYouView({
                   </button>
 
                   <div className="setup-actions">
+                    <button
+                      type="button"
+                      className="watchlist-btn compact"
+                      aria-pressed={watchlisted}
+                      aria-label={`Watchlist ${item.symbol}`}
+                      title={
+                        watchlisted
+                          ? `Remove ${item.symbol} from Watchlist`
+                          : `Add ${item.symbol} to Watchlist`
+                      }
+                      disabled={watchlistBusy}
+                      onClick={() => onToggleWatchlist(toWatchlistPayload(item))}
+                    >
+                      <Bookmark
+                        size={14}
+                        aria-hidden="true"
+                        fill={watchlisted ? 'currentColor' : 'none'}
+                      />
+                    </button>
                     <button
                       type="button"
                       className="feedback-btn like"

@@ -456,6 +456,44 @@ class LayoutDeleteResponse(BaseModel):
     id: str
 
 
+class WatchlistItem(BaseModel):
+    """Persisted user watchlist stock or index entry."""
+
+    symbol: str
+    name: str
+    sector: str
+    asset_type: AssetType = "stock"
+    timeframe: Timeframe = "1D"
+    last_close: float = 0.0
+    change_pct: float = 0.0
+    created_at: str
+
+
+class WatchlistAddRequest(BaseModel):
+    """Request payload for adding or updating a symbol in the watchlist."""
+
+    symbol: str = Field(min_length=1, max_length=32)
+    name: str | None = Field(default=None, max_length=160)
+    sector: str | None = Field(default=None, max_length=120)
+    asset_type: AssetType | None = None
+    timeframe: Timeframe = "1D"
+    last_close: float | None = None
+    change_pct: float | None = None
+
+
+class WatchlistListResponse(BaseModel):
+    """Response payload for GET /api/watchlist."""
+
+    items: list[WatchlistItem]
+
+
+class WatchlistDeleteResponse(BaseModel):
+    """Response payload for DELETE /api/watchlist/{symbol}."""
+
+    deleted: bool
+    symbol: str
+
+
 class RefreshBhavcopyResponse(BaseModel):
     """Response payload for POST /api/data/refresh-bhavcopy."""
 

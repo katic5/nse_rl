@@ -5,6 +5,7 @@ import { useAuth } from '../firebase/useAuth';
 
 interface AccountMenuProps {
   snapshotCount: number;
+  watchlistCount: number;
   layoutCount: number;
 }
 
@@ -33,7 +34,7 @@ function getInitials(user: User): string {
   return 'NP';
 }
 
-export function AccountMenu({ snapshotCount, layoutCount }: AccountMenuProps) {
+export function AccountMenu({ watchlistCount, layoutCount }: AccountMenuProps) {
   const { user, firebaseConfigured, syncState, syncError, openAuthModal, signOut, retryCloudSync } =
     useAuth();
   const popoverId = useId();
@@ -61,7 +62,7 @@ export function AccountMenu({ snapshotCount, layoutCount }: AccountMenuProps) {
         aria-label="Sign in to sync your workspace"
         title={
           firebaseConfigured
-            ? 'Sign in with Google, Email, or Phone to sync snapshots and layouts'
+            ? 'Sign in with Google, Email, or Phone to sync your watchlist, layouts, and taste profile'
             : 'View cloud sync setup instructions or continue in guest mode'
         }
       >
@@ -142,7 +143,7 @@ export function AccountMenu({ snapshotCount, layoutCount }: AccountMenuProps) {
               <span>{statusText}</span>
               {syncState === 'synced' && (
                 <span className="text-muted num" style={{ fontSize: 'var(--text-sm)' }}>
-                  {snapshotCount} snapshots · {layoutCount} layouts
+                  {watchlistCount} watchlisted · {layoutCount} layouts
                 </span>
               )}
               {syncState === 'error' && syncError && (

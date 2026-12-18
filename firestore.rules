@@ -59,6 +59,19 @@ rules_version = '2';
 //   - created_at: string (required, 10..64 chars, ISO date or datetime, immutable on update)
 //   - updated_at: string (required, 10..64 chars, ISO date or datetime)
 //
+// Subcollection: users/{userId}/watchlist
+// Document ID: {watchlistId} (1..128 chars, must match data.id)
+// Fields (exact 9 fields):
+//   - id: string (required, 1..128 chars, must equal watchlistId, immutable on update)
+//   - symbol: string (required, 1..32 chars, immutable on update)
+//   - name: string (required, 1..160 chars)
+//   - sector: string (required, 0..120 chars)
+//   - asset_type: string (required, enum: 'stock' | 'index')
+//   - timeframe: string (required, enum: '1H' | '1D' | '1W')
+//   - last_close: int | float (required, finite non-negative: 0..100000000)
+//   - change_pct: int | float (required, finite: -100..1000)
+//   - created_at: string (required, 10..64 chars, ISO date or datetime; refreshable on re-add upsert)
+//
 // ===============================================================
 
 service cloud.firestore {
@@ -302,6 +315,56 @@ service cloud.firestore {
              isValidIsoDate(data.updated_at);
     }
 
+    // Validate users/{userId}/watchlist/{watchlistId} saved watchlist entry document
+    function isValidWatchlistItem(data, watchlistId) {
+      return hasOnlyAllowedFields([
+               'id',
+               'symbol',
+               'name',
+               'sector',
+               'asset_type',
+               'timeframe',
+               'last_close',
+               'change_pct',
+               'created_at'
+             ]) &&
+             hasRequiredFields([
+               'id',
+               'symbol',
+               'name',
+               'sector',
+               'asset_type',
+               'timeframe',
+               'last_close',
+               'change_pct',
+               'created_at'
+             ]) &&
+             data.id is string &&
+             data.id == watchlistId &&
+             data.id.size() >= 1 &&
+             data.id.size() <= 128 &&
+             data.symbol is string &&
+             data.symbol.size() >= 1 &&
+             data.symbol.size() <= 32 &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 160 &&
+             data.sector is string &&
+             data.sector.size() >= 0 &&
+             data.sector.size() <= 120 &&
+             data.asset_type is string &&
+             data.asset_type in ['stock', 'index'] &&
+             data.timeframe is string &&
+             data.timeframe in ['1H', '1D', '1W'] &&
+             isNumber(data.last_close) &&
+             data.last_close >= 0 &&
+             data.last_close <= 100000000 &&
+             isNumber(data.change_pct) &&
+             data.change_pct >= -100 &&
+             data.change_pct <= 1000 &&
+             isValidIsoDate(data.created_at);
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -342,6 +405,20 @@ service cloud.firestore {
                          request.resource.data.id == resource.data.id &&
                          request.resource.data.created_at == resource.data.created_at &&
                          isValidLayout(request.resource.data, layoutId);
+        allow delete: if isOwner(userId);
+      }
+
+      // Saved watchlist entries (strictly owner-only)
+      // Note: `created_at` may refresh when re-adding an existing watchlist ID via upsert; `id` and `symbol` are immutable.
+      match /watchlist/{watchlistId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidWatchlistItem(request.resource.data, watchlistId);
+        allow update: if isOwner(userId) &&
+                         areImmutableFieldsUnchanged(['id', 'symbol']) &&
+                         request.resource.data.id == resource.data.id &&
+                         request.resource.data.symbol == resource.data.symbol &&
+                         isValidWatchlistItem(request.resource.data, watchlistId);
         allow delete: if isOwner(userId);
       }
     }

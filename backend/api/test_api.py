@@ -740,6 +740,125 @@ def test_layouts_crud_and_persistence_across_restarts(
 
 
 # ---------------------------------------------------------------------------
+# Watchlist CRUD & Persistence Across Restarts
+# ---------------------------------------------------------------------------
+
+
+def test_watchlist_crud_and_persistence(
+    tmp_path: Path,
+    shared_runtime: MarketRuntime,
+) -> None:
+    db_file = tmp_path / "watchlist_state.db"
+
+    def _build_client() -> TestClient:
+        db = AppStateDB(db_path=db_file)
+        rt = MarketRuntime(db=db, storage=shared_runtime._storage)
+        rt.universe_meta = dict(shared_runtime.universe_meta)
+        rt.ohlcv_cache = dict(shared_runtime.ohlcv_cache)
+        rt.feature_cache = shared_runtime.feature_cache
+        rt.latest_date = shared_runtime.latest_date
+        rt.cache_ready = True
+        return TestClient(create_app(db=db, runtime=rt, warm_on_startup=False))
+
+    with _build_client() as tc1:
+        assert tc1.get("/api/watchlist").json()["items"] == []
+
+        # Whitespace-only symbol is rejected with 400
+        r_ws = tc1.post(
+            "/api/watchlist",
+            json={"symbol": "   ", "timeframe": "1D"},
+        )
+        assert r_ws.status_code == 400
+        assert r_ws.json()["detail"] == "Symbol cannot be empty"
+
+        r_add1 = tc1.post(
+            "/api/watchlist",
+            json={"symbol": "RELIANCE", "timeframe": "1D"},
+        )
+        assert r_add1.status_code == 201
+        d1 = r_add1.json()
+        assert d1["symbol"] == "RELIANCE"
+        assert d1["timeframe"] == "1D"
+        assert d1["last_close"] > 0
+
+        r_add2 = tc1.post(
+            "/api/watchlist",
+            json={"symbol": "M&M", "timeframe": "1W"},
+        )
+        assert r_add2.status_code == 201
+        assert r_add2.json()["symbol"] == "M&M"
+
+        # Symbol with space (NIFTY 50) and alias resolution (NIFTY50 -> NIFTY 50)
+        r_add_idx = tc1.post(
+            "/api/watchlist",
+            json={"symbol": "NIFTY 50", "timeframe": "1D"},
+        )
+        assert r_add_idx.status_code == 201
+        idx_data = r_add_idx.json()
+        assert idx_data["symbol"] == "NIFTY 50"
+        assert idx_data["asset_type"] == "index"
+        assert idx_data["last_close"] > 0
+
+        r_alias = tc1.post(
+            "/api/watchlist",
+            json={"symbol": "NIFTY50", "timeframe": "1W"},
+        )
+        assert r_alias.status_code == 201
+        assert r_alias.json()["symbol"] == "NIFTY 50"
+        assert r_alias.json()["timeframe"] == "1W"
+
+        # Re-adding RELIANCE upserts cleanly without duplicates
+        r_upd = tc1.post(
+            "/api/watchlist",
+            json={"symbol": "RELIANCE", "timeframe": "1H"},
+        )
+        assert r_upd.status_code == 201
+        assert r_upd.json()["timeframe"] == "1H"
+
+        listed = tc1.get("/api/watchlist").json()["items"]
+        assert len(listed) == 3
+        assert {item["symbol"] for item in listed} == {"RELIANCE", "M&M", "NIFTY 50"}
+        assert next(i for i in listed if i["symbol"] == "NIFTY 50")["timeframe"] == "1W"
+
+    # Persistence across restart + delete special symbols, spaces, aliases, and whitespace check
+    with _build_client() as tc2:
+        listed2 = tc2.get("/api/watchlist").json()["items"]
+        assert len(listed2) == 3
+        assert next(i for i in listed2 if i["symbol"] == "RELIANCE")["timeframe"] == "1H"
+        assert next(i for i in listed2 if i["symbol"] == "NIFTY 50")["timeframe"] == "1W"
+
+        r_del_ws = tc2.delete("/api/watchlist/%20%20%20")
+        assert r_del_ws.status_code == 400
+        assert r_del_ws.json()["detail"] == "Symbol cannot be empty"
+
+        r_del = tc2.delete("/api/watchlist/M%26M")
+        assert r_del.status_code == 200
+        assert r_del.json() == {"deleted": True, "symbol": "M&M"}
+
+        # Delete NIFTY 50 via URL-encoded space
+        r_del_space = tc2.delete("/api/watchlist/NIFTY%2050")
+        assert r_del_space.status_code == 200
+        assert r_del_space.json() == {"deleted": True, "symbol": "NIFTY 50"}
+
+        # Re-add via alias and delete via alias
+        r_readd_alias = tc2.post(
+            "/api/watchlist",
+            json={"symbol": "nifty50", "timeframe": "1D"},
+        )
+        assert r_readd_alias.status_code == 201
+        assert r_readd_alias.json()["symbol"] == "NIFTY 50"
+
+        r_del_alias = tc2.delete("/api/watchlist/NIFTY50")
+        assert r_del_alias.status_code == 200
+        assert r_del_alias.json() == {"deleted": True, "symbol": "NIFTY 50"}
+
+        remaining = tc2.get("/api/watchlist").json()["items"]
+        assert [item["symbol"] for item in remaining] == ["RELIANCE"]
+
+        assert tc2.delete("/api/watchlist/NOT_SAVED").status_code == 404
+
+
+# ---------------------------------------------------------------------------
 # Bhavcopy Refresh Endpoint
 # ---------------------------------------------------------------------------
 
