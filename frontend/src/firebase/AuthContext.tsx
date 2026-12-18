@@ -18,6 +18,7 @@ import { isFirebaseConfigured } from './config';
 import {
   clearCloudSession,
   hydrateUserCloudState,
+  subscribeCloudWatchlist,
   type CloudUserProfile,
 } from './cloudSession';
 import {
@@ -111,6 +112,15 @@ function formatFirestoreError(err: unknown): string {
   return 'Could not sync your account with Cloud Firestore.';
 }
 
+function watchlistSignature(items: WatchlistItem[]): string {
+  return items
+    .map(
+      (item) =>
+        `${item.symbol}|${item.timeframe}|${item.created_at}|${item.last_close}|${item.change_pct}`,
+    )
+    .join('\n');
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -118,6 +128,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [cloudProfile, setCloudProfile] = useState<CloudUserProfile | null>(null);
   const [authRevision, setAuthRevision] = useState(0);
+  const [watchlistRevision, setWatchlistRevision] = useState(0);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authPromptReason, setAuthPromptReason] = useState<AuthPromptReason | null>(null);
   const [lastNotice, setLastNotice] = useState<AuthNotice | null>(null);
@@ -128,6 +139,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const authReadyRef = useRef(false);
   const userRef = useRef<User | null>(null);
   const authModalOpenRef = useRef(false);
+  const watchlistUnsubRef = useRef<(() => void) | null>(null);
+
+  const stopWatchlistListener = useCallback(() => {
+    if (watchlistUnsubRef.current) {
+      watchlistUnsubRef.current();
+      watchlistUnsubRef.current = null;
+    }
+  }, []);
 
   const emitNotice = useCallback((text: string, tone: AuthNotice['tone']) => {
     const id = noticeIdRef.current;
@@ -136,8 +155,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const hydrateForUser = useCallback(
-    async (firebaseUser: User, announce: boolean) => {
+    async (firebaseUser: User, announce: boolean, isInteractiveSignIn = false) => {
       const runId = ++runCounterRef.current;
+      stopWatchlistListener();
       setSyncState('syncing');
       setSyncError(null);
 
@@ -152,6 +172,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           guest.watchlist,
           readStoredThemePreference(),
           readGuideDismissed(),
+          isInteractiveSignIn,
         );
         if (runCounterRef.current !== runId) return;
 
@@ -161,6 +182,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         authModalOpenRef.current = false;
         setAuthModalOpen(false);
         setAuthRevision((r) => r + 1);
+
+        let lastWatchlistSig = watchlistSignature(hydrated.watchlist);
+        void subscribeCloudWatchlist(firebaseUser.uid, (nextItems) => {
+          if (runCounterRef.current !== runId) return;
+          const nextSig = watchlistSignature(nextItems);
+          if (nextSig === lastWatchlistSig) return;
+          lastWatchlistSig = nextSig;
+          setWatchlistRevision((r) => r + 1);
+        })
+          .then((unsub) => {
+            if (runCounterRef.current !== runId) {
+              unsub();
+              return;
+            }
+            watchlistUnsubRef.current = unsub;
+          })
+          .catch(() => {
+            // real-time listener is best-effort; hydration already succeeded
+          });
 
         if (announce) {
           if (hydrated.migratedCount > 0) {
@@ -174,6 +214,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       } catch (err) {
         if (runCounterRef.current !== runId) return;
+        stopWatchlistListener();
         clearCloudSession();
         const message = formatFirestoreError(err);
         setSyncState('error');
@@ -182,7 +223,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         emitNotice(message, 'error');
       }
     },
-    [emitNotice],
+    [emitNotice, stopWatchlistListener],
   );
 
   useEffect(() => {
@@ -219,9 +260,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               markAuthPromptSeen();
               setAuthPromptReason(null);
               const isNewInteractiveSignIn = initialResolved && previousUid !== nextUser.uid;
-              void hydrateForUser(nextUser, isNewInteractiveSignIn);
+              void hydrateForUser(nextUser, isNewInteractiveSignIn, isNewInteractiveSignIn);
             } else {
               runCounterRef.current += 1;
+              stopWatchlistListener();
               clearCloudSession();
               setCloudProfile(null);
               setSyncState('guest');
@@ -259,6 +301,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     return () => {
       active = false;
+      runCounterRef.current += 1;
+      stopWatchlistListener();
       if (
         rafId !== null &&
         typeof window !== 'undefined' &&
@@ -273,7 +317,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         unsubscribe();
       }
     };
-  }, [hydrateForUser, emitNotice]);
+  }, [hydrateForUser, emitNotice, stopWatchlistListener]);
 
   const openAuthModal = useCallback(() => {
     markAuthPromptSeen();
@@ -397,7 +441,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const retryCloudSync = useCallback(async () => {
     if (!user) return;
-    await hydrateForUser(user, true);
+    await hydrateForUser(user, true, false);
   }, [user, hydrateForUser]);
 
   const value = useMemo<AuthContextValue>(
@@ -409,6 +453,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       syncError,
       cloudProfile,
       authRevision,
+      watchlistRevision,
       authModalOpen,
       authPromptReason,
       lastNotice,
@@ -425,6 +470,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       syncError,
       cloudProfile,
       authRevision,
+      watchlistRevision,
       authModalOpen,
       authPromptReason,
       lastNotice,

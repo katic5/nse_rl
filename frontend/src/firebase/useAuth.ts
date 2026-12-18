@@ -19,6 +19,7 @@ export interface AuthContextValue {
   syncError: string | null;
   cloudProfile: CloudUserProfile | null;
   authRevision: number;
+  watchlistRevision: number;
   authModalOpen: boolean;
   authPromptReason: AuthPromptReason | null;
   lastNotice: AuthNotice | null;

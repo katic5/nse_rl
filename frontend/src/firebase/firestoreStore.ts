@@ -5,6 +5,7 @@ import {
   getDoc,
   getDocs,
   getFirestore,
+  onSnapshot,
   orderBy,
   query,
   setDoc,
@@ -116,6 +117,7 @@ interface FirestoreWatchlistDoc {
 }
 
 const CLOUD_FALLBACK_WATCHLIST_PREFIX = 'niftypulse_cloud_fallback_watchlist_v1_';
+const MAX_WATCHLIST_ITEMS = 100;
 const fallbackMemoryWatchlistByUid = new Map<string, WatchlistItem[]>();
 
 function isPermissionDeniedError(err: unknown): boolean {
@@ -151,6 +153,7 @@ function dedupeWatchlistItems(items: WatchlistItem[]): WatchlistItem[] {
   const seen = new Set<string>();
   const deduped: WatchlistItem[] = [];
   for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
     const symbol = normalizeWatchlistSymbol(item.symbol);
     if (!symbol || seen.has(symbol)) continue;
     seen.add(symbol);
@@ -161,6 +164,21 @@ function dedupeWatchlistItems(items: WatchlistItem[]): WatchlistItem[] {
     });
   }
   return deduped;
+}
+
+function compareWatchlistByCreatedDesc(a: WatchlistItem, b: WatchlistItem): number {
+  if (b.created_at > a.created_at) return 1;
+  if (b.created_at < a.created_at) return -1;
+  return 0;
+}
+
+function clearFallbackWatchlist(uid: string): void {
+  fallbackMemoryWatchlistByUid.delete(uid);
+  try {
+    window.localStorage.removeItem(fallbackWatchlistKey(uid));
+  } catch {
+    // ignore storage restrictions
+  }
 }
 
 function readFallbackWatchlistRaw(uid: string): WatchlistItem[] | null {
@@ -568,6 +586,7 @@ export async function hydrateUserCloudState(
   guestWatchlist: WatchlistItem[],
   localTheme: StoredThemePref,
   localQuickStartDismissed: boolean,
+  isInteractiveSignIn = false,
 ): Promise<{
   profile: CloudUserProfile;
   snapshots: FeedbackSnapshot[];
@@ -636,13 +655,13 @@ export async function hydrateUserCloudState(
     : loadFallbackWatchlist(uid, guestWatchlist);
 
   let migratedCount = 0;
+  const isNewAccount = !existingProfile && snapshots.length === 0 && layouts.length === 0;
 
   // Seamless first sign-in migration when cloud account is newly created
-  if (!existingProfile && snapshots.length === 0 && layouts.length === 0) {
+  if (isNewAccount) {
     const writes: Promise<void>[] = [];
     const migratedSnaps: FeedbackSnapshot[] = [];
     const migratedLayouts: ChartLayout[] = [];
-    const migratedWatchlist: WatchlistItem[] = [];
 
     const snapsToMigrate = guestSnapshots.slice(0, 50);
     for (const snap of snapsToMigrate) {
@@ -663,38 +682,12 @@ export async function hydrateUserCloudState(
       migratedLayouts.push(normalizedLay);
     }
 
-    if (watchlistReadable && watchlist.length === 0 && guestWatchlist.length > 0) {
-      const seenSyms = new Set<string>();
-      for (const item of guestWatchlist.slice(0, 100)) {
-        const sym = normalizeWatchlistSymbol(item.symbol);
-        if (!sym || seenSyms.has(sym)) continue;
-        seenSyms.add(sym);
-        const docId = symbolToWatchlistDocId(sym);
-        const payload = toFirestoreWatchlistDoc({ ...item, symbol: sym }, docId);
-        writes.push(setDoc(doc(db, 'users', uid, 'watchlist', docId), payload));
-        migratedWatchlist.push({
-          symbol: payload.symbol,
-          name: payload.name,
-          sector: payload.sector,
-          asset_type: payload.asset_type,
-          timeframe: payload.timeframe,
-          last_close: payload.last_close,
-          change_pct: payload.change_pct,
-          created_at: payload.created_at,
-        });
-      }
-      migratedCount += migratedWatchlist.length;
-    }
-
     if (writes.length > 0) {
       await Promise.all(writes);
     }
 
     snapshots = migratedSnaps;
     layouts = migratedLayouts;
-    if (migratedWatchlist.length > 0) {
-      watchlist = migratedWatchlist;
-    }
   } else if (layouts.length === 0) {
     const starters = buildStarterLayouts();
     await Promise.all(
@@ -703,6 +696,74 @@ export async function hydrateUserCloudState(
       ),
     );
     layouts = starters;
+  }
+
+  // Drain any device-local fallback watchlist entries and merge interactive guest watchlist items
+  if (watchlistReadable) {
+    const rawFallback = readFallbackWatchlistRaw(uid);
+    const hasFallbackEntry = rawFallback !== null || fallbackMemoryWatchlistByUid.has(uid);
+    const pendingFallback = rawFallback ?? fallbackMemoryWatchlistByUid.get(uid) ?? [];
+    const pendingGuest =
+      isInteractiveSignIn || (isNewAccount && watchlist.length === 0) ? guestWatchlist : [];
+
+    const existingSyms = new Set(
+      watchlist.map((item) => normalizeWatchlistSymbol(item.symbol)).filter(Boolean),
+    );
+    const remainingSlots = Math.max(0, MAX_WATCHLIST_ITEMS - watchlist.length);
+    const itemsToUpload: Array<{
+      docId: string;
+      payload: FirestoreWatchlistDoc;
+      item: WatchlistItem;
+    }> = [];
+
+    for (const candidate of [...pendingFallback, ...pendingGuest]) {
+      if (itemsToUpload.length >= remainingSlots) break;
+      if (!candidate || typeof candidate !== 'object') continue;
+      const sym = normalizeWatchlistSymbol(candidate.symbol);
+      if (!sym || existingSyms.has(sym)) continue;
+      existingSyms.add(sym);
+      const docId = symbolToWatchlistDocId(sym);
+      const payload = toFirestoreWatchlistDoc({ ...candidate, symbol: sym }, docId);
+      itemsToUpload.push({
+        docId,
+        payload,
+        item: {
+          symbol: payload.symbol,
+          name: payload.name,
+          sector: payload.sector,
+          asset_type: payload.asset_type,
+          timeframe: payload.timeframe,
+          last_close: payload.last_close,
+          change_pct: payload.change_pct,
+          created_at: payload.created_at,
+        },
+      });
+    }
+
+    if (itemsToUpload.length > 0) {
+      try {
+        await Promise.all(
+          itemsToUpload.map(({ docId, payload }) =>
+            setDoc(doc(db, 'users', uid, 'watchlist', docId), payload),
+          ),
+        );
+        watchlist = [...watchlist, ...itemsToUpload.map((entry) => entry.item)].sort(
+          compareWatchlistByCreatedDesc,
+        );
+        migratedCount += itemsToUpload.length;
+      } catch (err) {
+        if (isPermissionDeniedError(err)) {
+          watchlistReadable = false;
+          watchlist = loadFallbackWatchlist(uid, [...watchlist, ...pendingGuest]);
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (watchlistReadable && hasFallbackEntry) {
+      clearFallbackWatchlist(uid);
+    }
   }
 
   setCloudSessionState({
@@ -1046,4 +1107,34 @@ export async function deleteCloudWatchlistItem(symbol: string): Promise<boolean>
     }
     throw err;
   }
+}
+
+export function subscribeCloudWatchlist(
+  uid: string,
+  onUpdate: (items: WatchlistItem[]) => void,
+): () => void {
+  const db = getFirestoreDb();
+  if (!db || !uid || !isCloudWatchlistAvailable()) {
+    return () => {};
+  }
+  const watchlistQuery = query(
+    collection(db, 'users', uid, 'watchlist'),
+    orderBy('created_at', 'desc'),
+  );
+  return onSnapshot(
+    watchlistQuery,
+    (snap) => {
+      if (getActiveCloudUid() !== uid) return;
+      const nextItems = snap.docs
+        .map((d) => fromFirestoreWatchlistDoc(d.data() as Record<string, unknown>))
+        .filter((item) => item.symbol.length > 0);
+      setCachedCloudWatchlist(nextItems);
+      onUpdate(nextItems);
+    },
+    (err) => {
+      if (isPermissionDeniedError(err)) {
+        setCloudWatchlistAvailable(false);
+      }
+    },
+  );
 }

@@ -157,6 +157,7 @@ export async function hydrateUserCloudState(
   guestWatchlist: WatchlistItem[],
   localTheme: StoredThemePref,
   localQuickStartDismissed: boolean,
+  isInteractiveSignIn = false,
 ): Promise<{
   profile: CloudUserProfile;
   snapshots: FeedbackSnapshot[];
@@ -172,6 +173,7 @@ export async function hydrateUserCloudState(
     guestWatchlist,
     localTheme,
     localQuickStartDismissed,
+    isInteractiveSignIn,
   );
 }
 
@@ -238,4 +240,18 @@ export async function saveCloudWatchlistItem(payload: WatchlistAddRequest): Prom
 export async function deleteCloudWatchlistItem(symbol: string): Promise<boolean> {
   const store = await loadFirestoreStore();
   return store.deleteCloudWatchlistItem(symbol);
+}
+
+export async function subscribeCloudWatchlist(
+  uid: string,
+  onUpdate: (items: WatchlistItem[]) => void,
+): Promise<() => void> {
+  if (!uid || activeUid !== uid || !cloudWatchlistAvailable) {
+    return () => {};
+  }
+  const store = await loadFirestoreStore();
+  if (activeUid !== uid || !cloudWatchlistAvailable) {
+    return () => {};
+  }
+  return store.subscribeCloudWatchlist(uid, onUpdate);
 }

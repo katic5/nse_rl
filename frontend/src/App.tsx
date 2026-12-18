@@ -59,7 +59,11 @@ import { BrandLogo } from './components/BrandLogo';
 import { AccountMenu } from './components/AccountMenu';
 import { MobileHeaderMenu } from './components/MobileHeaderMenu';
 import { useAuth } from './firebase/useAuth';
-import { isCloudSessionActive, updateCloudUserPrefs } from './firebase/cloudSession';
+import {
+  getCachedCloudWatchlist,
+  isCloudSessionActive,
+  updateCloudUserPrefs,
+} from './firebase/cloudSession';
 import {
   buildRouteHash,
   isAppRouteState,
@@ -114,8 +118,15 @@ function readGuideDismissed(): boolean {
 
 export function App() {
   const { resolvedTheme, toggleTheme, applyThemePreference } = useColorScheme();
-  const { syncState, cloudProfile, authRevision, authModalOpen, lastNotice, promptAuthIfNeeded } =
-    useAuth();
+  const {
+    syncState,
+    cloudProfile,
+    authRevision,
+    watchlistRevision,
+    authModalOpen,
+    lastNotice,
+    promptAuthIfNeeded,
+  } = useAuth();
   const [initialRoute] = useState<AppRouteState>(() => getInitialRoute());
 
   // Navigation state (initialized from URL hash for deep-link & Back/Forward support)
@@ -685,6 +696,32 @@ export function App() {
     }
     return map;
   }, [universe]);
+
+  const universeBySymbolRef = useRef(universeBySymbol);
+  useEffect(() => {
+    universeBySymbolRef.current = universeBySymbol;
+  }, [universeBySymbol]);
+
+  // Apply live cross-device Watchlist updates from Firestore without reloading chart/similar/feed
+  useEffect(() => {
+    if (watchlistRevision === 0 || !isCloudSessionActive()) return;
+    const rawItems = getCachedCloudWatchlist();
+    const metaMap = universeBySymbolRef.current;
+    setWatchlist(
+      rawItems.map((item) => {
+        const meta = metaMap.get(item.symbol);
+        if (!meta) return item;
+        return {
+          ...item,
+          name: meta.name || item.name,
+          sector: meta.sector || item.sector,
+          asset_type: meta.asset_type || item.asset_type,
+          last_close: meta.last_close,
+          change_pct: meta.change_pct,
+        };
+      }),
+    );
+  }, [watchlistRevision]);
 
   const watchlistedSymbols = useMemo(
     () => new Set(watchlist.map((item) => item.symbol)),
