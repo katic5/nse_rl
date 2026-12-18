@@ -535,13 +535,6 @@ export function ForYouView({
   // -------------------------------------------------------------------------
   if (isMobile) {
     const displayTotal = effectiveTotal;
-    const currentMobileItem = visibleItems[safeSlideIdx] ?? null;
-    const currentWatchlisted = currentMobileItem
-      ? watchlistedSymbols.has(currentMobileItem.symbol)
-      : false;
-    const currentWatchlistBusy = currentMobileItem
-      ? pendingWatchlistSymbol === currentMobileItem.symbol
-      : false;
 
     return (
       <div ref={mobileShellRef} className="feed-mobile-shell" aria-label="Feed">
@@ -585,36 +578,6 @@ export function ForYouView({
               onTriggerClick={() => cancelSwipeHintRef.current?.()}
             />
 
-            <button
-              type="button"
-              className={`btn-subtle feed-watchlist-btn${currentWatchlisted ? ' is-watchlisted' : ''}`}
-              aria-pressed={currentWatchlisted}
-              aria-label={
-                currentMobileItem
-                  ? `Watchlist ${currentMobileItem.symbol}`
-                  : 'Watchlist current stock'
-              }
-              title={
-                currentMobileItem
-                  ? currentWatchlisted
-                    ? `Remove ${currentMobileItem.symbol} from Watchlist`
-                    : `Add ${currentMobileItem.symbol} to Watchlist`
-                  : 'Add to Watchlist'
-              }
-              disabled={!currentMobileItem || currentWatchlistBusy}
-              onClick={() => {
-                cancelSwipeHintRef.current?.();
-                if (!currentMobileItem) return;
-                onToggleWatchlist(toWatchlistPayload(currentMobileItem));
-              }}
-            >
-              <Bookmark
-                size={19}
-                aria-hidden="true"
-                fill={currentWatchlisted ? 'currentColor' : 'none'}
-              />
-            </button>
-
             <span className="feed-mobile-counter num" aria-live="polite">
               {visibleItems.length > 0 ? `${safeSlideIdx + 1} / ${displayTotal}` : `0 / ${displayTotal}`}
             </span>
@@ -642,6 +605,10 @@ export function ForYouView({
                 <div className="feed-mobile-actions">
                   <div className="skeleton-bar" style={{ blockSize: '48px', borderRadius: '14px' }} />
                   <div className="skeleton-bar" style={{ blockSize: '48px', borderRadius: '14px' }} />
+                  <div
+                    className="skeleton-bar"
+                    style={{ blockSize: '48px', inlineSize: '54px', borderRadius: '14px' }}
+                  />
                 </div>
               </div>
             </div>
@@ -666,6 +633,8 @@ export function ForYouView({
                 const liked = item.current_feedback?.action === 'like';
                 const disliked = item.current_feedback?.action === 'dislike';
                 const busy = pendingFeedbackKey === `${item.symbol}:${item.timeframe}`;
+                const watchlisted = watchlistedSymbols.has(item.symbol);
+                const watchlistBusy = pendingWatchlistSymbol === item.symbol;
                 const shouldMountChart = isActive && Math.abs(idx - safeSlideIdx) <= 1;
                 const isUp = item.change_pct >= 0;
                 const sectorTag = (
@@ -733,6 +702,29 @@ export function ForYouView({
                       >
                         <ThumbsUp size={17} aria-hidden="true" />
                         <span>{liked ? 'Liked' : 'Like'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="watchlist-btn feed-mobile-watchlist-btn"
+                        aria-pressed={watchlisted}
+                        aria-label={`Watchlist ${item.symbol}`}
+                        title={
+                          watchlisted
+                            ? `Remove ${item.symbol} from Watchlist`
+                            : `Add ${item.symbol} to Watchlist`
+                        }
+                        disabled={watchlistBusy}
+                        onClick={() => {
+                          cancelSwipeHintRef.current?.();
+                          onToggleWatchlist(toWatchlistPayload(item));
+                        }}
+                      >
+                        <Bookmark
+                          size={20}
+                          aria-hidden="true"
+                          fill={watchlisted ? 'currentColor' : 'none'}
+                        />
                       </button>
                     </div>
                   </section>
@@ -1085,25 +1077,6 @@ export function ForYouView({
                   <div className="setup-actions">
                     <button
                       type="button"
-                      className="watchlist-btn compact"
-                      aria-pressed={watchlisted}
-                      aria-label={`Watchlist ${item.symbol}`}
-                      title={
-                        watchlisted
-                          ? `Remove ${item.symbol} from Watchlist`
-                          : `Add ${item.symbol} to Watchlist`
-                      }
-                      disabled={watchlistBusy}
-                      onClick={() => onToggleWatchlist(toWatchlistPayload(item))}
-                    >
-                      <Bookmark
-                        size={17}
-                        aria-hidden="true"
-                        fill={watchlisted ? 'currentColor' : 'none'}
-                      />
-                    </button>
-                    <button
-                      type="button"
                       className="feedback-btn like"
                       aria-pressed={liked}
                       aria-label={`Like ${item.symbol}`}
@@ -1125,6 +1098,25 @@ export function ForYouView({
                     >
                       <ThumbsDown size={14} aria-hidden="true" />
                       <span>{disliked ? 'Disliked' : 'Dislike'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="watchlist-btn compact"
+                      aria-pressed={watchlisted}
+                      aria-label={`Watchlist ${item.symbol}`}
+                      title={
+                        watchlisted
+                          ? `Remove ${item.symbol} from Watchlist`
+                          : `Add ${item.symbol} to Watchlist`
+                      }
+                      disabled={watchlistBusy}
+                      onClick={() => onToggleWatchlist(toWatchlistPayload(item))}
+                    >
+                      <Bookmark
+                        size={17}
+                        aria-hidden="true"
+                        fill={watchlisted ? 'currentColor' : 'none'}
+                      />
                     </button>
                   </div>
                 </div>

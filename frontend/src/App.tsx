@@ -55,6 +55,7 @@ import { ForYouView } from './components/ForYouView';
 import { WatchlistView } from './components/WatchlistView';
 import { BrandLogo } from './components/BrandLogo';
 import { AccountMenu } from './components/AccountMenu';
+import { MobileHeaderMenu } from './components/MobileHeaderMenu';
 import { AuthModal } from './components/AuthModal';
 import { useAuth } from './firebase/useAuth';
 import { isCloudSessionActive, updateCloudUserPrefs } from './firebase/firestoreStore';
@@ -865,6 +866,26 @@ export function App() {
     [navigate],
   );
 
+  const handleSelectSimilarSymbol = useCallback(
+    (nextSymbol: string) => {
+      navigate({ symbol: nextSymbol }, 'push');
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(max-width: 960px)').matches
+      ) {
+        const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        window.requestAnimationFrame(() => {
+          window.scrollTo({
+            top: 0,
+            behavior: prefersReducedMotion ? 'auto' : 'smooth',
+          });
+        });
+      }
+    },
+    [navigate],
+  );
+
   const handleFeedTimeframeChange = useCallback(
     (nextTf: Timeframe, pinnedSymbol?: string | null, pinnedTemplate?: ForYouItem | null) => {
       pendingPinnedFeedRef.current = pinnedSymbol
@@ -1016,69 +1037,83 @@ export function App() {
         </div>
 
         <div className="header-right">
-          <button
-            type="button"
-            className="search-trigger"
-            onClick={() => setSearchOpen(true)}
-            aria-label="Search NSE symbols and indices"
-            title="Search Nifty 500 stocks and indices (shortcut: /)"
-          >
-            <Search size={15} aria-hidden="true" />
-            <span className="search-trigger-label">Search NSE 500</span>
-            <kbd className="kbd-hint">/</kbd>
-          </button>
-
-          <button
-            type="button"
-            className="btn-subtle"
-            onClick={handleToggleTheme}
-            aria-label={nextThemeLabel}
-            title={nextThemeLabel}
-          >
-            {resolvedTheme === 'dark' ? (
-              <Sun size={15} aria-hidden="true" />
-            ) : (
-              <Moon size={15} aria-hidden="true" />
-            )}
-            <span className="theme-label">{resolvedTheme === 'dark' ? 'Light' : 'Dark'}</span>
-          </button>
-
-          <div className="market-status">
-            <div className="market-meta num">
-              <span>
-                {health ? `${health.universe_size} symbols` : 'NSE Universe'}
-              </span>
-              {health?.latest_date && (
-                <>
-                  <span className="meta-divider" aria-hidden="true">
-                    ·
-                  </span>
-                  <span>{formatDateShort(health.latest_date)}</span>
-                </>
-              )}
-            </div>
+          <div className="header-right-desktop">
+            <button
+              type="button"
+              className="search-trigger"
+              onClick={() => setSearchOpen(true)}
+              aria-label="Search NSE symbols and indices"
+              title="Search Nifty 500 stocks and indices (shortcut: /)"
+            >
+              <Search size={15} aria-hidden="true" />
+              <span className="search-trigger-label">Search NSE 500</span>
+              <kbd className="kbd-hint">/</kbd>
+            </button>
 
             <button
               type="button"
               className="btn-subtle"
-              onClick={() => void handleSyncBhavcopy()}
-              disabled={syncingBhavcopy}
-              aria-label="Sync Bhavcopy"
-              title="Refresh daily end-of-day prices from NSE Bhavcopy"
+              onClick={handleToggleTheme}
+              aria-label={nextThemeLabel}
+              title={nextThemeLabel}
             >
-              {syncingBhavcopy ? (
-                <RefreshCw size={14} aria-hidden="true" />
+              {resolvedTheme === 'dark' ? (
+                <Sun size={15} aria-hidden="true" />
               ) : (
-                <Database size={14} aria-hidden="true" />
+                <Moon size={15} aria-hidden="true" />
               )}
-              <span className="sync-label">{syncingBhavcopy ? 'Syncing' : 'Sync Bhavcopy'}</span>
+              <span className="theme-label">{resolvedTheme === 'dark' ? 'Light' : 'Dark'}</span>
             </button>
+
+            <div className="market-status">
+              <div className="market-meta num">
+                <span>
+                  {health ? `${health.universe_size} symbols` : 'NSE Universe'}
+                </span>
+                {health?.latest_date && (
+                  <>
+                    <span className="meta-divider" aria-hidden="true">
+                      ·
+                    </span>
+                    <span>{formatDateShort(health.latest_date)}</span>
+                  </>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="btn-subtle"
+                onClick={() => void handleSyncBhavcopy()}
+                disabled={syncingBhavcopy}
+                aria-label="Sync Bhavcopy"
+                title="Refresh daily end-of-day prices from NSE Bhavcopy"
+              >
+                {syncingBhavcopy ? (
+                  <RefreshCw size={14} aria-hidden="true" />
+                ) : (
+                  <Database size={14} aria-hidden="true" />
+                )}
+                <span className="sync-label">{syncingBhavcopy ? 'Syncing' : 'Sync Bhavcopy'}</span>
+              </button>
+            </div>
+
+            <AccountMenu
+              snapshotCount={snapshots.length}
+              watchlistCount={watchlist.length}
+              layoutCount={layouts.length}
+            />
           </div>
 
-          <AccountMenu
-            snapshotCount={snapshots.length}
+          <MobileHeaderMenu
+            resolvedTheme={resolvedTheme}
+            nextThemeLabel={nextThemeLabel}
+            health={health}
+            syncingBhavcopy={syncingBhavcopy}
             watchlistCount={watchlist.length}
             layoutCount={layouts.length}
+            onOpenSearch={() => setSearchOpen(true)}
+            onToggleTheme={handleToggleTheme}
+            onSyncBhavcopy={() => void handleSyncBhavcopy()}
           />
         </div>
       </header>
@@ -1441,7 +1476,7 @@ export function App() {
                   error={similarError}
                   theme={resolvedTheme}
                   onRefresh={() => setSimilarRefreshNonce((n) => n + 1)}
-                  onSelectSymbol={(nextSymbol) => navigate({ symbol: nextSymbol }, 'push')}
+                  onSelectSymbol={handleSelectSimilarSymbol}
                   onFeedback={handleSimilarFeedback}
                   pendingFeedbackKey={pendingFeedbackKey}
                 />
