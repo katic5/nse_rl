@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
+  CandlestickChart,
+  Compass,
   Database,
   Moon,
   RefreshCw,
   RotateCcw,
   Search,
+  Send,
   Sun,
   ThumbsDown,
   ThumbsUp,
@@ -47,6 +50,7 @@ import {
   TradingViewChart,
   type TradingViewChartHandle,
 } from './components/TradingViewChart';
+import { ChartCanvasActions } from './components/ChartCanvasActions';
 import { SimilarSetupsPanel } from './components/SimilarSetupsPanel';
 import { SymbolSearchDialog } from './components/SymbolSearchDialog';
 import { IndicatorsPopover } from './components/IndicatorsPopover';
@@ -66,6 +70,7 @@ import {
   type ActiveTab,
   type AppRouteState,
 } from './lib/historyRoute';
+import { shareChartSetup } from './lib/shareChart';
 
 interface ToastMessage {
   id: number;
@@ -952,6 +957,46 @@ export function App() {
     });
   }, [chartData, mainSymbol, timeframe, handleToggleWatchlist]);
 
+  const handleShareChart = useCallback(
+    async (target: {
+      symbol: string;
+      timeframe: Timeframe;
+      lastClose?: number | null;
+      changePct?: number | null;
+    }) => {
+      try {
+        const outcome = await shareChartSetup(target);
+        if (outcome === 'copied') {
+          pushToast(`Copied ${target.symbol} chart link`, 'success');
+        }
+      } catch {
+        pushToast(`Could not share ${target.symbol} link`, 'error');
+      }
+    },
+    [pushToast],
+  );
+
+  const handleMainShare = useCallback(() => {
+    void handleShareChart({
+      symbol: mainSymbol,
+      timeframe,
+      lastClose: mainStats?.last_close,
+      changePct: mainStats?.change_pct,
+    });
+  }, [handleShareChart, mainSymbol, timeframe, mainStats?.last_close, mainStats?.change_pct]);
+
+  const handleForYouShare = useCallback(
+    (item: ForYouItem) => {
+      void handleShareChart({
+        symbol: item.symbol,
+        timeframe: item.timeframe,
+        lastClose: item.last_close,
+        changePct: item.change_pct,
+      });
+    },
+    [handleShareChart],
+  );
+
   const showOnboarding = !guideDismissed && snapshots.length === 0;
   const nextThemeLabel = resolvedTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
   const feedTotalEligible = forYouData?.total_eligible ?? forYouData?.items.length ?? 0;
@@ -976,7 +1021,7 @@ export function App() {
             <BrandLogo />
           </button>
 
-          <nav aria-label="Workspace">
+          <nav className="workspace-nav" aria-label="Workspace">
             <div
               className="workspace-tabs"
               role="tablist"
@@ -995,7 +1040,10 @@ export function App() {
                 tabIndex={activeTab === 'chart' ? 0 : -1}
                 onClick={() => navigate({ tab: 'chart' }, 'push')}
               >
-                Chart
+                <span className="workspace-tab-icon" aria-hidden="true">
+                  <CandlestickChart size={21} />
+                </span>
+                <span className="workspace-tab-label">Chart</span>
               </button>
 
               <button
@@ -1010,7 +1058,10 @@ export function App() {
                 tabIndex={activeTab === 'for-you' ? 0 : -1}
                 onClick={() => navigate({ tab: 'for-you' }, 'push')}
               >
-                Feed
+                <span className="workspace-tab-icon" aria-hidden="true">
+                  <Compass size={21} />
+                </span>
+                <span className="workspace-tab-label">Feed</span>
               </button>
 
               <button
@@ -1025,7 +1076,13 @@ export function App() {
                 tabIndex={activeTab === 'watchlist' ? 0 : -1}
                 onClick={() => navigate({ tab: 'watchlist' }, 'push')}
               >
-                <span>Watchlist</span>
+                <span className="workspace-tab-icon" aria-hidden="true">
+                  <Bookmark size={21} fill={activeTab === 'watchlist' ? 'currentColor' : 'none'} />
+                  {watchlist.length > 0 && (
+                    <span className="tab-count-mobile num">{watchlist.length}</span>
+                  )}
+                </span>
+                <span className="workspace-tab-label">Watchlist</span>
                 {watchlist.length > 0 && (
                   <span className="tab-count num" aria-hidden="true">
                     {watchlist.length}
@@ -1267,6 +1324,17 @@ export function App() {
                         <ThumbsDown size={15} aria-hidden="true" />
                         <span>{mainDisliked ? 'Disliked' : 'Dislike'}</span>
                       </button>
+
+                      <button
+                        type="button"
+                        className="btn-subtle chart-share-btn"
+                        aria-label={`Share ${mainSymbol} chart`}
+                        title={`Share ${mainSymbol} chart link`}
+                        disabled={!chartData}
+                        onClick={handleMainShare}
+                      >
+                        <Send size={15} aria-hidden="true" />
+                      </button>
                     </div>
                   </div>
 
@@ -1417,54 +1485,23 @@ export function App() {
                   indicators={chartData?.indicators ?? []}
                   theme={resolvedTheme}
                   loading={chartLoading}
-                />
-
-                {/* Compact Mobile Action Row directly below the candlestick chart */}
-                <div className="chart-mobile-actions" aria-label="Chart actions">
-                  <button
-                    type="button"
-                    className="feedback-btn dislike"
-                    aria-pressed={mainDisliked}
-                    disabled={mainFeedbackBusy || !chartData}
-                    onClick={() => handleMainFeedback('dislike')}
-                    title="Save this chart pattern as a setup to avoid"
-                  >
-                    <ThumbsDown size={15} aria-hidden="true" />
-                    <span>{mainDisliked ? 'Disliked' : 'Dislike'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    className="feedback-btn like"
-                    aria-pressed={mainLiked}
-                    disabled={mainFeedbackBusy || !chartData}
-                    onClick={() => handleMainFeedback('like')}
-                    title="Save this chart pattern as a setup you like"
-                  >
-                    <ThumbsUp size={15} aria-hidden="true" />
-                    <span>{mainLiked ? 'Liked' : 'Like'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    className="watchlist-btn chart-mobile-watchlist-btn"
-                    aria-pressed={mainWatchlisted}
-                    aria-label={`Watchlist ${mainSymbol}`}
-                    disabled={mainWatchlistBusy || !chartData}
-                    onClick={handleMainWatchlistToggle}
-                    title={
-                      mainWatchlisted
-                        ? `Remove ${mainSymbol} from Watchlist`
-                        : `Add ${mainSymbol} to Watchlist`
-                    }
-                  >
-                    <Bookmark
-                      size={19}
-                      aria-hidden="true"
-                      fill={mainWatchlisted ? 'currentColor' : 'none'}
+                  overlayActions={
+                    <ChartCanvasActions
+                      className="chart-stage-mobile-actions"
+                      symbol={mainSymbol}
+                      liked={mainLiked}
+                      disliked={mainDisliked}
+                      watchlisted={mainWatchlisted}
+                      feedbackBusy={mainFeedbackBusy}
+                      watchlistBusy={mainWatchlistBusy}
+                      disabled={!chartData}
+                      onLike={() => handleMainFeedback('like')}
+                      onDislike={() => handleMainFeedback('dislike')}
+                      onToggleWatchlist={handleMainWatchlistToggle}
+                      onShare={handleMainShare}
                     />
-                  </button>
-                </div>
+                  }
+                />
               </section>
 
               {/* Right Rail: Similar Setups */}
@@ -1513,6 +1550,7 @@ export function App() {
             watchlistedSymbols={watchlistedSymbols}
             pendingWatchlistSymbol={pendingWatchlistSymbol}
             onToggleWatchlist={handleToggleWatchlist}
+            onShare={handleForYouShare}
           />
         </div>
 

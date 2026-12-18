@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   BaselineSeries,
   CandlestickSeries,
@@ -36,6 +36,7 @@ export interface FeedTradingViewChartProps {
   theme: ResolvedTheme;
   onOpenChart?: () => void;
   onDoubleTapLike?: () => void;
+  overlayActions?: ReactNode;
 }
 
 const FEED_TV_PALETTE = {
@@ -312,7 +313,7 @@ function frameLatestWindow(chart: IChartApi, totalBars: number, isMobile: boolea
   const targetBars = isMobile ? MOBILE_DEFAULT_VISIBLE_BARS : DESKTOP_DEFAULT_VISIBLE_BARS;
   const visibleCount = Math.min(targetBars, totalBars);
   const from = Math.max(0, totalBars - visibleCount) - 0.5;
-  const to = totalBars + (isMobile ? 3 : 1.2);
+  const to = totalBars + (isMobile ? 10.5 : 1.2);
   chart.timeScale().setVisibleLogicalRange({ from, to });
 }
 
@@ -329,7 +330,9 @@ export function FeedTradingViewChart({
   theme,
   onOpenChart,
   onDoubleTapLike,
+  overlayActions,
 }: FeedTradingViewChartProps) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const onDoubleTapLikeRef = useRef(onDoubleTapLike);
@@ -429,7 +432,7 @@ export function FeedTradingViewChart({
         borderColor: palette.border,
         timeVisible: timeframe === '1H',
         secondsVisible: false,
-        rightOffset: isMobileVariant ? 4 : 2,
+        rightOffset: isMobileVariant ? 11 : 2,
         barSpacing: isMobileVariant ? 7.2 : 6,
         minBarSpacing: 0.5,
         fixLeftEdge: false,
@@ -474,6 +477,28 @@ export function FeedTradingViewChart({
       0,
     );
 
+    let disposed = false;
+    let scaleMeasureRaf: number | null = null;
+    const syncRightScaleWidth = () => {
+      if (disposed || !isMobileVariant) return;
+      const stage = stageRef.current;
+      if (!stage) return;
+      const scaleWidth = Math.ceil(chart.priceScale('right', 0).width());
+      if (Number.isFinite(scaleWidth) && scaleWidth > 0) {
+        stage.style.setProperty('--chart-right-scale-width', `${scaleWidth}px`);
+      }
+    };
+    const scheduleRightScaleSync = () => {
+      if (disposed || !isMobileVariant) return;
+      if (scaleMeasureRaf !== null) {
+        cancelAnimationFrame(scaleMeasureRaf);
+      }
+      scaleMeasureRaf = requestAnimationFrame(() => {
+        scaleMeasureRaf = null;
+        syncRightScaleWidth();
+      });
+    };
+
     const setCandleSeriesData = (bars: CandleBar[]) => {
       const tvCandles: CandlestickData<Time>[] = bars.map((bar) => ({
         time: toChartTime(bar.time),
@@ -483,6 +508,7 @@ export function FeedTradingViewChart({
         close: bar.close,
       }));
       candleSeries.setData(tvCandles);
+      syncRightScaleWidth();
     };
     setCandleSeriesData(activeBars);
 
@@ -785,8 +811,15 @@ export function FeedTradingViewChart({
       if (pRange && pRange.to > pRange.from) {
         host.dataset.priceSpan = (pRange.to - pRange.from).toFixed(2);
       }
+      syncRightScaleWidth();
     };
     updateRangeAttrs();
+    scheduleRightScaleSync();
+    if (isMobileVariant && typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!disposed) scheduleRightScaleSync();
+      });
+    }
     chart.timeScale().subscribeVisibleLogicalRangeChange(updateRangeAttrs);
 
     const isInsidePlotArea = (clientX: number, clientY: number): boolean => {
@@ -992,6 +1025,7 @@ export function FeedTradingViewChart({
             frameLatestWindow(chart, currentBarCount, true);
           }
           updateRangeAttrs();
+          scheduleRightScaleSync();
         })
         .catch(() => {
           // keep initial 65-bar chart seamlessly on transient error
@@ -1009,10 +1043,17 @@ export function FeedTradingViewChart({
         frameLatestWindow(chart, currentBarCount, true);
         updateRangeAttrs();
       }
+      syncRightScaleWidth();
+      scheduleRightScaleSync();
     });
     observer.observe(host);
 
     return () => {
+      disposed = true;
+      if (scaleMeasureRaf !== null) {
+        cancelAnimationFrame(scaleMeasureRaf);
+        scaleMeasureRaf = null;
+      }
       historyController.abort();
       if (isMobileVariant) {
         host.removeEventListener('pointerdown', onPointerDown);
@@ -1049,7 +1090,7 @@ export function FeedTradingViewChart({
   const sectorTag = (assetType === 'index' ? 'INDICES' : sector || 'NSE').toUpperCase();
 
   return (
-    <div className="mobile-tv-stage" data-theme={theme}>
+    <div ref={stageRef} className="mobile-tv-stage" data-theme={theme}>
       <div className="mobile-tv-corner" aria-label={`${symbol} ${timeframe} market readout`}>
         <div className="mobile-tv-symbol-line">
           <span>
@@ -1084,6 +1125,8 @@ export function FeedTradingViewChart({
         data-pane-count={expectedPaneCount}
         aria-label={`${symbol} ${timeframe} interactive candlestick chart`}
       />
+
+      {overlayActions}
 
       {likePulseVisible && (
         <div className="mobile-tv-like-pulse" aria-hidden="true">

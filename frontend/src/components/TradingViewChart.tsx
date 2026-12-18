@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useMemo, useRef, type Ref } from 'react';
+import { useEffect, useImperativeHandle, useMemo, useRef, type ReactNode, type Ref } from 'react';
 import {
   CandlestickSeries,
   ColorType,
@@ -32,6 +32,7 @@ interface TradingViewChartProps {
   indicators: IndicatorSeries[];
   theme: ResolvedTheme;
   loading?: boolean;
+  overlayActions?: ReactNode;
 }
 
 const CHART_PALETTE = {
@@ -109,15 +110,15 @@ function sortAndDedupeCandles(bars: CandleBar[]): CandleBar[] {
     .map(([, bar]) => bar);
 }
 
-const MOBILE_CHART_BREAKPOINT_PX = 640;
+const MOBILE_CHART_BREAKPOINT_PX = 768;
 const MOBILE_DEFAULT_VISIBLE_BARS = 42;
 
 function applyDefaultTimeRange(chart: IChartApi, hostWidth: number, totalBars: number): void {
   if (totalBars === 0) return;
-  if (hostWidth <= MOBILE_CHART_BREAKPOINT_PX && totalBars > MOBILE_DEFAULT_VISIBLE_BARS) {
+  if (hostWidth <= MOBILE_CHART_BREAKPOINT_PX) {
     chart.timeScale().setVisibleLogicalRange({
-      from: totalBars - MOBILE_DEFAULT_VISIBLE_BARS - 0.5,
-      to: totalBars + 3,
+      from: totalBars > MOBILE_DEFAULT_VISIBLE_BARS ? totalBars - MOBILE_DEFAULT_VISIBLE_BARS - 0.5 : -0.5,
+      to: totalBars + 10.5,
     });
   } else {
     chart.timeScale().fitContent();
@@ -132,7 +133,9 @@ export function TradingViewChart({
   indicators,
   theme,
   loading = false,
+  overlayActions,
 }: TradingViewChartProps) {
+  const stageRef = useRef<HTMLElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const palette = CHART_PALETTE[theme];
@@ -242,7 +245,12 @@ export function TradingViewChart({
     const host = containerRef.current;
     if (!host) return;
 
-    const initialWidth = Math.floor(host.clientWidth) || 720;
+    const wasInitiallyHidden = Math.floor(host.clientWidth) === 0;
+    const initialWidth =
+      Math.floor(host.clientWidth) ||
+      (typeof window !== 'undefined' && window.innerWidth <= MOBILE_CHART_BREAKPOINT_PX
+        ? Math.floor(window.innerWidth)
+        : 900);
     const initialHeight = Math.floor(host.clientHeight) || (lowerPaneCount === 0 ? 440 : 480);
 
     const chart = createChart(host, {
@@ -286,7 +294,7 @@ export function TradingViewChart({
         borderColor: palette.border,
         timeVisible: timeframe === '1H',
         secondsVisible: false,
-        rightOffset: initialWidth <= MOBILE_CHART_BREAKPOINT_PX ? 4 : 12,
+        rightOffset: initialWidth <= MOBILE_CHART_BREAKPOINT_PX ? 11 : 12,
         barSpacing: timeframe === '1W' ? 10 : 8,
         minBarSpacing: 0.5,
         fixLeftEdge: false,
@@ -337,6 +345,29 @@ export function TradingViewChart({
       close: bar.close,
     }));
     candleSeries.setData(tvCandles);
+
+    let disposed = false;
+    let scaleMeasureRaf: number | null = null;
+    const syncRightScaleWidth = () => {
+      if (disposed || sortedCandles.length === 0) return;
+      const stage = stageRef.current;
+      if (!stage) return;
+      const scaleWidth = Math.ceil(chart.priceScale('right', 0).width());
+      if (Number.isFinite(scaleWidth) && scaleWidth > 0) {
+        stage.style.setProperty('--chart-right-scale-width', `${scaleWidth}px`);
+      }
+    };
+    const scheduleRightScaleSync = () => {
+      if (disposed) return;
+      if (scaleMeasureRaf !== null) {
+        cancelAnimationFrame(scaleMeasureRaf);
+      }
+      scaleMeasureRaf = requestAnimationFrame(() => {
+        scaleMeasureRaf = null;
+        syncRightScaleWidth();
+      });
+    };
+    syncRightScaleWidth();
 
     // 2. Main Overlay Indicators (SMA, EMA, Bollinger Bands) on Pane 0
     const mainOverlays = indicators.filter((ind) => ind.pane === 'main');
@@ -600,8 +631,15 @@ export function TradingViewChart({
         host.dataset.rangeFrom = range.from.toFixed(2);
         host.dataset.rangeTo = range.to.toFixed(2);
       }
+      syncRightScaleWidth();
     };
     updateRangeAttrs();
+    scheduleRightScaleSync();
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!disposed) scheduleRightScaleSync();
+      });
+    }
     chart.timeScale().subscribeVisibleLogicalRangeChange(updateRangeAttrs);
 
     // 5. True 2D vertical drag on main candlestick canvas (Pane 0) alongside native horizontal drag
@@ -717,18 +755,37 @@ export function TradingViewChart({
     host.addEventListener('pointerdown', onHostPointerDown);
     host.addEventListener('dblclick', onHostDoubleClick);
 
+    let needsInitialVisibleFrame = wasInitiallyHidden;
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
       const nextWidth = Math.floor(entry.contentRect.width);
       const nextHeight = Math.floor(entry.contentRect.height);
       if (nextWidth > 0 && nextHeight > 0) {
-        chart.applyOptions({ width: nextWidth, height: nextHeight });
+        chart.applyOptions({
+          width: nextWidth,
+          height: nextHeight,
+          timeScale: {
+            rightOffset: nextWidth <= MOBILE_CHART_BREAKPOINT_PX ? 11 : 12,
+          },
+        });
+        if (needsInitialVisibleFrame) {
+          needsInitialVisibleFrame = false;
+          applyDefaultTimeRange(chart, nextWidth, candleCountRef.current);
+          updateRangeAttrs();
+        }
+        syncRightScaleWidth();
+        scheduleRightScaleSync();
       }
     });
     observer.observe(host);
 
     return () => {
+      disposed = true;
+      if (scaleMeasureRaf !== null) {
+        cancelAnimationFrame(scaleMeasureRaf);
+        scaleMeasureRaf = null;
+      }
       endDrag();
       host.removeEventListener('pointerdown', onHostPointerDown);
       host.removeEventListener('dblclick', onHostDoubleClick);
@@ -740,7 +797,7 @@ export function TradingViewChart({
   }, [sortedCandles, indicators, timeframe, lowerPaneCount, candleMap, palette]);
 
   return (
-    <figure className="chart-stage">
+    <figure ref={stageRef} className="chart-stage">
       <figcaption className="visually-hidden">
         Interactive TradingView candlestick chart for {symbol} on the {timeframe} timeframe.
         {latestClose !== null ? ` Latest close ${formatPrice(latestClose)}.` : ''}
@@ -751,6 +808,8 @@ export function TradingViewChart({
         className="tv-chart-host"
         data-lower-panes={lowerPaneCount}
       />
+
+      {overlayActions}
 
       {loading && (
         <div className="chart-loading-overlay" role="progressbar" aria-label="Loading chart data">

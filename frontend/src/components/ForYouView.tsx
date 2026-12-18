@@ -5,6 +5,7 @@ import {
   ChevronsUp,
   Compass,
   RefreshCw,
+  Send,
   ThumbsDown,
   ThumbsUp,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import type {
 } from '../types/api';
 import type { ResolvedTheme } from '../lib/theme';
 import { format52wProximity, formatPct, formatPrice, formatScore } from '../lib/format';
+import { ChartCanvasActions } from './ChartCanvasActions';
 import { DesktopFeedChartSlot, FeedTradingViewChart } from './FeedTradingViewChart';
 import { IndicatorsPopover } from './IndicatorsPopover';
 
@@ -48,6 +50,7 @@ interface ForYouViewProps {
   watchlistedSymbols: ReadonlySet<string>;
   pendingWatchlistSymbol: string | null;
   onToggleWatchlist: (item: WatchlistAddRequest) => void;
+  onShare: (item: ForYouItem) => void;
 }
 
 const STAGE_LABEL: Record<string, string> = {
@@ -110,6 +113,7 @@ export function ForYouView({
   watchlistedSymbols,
   pendingWatchlistSymbol,
   onToggleWatchlist,
+  onShare,
 }: ForYouViewProps) {
   const isMobile = useIsMobileFeed();
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
@@ -602,14 +606,6 @@ export function ForYouView({
                 <div className="mobile-tv-stage is-placeholder" data-theme={theme}>
                   <div className="skeleton-chart" style={{ flex: 1, borderRadius: 0 }} />
                 </div>
-                <div className="feed-mobile-actions">
-                  <div className="skeleton-bar" style={{ blockSize: '48px', borderRadius: '14px' }} />
-                  <div className="skeleton-bar" style={{ blockSize: '48px', borderRadius: '14px' }} />
-                  <div
-                    className="skeleton-bar"
-                    style={{ blockSize: '48px', inlineSize: '54px', borderRadius: '14px' }}
-                  />
-                </div>
               </div>
             </div>
           </div>
@@ -662,6 +658,26 @@ export function ForYouView({
                         theme={theme}
                         onOpenChart={() => onOpenAndFindSimilar(item)}
                         onDoubleTapLike={() => handleMobileFeedback(item, 'like', idx)}
+                        overlayActions={
+                          <ChartCanvasActions
+                            symbol={item.symbol}
+                            liked={liked}
+                            disliked={disliked}
+                            watchlisted={watchlisted}
+                            feedbackBusy={busy}
+                            watchlistBusy={watchlistBusy}
+                            onLike={() => handleMobileFeedback(item, 'like', idx)}
+                            onDislike={() => handleMobileFeedback(item, 'dislike', idx)}
+                            onToggleWatchlist={() => {
+                              cancelSwipeHintRef.current?.();
+                              onToggleWatchlist(toWatchlistPayload(item));
+                            }}
+                            onShare={() => {
+                              cancelSwipeHintRef.current?.();
+                              onShare(item);
+                            }}
+                          />
+                        }
                       />
                     ) : (
                       <div className="mobile-tv-stage is-placeholder" data-theme={theme}>
@@ -678,55 +694,6 @@ export function ForYouView({
                         </div>
                       </div>
                     )}
-
-                    <div className="feed-mobile-actions">
-                      <button
-                        type="button"
-                        className="feedback-btn dislike feed-mobile-action-btn"
-                        aria-pressed={disliked}
-                        aria-label={`Dislike ${item.symbol}`}
-                        disabled={busy}
-                        onClick={() => handleMobileFeedback(item, 'dislike', idx)}
-                      >
-                        <ThumbsDown size={17} aria-hidden="true" />
-                        <span>{disliked ? 'Disliked' : 'Dislike'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="feedback-btn like feed-mobile-action-btn"
-                        aria-pressed={liked}
-                        aria-label={`Like ${item.symbol}`}
-                        disabled={busy}
-                        onClick={() => handleMobileFeedback(item, 'like', idx)}
-                      >
-                        <ThumbsUp size={17} aria-hidden="true" />
-                        <span>{liked ? 'Liked' : 'Like'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="watchlist-btn feed-mobile-watchlist-btn"
-                        aria-pressed={watchlisted}
-                        aria-label={`Watchlist ${item.symbol}`}
-                        title={
-                          watchlisted
-                            ? `Remove ${item.symbol} from Watchlist`
-                            : `Add ${item.symbol} to Watchlist`
-                        }
-                        disabled={watchlistBusy}
-                        onClick={() => {
-                          cancelSwipeHintRef.current?.();
-                          onToggleWatchlist(toWatchlistPayload(item));
-                        }}
-                      >
-                        <Bookmark
-                          size={20}
-                          aria-hidden="true"
-                          fill={watchlisted ? 'currentColor' : 'none'}
-                        />
-                      </button>
-                    </div>
                   </section>
                 );
               })}
@@ -1117,6 +1084,15 @@ export function ForYouView({
                         aria-hidden="true"
                         fill={watchlisted ? 'currentColor' : 'none'}
                       />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-subtle feed-share-btn"
+                      aria-label={`Share ${item.symbol} chart`}
+                      title={`Share ${item.symbol} chart link`}
+                      onClick={() => onShare(item)}
+                    >
+                      <Send size={15} aria-hidden="true" />
                     </button>
                   </div>
                 </div>
