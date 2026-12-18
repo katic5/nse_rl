@@ -53,13 +53,6 @@ interface ForYouViewProps {
   onShare: (item: ForYouItem) => void;
 }
 
-const STAGE_LABEL: Record<string, string> = {
-  cold_start: 'Cold start exploration',
-  warming_up: 'Warming up taste model',
-  personalized: 'Personalized model active',
-  multi_modal: 'Multi-modal taste clusters active',
-};
-
 const SWIPE_HINT_START_DELAY_MS = 1000;
 const SWIPE_HINT_SCROLL_ARM_MS = 180;
 
@@ -116,8 +109,6 @@ export function ForYouView({
   onShare,
 }: ForYouViewProps) {
   const isMobile = useIsMobileFeed();
-  const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
-  const [showAllFactors, setShowAllFactors] = useState(false);
 
   // Mobile vertical snap feed state
   const [activeSlideIndex, setActiveSlideIndex] = useState(0);
@@ -133,37 +124,11 @@ export function ForYouView({
   const playedSwipeHintForVisitRef = useRef<boolean>(false);
   const cancelSwipeHintRef = useRef<(() => void) | null>(null);
 
-  const profile = data?.taste_profile ?? null;
-  const totalFeedback = (profile?.total_likes ?? 0) + (profile?.total_dislikes ?? 0);
-
-  const sortedBeliefs = useMemo(() => {
-    const raw = profile?.factor_beliefs ?? [];
-    const tier: Record<string, number> = { liked: 0, disliked: 0, exploring: 1, neutral: 2 };
-    return [...raw].sort(
-      (a, b) =>
-        (tier[a.status] ?? 2) - (tier[b.status] ?? 2) ||
-        Math.abs(b.weight) - Math.abs(a.weight) ||
-        a.uncertainty - b.uncertainty,
-    );
-  }, [profile]);
-
-  const visibleBeliefs = useMemo(
-    () => (showAllFactors ? sortedBeliefs : sortedBeliefs.slice(0, 8)),
-    [sortedBeliefs, showAllFactors],
-  );
-
   const loadedItems = useMemo(() => data?.items ?? [], [data]);
   const effectiveTotal = Math.max(totalEligible, loadedItems.length);
 
-  const effectiveClusterId = isMobile ? null : selectedClusterId;
-
-  const visibleItems = useMemo(() => {
-    if (!effectiveClusterId) return loadedItems;
-    return loadedItems.filter((item) => item.cluster_id === effectiveClusterId);
-  }, [loadedItems, effectiveClusterId]);
-
   const safeSlideIdx =
-    visibleItems.length > 0 ? Math.min(activeSlideIndex, visibleItems.length - 1) : 0;
+    loadedItems.length > 0 ? Math.min(activeSlideIndex, loadedItems.length - 1) : 0;
 
   const safeSlideIdxRef = useRef(safeSlideIdx);
   useEffect(() => {
@@ -213,11 +178,11 @@ export function ForYouView({
   useEffect(() => {
     if (!isActive || !isMobile) return;
     if (!hasMore || loadingMore || loading) return;
-    if (visibleItems.length === 0) return;
-    if (safeSlideIdx >= visibleItems.length - 5) {
+    if (loadedItems.length === 0) return;
+    if (safeSlideIdx >= loadedItems.length - 5) {
       onLoadMore();
     }
-  }, [isActive, isMobile, safeSlideIdx, visibleItems.length, hasMore, loadingMore, loading, onLoadMore]);
+  }, [isActive, isMobile, safeSlideIdx, loadedItems.length, hasMore, loadingMore, loading, onLoadMore]);
 
   const clearAutoAdvance = () => {
     if (autoAdvanceTimerRef.current !== null) {
@@ -238,7 +203,7 @@ export function ForYouView({
     };
   }, []);
 
-  const hasNextMobileSlide = visibleItems.length > safeSlideIdx + 1;
+  const hasNextMobileSlide = loadedItems.length > safeSlideIdx + 1;
 
   // Every-visit 2.4s Instagram Reels / YouTube Shorts style upward drag-peek swipe gesture on mobile Feed
   useEffect(() => {
@@ -389,7 +354,7 @@ export function ForYouView({
       return;
     }
 
-    if (idx + 1 >= visibleItems.length - 5 && hasMore && !loadingMore && !loading) {
+    if (idx + 1 >= loadedItems.length - 5 && hasMore && !loadingMore && !loading) {
       onLoadMore();
     }
 
@@ -419,9 +384,9 @@ export function ForYouView({
   };
 
   const findDesktopPinnedItem = (): ForYouItem | null => {
-    if (visibleItems.length === 0) return null;
+    if (loadedItems.length === 0) return null;
     const grid = desktopGridRef.current;
-    if (!grid) return visibleItems[0];
+    if (!grid) return loadedItems[0];
     const cards = Array.from(grid.querySelectorAll<HTMLElement>('.feed-card[data-symbol]'));
     let bestSymbol: string | null = null;
     let bestScore = Infinity;
@@ -435,16 +400,15 @@ export function ForYouView({
       }
     }
     if (bestSymbol) {
-      const match = visibleItems.find((item) => item.symbol === bestSymbol);
+      const match = loadedItems.find((item) => item.symbol === bestSymbol);
       if (match) return match;
     }
-    return visibleItems[0];
+    return loadedItems[0];
   };
 
   const handleTimeframeChange = (nextTf: Timeframe) => {
     if (nextTf === timeframe) return;
-    const pinnedItem = isMobile ? (visibleItems[safeSlideIdx] ?? null) : findDesktopPinnedItem();
-    setSelectedClusterId(null);
+    const pinnedItem = isMobile ? (loadedItems[safeSlideIdx] ?? null) : findDesktopPinnedItem();
     if (isMobile) {
       resetMobileScroll();
     } else if (window.scrollY > 420) {
@@ -473,71 +437,14 @@ export function ForYouView({
       savedMobileScrollTopRef.current = scroller.scrollTop;
       const nextIdx = Math.max(
         0,
-        Math.min(visibleItems.length - 1, Math.round(scroller.scrollTop / slideHeight)),
+        Math.min(loadedItems.length - 1, Math.round(scroller.scrollTop / slideHeight)),
       );
       setActiveSlideIndex(nextIdx);
-      if (nextIdx >= visibleItems.length - 5 && hasMore && !loadingMore && !loading) {
+      if (nextIdx >= loadedItems.length - 5 && hasMore && !loadingMore && !loading) {
         onLoadMore();
       }
     });
   };
-
-  const renderFactorBars = () => (
-    <div className="factor-list">
-      {visibleBeliefs.map((fb) => {
-        const clamped = Math.max(-1, Math.min(1, fb.weight));
-        const magnitudePct = Math.abs(clamped) * 50;
-        const leftPct = clamped >= 0 ? 50 : 50 - magnitudePct;
-        const barColor =
-          fb.status === 'exploring'
-            ? 'var(--accent-warm)'
-            : clamped >= 0
-              ? 'var(--bull)'
-              : 'var(--bear)';
-
-        const statusText =
-          fb.status === 'exploring'
-            ? 'Exploring'
-            : fb.status === 'liked'
-              ? 'Liked'
-              : fb.status === 'disliked'
-                ? 'Disliked'
-                : 'Neutral';
-
-        const statusClass =
-          fb.status === 'exploring'
-            ? 'text-warm'
-            : fb.status === 'liked'
-              ? 'text-bull'
-              : fb.status === 'disliked'
-                ? 'text-bear'
-                : 'text-muted';
-
-        return (
-          <div key={fb.factor} className="factor-item">
-            <div className="factor-label-row">
-              <span className="factor-name">{fb.label}</span>
-              <span className={statusClass} style={{ fontSize: 'var(--text-sm)' }}>
-                {statusText}
-              </span>
-            </div>
-            <div className="factor-track" aria-hidden="true">
-              <span className="factor-center-tick" />
-              <span
-                className="factor-bar"
-                style={{
-                  insetInlineStart: `${leftPct}%`,
-                  inlineSize: `${Math.max(4, magnitudePct)}%`,
-                  backgroundColor: barColor,
-                  opacity: fb.status === 'neutral' ? 0.45 : 0.9,
-                }}
-              />
-            </div>
-          </div>
-        );
-      })}
-    </div>
-  );
 
   // -------------------------------------------------------------------------
   // Mobile View (<= 768px): Full-Bleed TradingView Vertical Snap Feed
@@ -588,7 +495,7 @@ export function ForYouView({
             />
 
             <span className="feed-mobile-counter num" aria-live="polite">
-              {visibleItems.length > 0 ? `${safeSlideIdx + 1} / ${displayTotal}` : `0 / ${displayTotal}`}
+              {loadedItems.length > 0 ? `${safeSlideIdx + 1} / ${displayTotal}` : `0 / ${displayTotal}`}
             </span>
           </div>
         </div>
@@ -614,7 +521,7 @@ export function ForYouView({
               </div>
             </div>
           </div>
-        ) : visibleItems.length === 0 ? (
+        ) : loadedItems.length === 0 ? (
           <div className="feed-mobile-empty">
             <h2 className="section-heading">No setups available</h2>
             <p>Refresh to browse ranked Nifty 500 setups.</p>
@@ -630,7 +537,7 @@ export function ForYouView({
             aria-label="Ranked setups feed"
           >
             <div ref={nudgeTargetRef} className="feed-snap-inner">
-              {visibleItems.map((item, idx) => {
+              {loadedItems.map((item, idx) => {
                 const liked = item.current_feedback?.action === 'like';
                 const disliked = item.current_feedback?.action === 'dislike';
                 const busy = pendingFeedbackKey === `${item.symbol}:${item.timeframe}`;
@@ -777,94 +684,10 @@ export function ForYouView({
         </div>
       </div>
 
-      {/* Streamlined Taste Profile Strip */}
-      {profile && (
-        <section className="taste-strip" aria-label="Taste profile">
-          <div className="taste-col">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-              <h2 className="section-heading">Taste profile</h2>
-              <span className="text-accent" style={{ fontSize: 'var(--text-sm)', fontWeight: 500 }}>
-                {STAGE_LABEL[profile.learning_stage] ?? profile.learning_stage}
-              </span>
-            </div>
-
-            <p className="taste-summary">
-              {totalFeedback === 0
-                ? 'Like or dislike a few setups below to teach the engine your eye. Showing diverse Nifty 500 archetypes to get you started.'
-                : profile.summary}
-            </p>
-
-            <div className="taste-counts">
-              <span>
-                <strong className="num text-bull">{profile.total_likes}</strong> liked
-              </span>
-              <span>
-                <strong className="num text-bear">{profile.total_dislikes}</strong> disliked
-              </span>
-              {data && <span className="num">{Math.round(data.compute_ms)}ms scan</span>}
-            </div>
-
-            {profile.clusters.length > 0 && (
-              <div>
-                <p className="popover-group-title">Discovered preference clusters</p>
-                <div className="cluster-filters">
-                  <button
-                    type="button"
-                    className="cluster-filter-btn"
-                    aria-pressed={selectedClusterId === null}
-                    onClick={() => setSelectedClusterId(null)}
-                  >
-                    All styles ({effectiveTotal})
-                  </button>
-                  {profile.clusters.map((cluster) => (
-                    <button
-                      key={cluster.id}
-                      type="button"
-                      className="cluster-filter-btn"
-                      aria-pressed={selectedClusterId === cluster.id}
-                      onClick={() =>
-                        setSelectedClusterId((prev) => (prev === cluster.id ? null : cluster.id))
-                      }
-                    >
-                      <span>{cluster.label}</span>
-                      <span className="num text-muted">({cluster.size})</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="taste-col">
-            <div className="factor-head-row">
-              <h2 className="section-heading">Factor affinities</h2>
-              {sortedBeliefs.length > 8 ? (
-                <button
-                  type="button"
-                  className="factor-toggle-btn num"
-                  aria-expanded={showAllFactors}
-                  onClick={() => setShowAllFactors((prev) => !prev)}
-                >
-                  {showAllFactors ? 'Show fewer' : `Show all ${sortedBeliefs.length} factors`}
-                </button>
-              ) : (
-                <span className="text-muted" style={{ fontSize: 'var(--text-sm)' }}>
-                  Learned weights and active probes
-                </span>
-              )}
-            </div>
-
-            {renderFactorBars()}
-          </div>
-        </section>
-      )}
-
       {data && (
         <div className="feed-status-bar">
           <span className="num">
-            {selectedClusterId
-              ? `Showing ${visibleItems.length} filtered stocks (${loadedItems.length} of ${effectiveTotal} loaded)`
-              : `Showing ${loadedItems.length} of ${effectiveTotal} stocks`}
+            Showing {loadedItems.length} of {effectiveTotal} stocks
           </span>
 
           {dirty && (
@@ -906,20 +729,19 @@ export function ForYouView({
         </div>
       )}
 
-      {!loading && data && visibleItems.length === 0 && (
+      {!loading && data && loadedItems.length === 0 && (
         <div className="empty-state">
-          <h2 className="section-heading">No setups match this filter</h2>
-          <p>Switch to All styles or load more setups to browse available Nifty 500 charts.</p>
+          <h2 className="section-heading">No setups available</h2>
+          <p>Refresh or load more setups to browse available Nifty 500 charts.</p>
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            {selectedClusterId && (
-              <button
-                type="button"
-                className="btn-subtle"
-                onClick={() => setSelectedClusterId(null)}
-              >
-                Show all styles
-              </button>
-            )}
+            <button
+              type="button"
+              className="btn-subtle"
+              onClick={handleRefreshClick}
+              disabled={loading}
+            >
+              Refresh feed
+            </button>
             {hasMore && (
               <button
                 type="button"
@@ -934,9 +756,9 @@ export function ForYouView({
         </div>
       )}
 
-      {visibleItems.length > 0 && (
+      {loadedItems.length > 0 && (
         <div ref={desktopGridRef} className="card-grid feed-grid">
-          {visibleItems.map((item) => {
+          {loadedItems.map((item) => {
             const isUp = item.change_pct >= 0;
             const isExplore = item.recommendation_type === 'explore';
             const isCold = item.recommendation_type === 'cold_start';

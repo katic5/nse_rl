@@ -1805,149 +1805,6 @@
     gap: 10px;
   }
 
-  /* Taste Profile Panel */
-  .taste-strip {
-    display: grid;
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-    gap: var(--space-6);
-    padding: var(--space-5) var(--space-6);
-    background-color: var(--bg-surface);
-    border: 1px solid var(--border-hairline);
-    border-radius: var(--radius-xl);
-    box-shadow: var(--shadow-soft);
-  }
-
-  .taste-col {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .taste-summary {
-    font-size: var(--text-body);
-    color: var(--text-secondary);
-    max-inline-size: 62ch;
-  }
-
-  .taste-counts {
-    display: flex;
-    align-items: baseline;
-    flex-wrap: wrap;
-    gap: 16px;
-    font-size: var(--text-sm);
-    font-variant-numeric: tabular-nums;
-    color: var(--text-muted);
-  }
-
-  .cluster-filters {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .cluster-filter-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-block-size: 32px;
-    padding: 0 12px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-hairline);
-    background-color: var(--bg-subtle);
-    color: var(--text-secondary);
-    font-size: var(--text-sm);
-    line-height: 1.2;
-    font-variant-numeric: tabular-nums;
-    transition: background-color var(--dur-fast) var(--ease-out),
-      border-color var(--dur-fast) var(--ease-out),
-      color var(--dur-fast) var(--ease-out);
-  }
-
-  .cluster-filter-btn:hover {
-    border-color: var(--border-strong);
-    color: var(--text-primary);
-  }
-
-  .cluster-filter-btn[aria-pressed='true'] {
-    background-color: var(--accent-primary-bg);
-    border-color: var(--accent-primary-border);
-    color: var(--accent-primary);
-    font-weight: 600;
-  }
-
-  /* Factor affinity bars */
-  .factor-head-row {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 10px;
-  }
-
-  .factor-toggle-btn {
-    font-size: var(--text-sm);
-    font-weight: 500;
-    color: var(--accent-primary);
-    padding: 2px 4px;
-    border-radius: 5px;
-    white-space: nowrap;
-    transition: background-color var(--dur-fast) var(--ease-out),
-      color var(--dur-fast) var(--ease-out);
-  }
-
-  .factor-toggle-btn:hover {
-    background-color: var(--accent-primary-bg);
-  }
-
-  .factor-list {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px 20px;
-  }
-
-  .factor-item {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-
-  .factor-label-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: var(--text-sm);
-  }
-
-  .factor-name {
-    color: var(--text-secondary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .factor-track {
-    position: relative;
-    block-size: 6px;
-    border-radius: 999px;
-    background-color: var(--bg-subtle);
-    overflow: hidden;
-  }
-
-  .factor-center-tick {
-    position: absolute;
-    inset-block: 0;
-    inset-inline-start: 50%;
-    inline-size: 1px;
-    background-color: var(--border-strong);
-  }
-
-  .factor-bar {
-    position: absolute;
-    inset-block: 0;
-    border-radius: 999px;
-  }
-
   /* Multi-column Chart Grid (Feed & Watchlist) */
   .card-grid {
     display: grid;
@@ -3027,10 +2884,6 @@
       grid-template-columns: minmax(0, 1fr) 332px;
       gap: 12px;
     }
-
-    .taste-strip {
-      grid-template-columns: minmax(0, 1fr);
-    }
   }
 
   @media (max-width: 960px) {
@@ -3354,14 +3207,6 @@
     .card-grid.feed-grid {
       grid-template-columns: minmax(0, 1fr);
     }
-
-    .factor-list {
-      grid-template-columns: minmax(0, 1fr);
-    }
-
-    .taste-strip {
-      padding: var(--space-4);
-    }
   }
 
   @media (max-width: 768px) {
@@ -3531,7 +3376,6 @@
     .mini-chart-frame,
     .preset-row,
     .search-row,
-    .cluster-filter-btn,
     .feed-card,
     .pill-remove,
     .clear-indicators-btn,
@@ -3539,8 +3383,7 @@
     .mobile-menu-trigger,
     .mobile-menu-item,
     [popover].toolbar-popover.mobile-header-popover,
-    .google-btn,
-    .factor-toggle-btn {
+    .google-btn {
       transition: none;
     }
 
