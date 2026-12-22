@@ -44,6 +44,11 @@
     --border-strong-light: rgba(34, 50, 74, 0.18);
     --border-strong-dark: rgba(189, 204, 226, 0.23);
 
+    --logo-chip-bg-light: #ffffff;
+    --logo-chip-bg-dark: #1a202c;
+    --logo-chip-border-light: rgba(34, 50, 74, 0.14);
+    --logo-chip-border-dark: rgba(255, 255, 255, 0.16);
+
     --text-primary-light: #1c2633;
     --text-primary-dark: #e8edf5;
 
@@ -128,6 +133,8 @@
     --bg-backdrop: var(--backdrop-light);
     --border-hairline: var(--border-hairline-light);
     --border-strong: var(--border-strong-light);
+    --logo-chip-bg: var(--logo-chip-bg-light);
+    --logo-chip-border: var(--logo-chip-border-light);
     --text-primary: var(--text-primary-light);
     --text-secondary: var(--text-secondary-light);
     --text-muted: var(--text-muted-light);
@@ -167,6 +174,8 @@
       --bg-backdrop: var(--backdrop-dark);
       --border-hairline: var(--border-hairline-dark);
       --border-strong: var(--border-strong-dark);
+      --logo-chip-bg: var(--logo-chip-bg-dark);
+      --logo-chip-border: var(--logo-chip-border-dark);
       --text-primary: var(--text-primary-dark);
       --text-secondary: var(--text-secondary-dark);
       --text-muted: var(--text-muted-dark);
@@ -206,6 +215,8 @@
       --bg-backdrop: light-dark(var(--backdrop-light), var(--backdrop-dark));
       --border-hairline: light-dark(var(--border-hairline-light), var(--border-hairline-dark));
       --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+      --logo-chip-bg: light-dark(var(--logo-chip-bg-light), var(--logo-chip-bg-dark));
+      --logo-chip-border: light-dark(var(--logo-chip-border-light), var(--logo-chip-border-dark));
       --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
       --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
       --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));

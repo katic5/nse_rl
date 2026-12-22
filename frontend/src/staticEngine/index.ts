@@ -8,6 +8,8 @@ import type {
   ForYouItem,
   ForYouMode,
   ForYouResponse,
+  FinancialStatementsRecord,
+  FinancialsBundleResponse,
   FundamentalRecord,
   FundamentalsBundleResponse,
   HealthResponse,
@@ -30,6 +32,8 @@ import type {
 import { normalizeIndicator } from '../lib/indicators';
 import {
   extractCandleBars,
+  getFinancialsBundle,
+  getFinancialsBySymbol,
   getFundamentalsBundle,
   getFundamentalsBySymbol,
   getMetaBySymbol,
@@ -104,6 +108,10 @@ function buildMetadataOnlyFundamental(meta: StaticUniverseMeta): FundamentalReco
     pe_ratio: null,
     pb_ratio: null,
     roe_pct: null,
+    roce_pct: null,
+    operating_margin_pct: null,
+    book_value: null,
+    sales_cagr_3y_pct: null,
     debt_to_equity: null,
     dividend_yield_pct: null,
     eps_ttm: null,
@@ -484,6 +492,16 @@ export const staticApi = {
     }
 
     throw new Error(`No fundamentals available for '${symbol}'.`);
+  },
+
+  async getAllFinancials(): Promise<FinancialsBundleResponse> {
+    return getFinancialsBundle();
+  },
+
+  async getFinancials(symbol: string): Promise<FinancialStatementsRecord | null> {
+    const canonical = resolveSymbolName(symbol);
+    const bySymbol = await getFinancialsBySymbol();
+    return bySymbol.get(canonical) ?? null;
   },
 
   async refreshBhavcopy(): Promise<RefreshBhavcopyResponse> {

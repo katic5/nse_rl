@@ -2,6 +2,8 @@ import type {
   AssetType,
   CandleBar,
   ChartResponse,
+  FinancialStatementsRecord,
+  FinancialsBundleResponse,
   FundamentalRecord,
   FundamentalsBundleResponse,
   HealthResponse,
@@ -221,6 +223,9 @@ let metaBySymbolCache: Map<string, StaticUniverseMeta> | null = null;
 let fundamentalsPromise: Promise<FundamentalsBundleResponse> | null = null;
 let fundamentalsBundleCache: FundamentalsBundleResponse | null = null;
 let fundamentalsBySymbolCache: Map<string, FundamentalRecord> | null = null;
+let financialsPromise: Promise<FinancialsBundleResponse> | null = null;
+let financialsBundleCache: FinancialsBundleResponse | null = null;
+let financialsBySymbolCache: Map<string, FinancialStatementsRecord> | null = null;
 const tfPromises = new Map<Timeframe, Promise<LoadedTimeframeBundle>>();
 
 type PriorityRequestInit = RequestInit & { priority?: FetchPriority };
@@ -563,6 +568,62 @@ export async function getFundamentalsBySymbol(): Promise<Map<string, Fundamental
     await loadFundamentals();
   }
   return fundamentalsBySymbolCache ?? new Map();
+}
+
+export async function loadFinancials(
+  options?: StaticFetchOptions,
+): Promise<FinancialsBundleResponse> {
+  if (!financialsPromise) {
+    const promise = fetchWithPriority(
+      `${staticDataBaseUrl()}/financials.json`,
+      options?.priority ?? 'auto',
+    ).then(async (res) => {
+      if (!res.ok) {
+        throw new Error(`Failed to load static financial statements (${res.status})`);
+      }
+      const data = (await res.json()) as FinancialsBundleResponse;
+      if (!data || typeof data !== 'object' || !data.items || typeof data.items !== 'object') {
+        throw new Error('Invalid static financial statements payload');
+      }
+      const map = new Map<string, FinancialStatementsRecord>();
+      for (const [key, record] of Object.entries(data.items)) {
+        if (!record) continue;
+        map.set(key, record);
+        const canonical = resolveSymbolName(record.symbol || key);
+        if (!map.has(canonical)) {
+          map.set(canonical, record);
+        }
+      }
+      financialsBundleCache = data;
+      financialsBySymbolCache = map;
+      return data;
+    });
+    financialsPromise = promise;
+    promise.catch(() => {
+      if (financialsPromise === promise) {
+        financialsPromise = null;
+      }
+    });
+  }
+  return financialsPromise;
+}
+
+export function prefetchFinancials(): Promise<FinancialsBundleResponse | null> {
+  return loadFinancials({ priority: 'low' }).catch(() => null);
+}
+
+export async function getFinancialsBundle(): Promise<FinancialsBundleResponse> {
+  if (financialsBundleCache) {
+    return financialsBundleCache;
+  }
+  return loadFinancials();
+}
+
+export async function getFinancialsBySymbol(): Promise<Map<string, FinancialStatementsRecord>> {
+  if (!financialsBySymbolCache) {
+    await loadFinancials();
+  }
+  return financialsBySymbolCache ?? new Map();
 }
 
 async function fetchRawOhlcvBin(

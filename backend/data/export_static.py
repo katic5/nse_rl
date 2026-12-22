@@ -36,6 +36,7 @@ from .storage import (
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
+FINANCIALS_SCHEMA_VERSION = 1
 BOOTSTRAP_SYMBOL = DEFAULT_SYMBOL
 BOOTSTRAP_TIMEFRAME = "1D"
 BOOTSTRAP_CHART_BARS = 180
@@ -627,6 +628,30 @@ def _build_fundamentals_payload(
     }
 
 
+def _build_financials_payload(
+    store: MarketDataStore,
+    *,
+    generated_at: str,
+) -> dict[str, Any]:
+    statements = (
+        store.get_all_financial_statements()
+        if hasattr(store, "get_all_financial_statements")
+        else {}
+    )
+    last_sync = (
+        store.get_financials_last_sync()
+        if hasattr(store, "get_financials_last_sync")
+        else None
+    )
+    return {
+        "version": FINANCIALS_SCHEMA_VERSION,
+        "generated_at": generated_at,
+        "financials_last_sync": last_sync,
+        "count": len(statements),
+        "items": statements,
+    }
+
+
 def _parse_cli_target_date(raw_date: date | str | None) -> date | None:
     """Parse an optional YYYY-MM-DD target date (empty strings count as omitted)."""
     if raw_date is None:
@@ -774,7 +799,10 @@ def export_static_bundle(
         or int((hourly_summary or {}).get("updated_symbols", 0)) > 0
         or int((hourly_summary or {}).get("adjusted_symbols", 0)) > 0
     )
-    fundamentals_updated = int((fundamentals_summary or {}).get("updated_symbols", 0)) > 0
+    fundamentals_updated = (
+        int((fundamentals_summary or {}).get("updated_symbols", 0)) > 0
+        or int((fundamentals_summary or {}).get("statements_updated_count", 0)) > 0
+    )
     db_updated = bhavcopy_updated or hourly_updated or fundamentals_updated or adjusted_symbols_count > 0
 
     health_raw = store.get_health_summary()
@@ -802,6 +830,8 @@ def export_static_bundle(
             "bootstrap_gzip_bytes": 0,
             "fundamentals_bytes": 0,
             "fundamentals_gzip_bytes": 0,
+            "financials_bytes": 0,
+            "financials_gzip_bytes": 0,
             "total_raw_bytes": 0,
             "total_gzip_bytes": 0,
             "total_raw_mb": 0.0,
@@ -931,6 +961,20 @@ def export_static_bundle(
         "gzip_bytes": fundamentals_gzip_bytes,
     }
 
+    financials_payload = _build_financials_payload(store, generated_at=generated_at)
+    financials_bytes = json.dumps(
+        financials_payload,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    financials_gzip_bytes = len(gzip.compress(financials_bytes, compresslevel=6))
+    _write_bytes_atomic(target_out / "financials.json", financials_bytes)
+    file_stats["financials.json"] = {
+        "raw_bytes": len(financials_bytes),
+        "gzip_bytes": financials_gzip_bytes,
+    }
+
     total_raw = sum(v["raw_bytes"] for v in file_stats.values())
     total_gzip = sum(
         v["gzip_bytes"] for name, v in file_stats.items() if not name.endswith(".gz")
@@ -957,6 +1001,8 @@ def export_static_bundle(
         "bootstrap_gzip_bytes": bootstrap_gzip_bytes,
         "fundamentals_bytes": len(fundamentals_bytes),
         "fundamentals_gzip_bytes": fundamentals_gzip_bytes,
+        "financials_bytes": len(financials_bytes),
+        "financials_gzip_bytes": financials_gzip_bytes,
         "total_raw_bytes": total_raw,
         "total_gzip_bytes": total_gzip,
         "total_raw_mb": round(total_raw / (1024 * 1024), 3),

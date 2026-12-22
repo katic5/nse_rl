@@ -1,3 +1,5 @@
+import type { FinancialStatementFormat } from '../types/api';
+
 export function formatPrice(value: number | null | undefined): string {
   if (value === null || value === undefined || Number.isNaN(value)) return '--';
   return new Intl.NumberFormat('en-IN', {
@@ -110,6 +112,47 @@ export function formatInrCurrency(val: number | null | undefined): string {
   const safe = Object.is(val, -0) || Math.abs(val) < 0.005 ? 0 : val;
   const sign = safe < 0 ? '-' : '';
   return `${sign}₹${INR_CURRENCY_FORMATTER.format(Math.abs(safe))}`;
+}
+
+const INR_ONE_DEC_FORMATTER = new Intl.NumberFormat('en-IN', {
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 1,
+});
+
+const UNICODE_MINUS = '\u2212';
+
+export function formatStatementValue(
+  val: number | null | undefined,
+  format: FinancialStatementFormat = 'cr',
+): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return MISSING_VALUE;
+
+  if (format === 'pct') {
+    const safe = Object.is(val, -0) || Math.abs(val) < 0.05 ? 0 : val;
+    const sign = safe < 0 ? UNICODE_MINUS : '';
+    return `${sign}${Math.abs(safe).toFixed(1)}%`;
+  }
+
+  if (format === 'eps') {
+    const safe = Object.is(val, -0) || Math.abs(val) < 0.005 ? 0 : val;
+    const sign = safe < 0 ? UNICODE_MINUS : '';
+    return `${sign}${INR_CURRENCY_FORMATTER.format(Math.abs(safe))}`;
+  }
+
+  if (format === 'ratio') {
+    const safe = Object.is(val, -0) || Math.abs(val) < 0.005 ? 0 : val;
+    const sign = safe < 0 ? UNICODE_MINUS : '';
+    return `${sign}${Math.abs(safe).toFixed(2)}`;
+  }
+
+  // Default: 'cr' (₹ Crores, en-IN Indian digit grouping)
+  const abs = Math.abs(val);
+  if (abs < 0.05) return '0';
+  const sign = val < 0 ? UNICODE_MINUS : '';
+  if (abs >= 10) {
+    return `${sign}${INR_INT_FORMATTER.format(Math.round(abs))}`;
+  }
+  return `${sign}${INR_ONE_DEC_FORMATTER.format(abs)}`;
 }
 
 export function formatAsOfDate(input: string | null | undefined): string | null {

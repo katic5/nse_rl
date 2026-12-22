@@ -8,7 +8,17 @@ export type ForYouMode = 'all' | 'exploit' | 'explore';
 export type LearningStage = 'cold_start' | 'warming_up' | 'personalized' | 'multi_modal';
 export type FactorStatus = 'liked' | 'disliked' | 'exploring' | 'neutral';
 export type InstrumentType = 'equity' | 'reit' | 'etf' | 'index';
-export type FundamentalSource = 'yfinance' | 'yfinance_bo' | 'nse_index_archive' | 'metadata_only';
+export type FundamentalSource =
+  | 'yfinance'
+  | 'yfinance_bo'
+  | 'nse_index_archive'
+  | 'screener'
+  | 'hybrid'
+  | 'metadata_only';
+export type FinancialStatementFormat = 'cr' | 'pct' | 'eps' | 'ratio';
+export type FinancialStatementEmphasis = 'normal' | 'subtotal' | 'total';
+export type FinancialStatementBasis = 'consolidated' | 'standalone';
+export type FinancialStatementsSource = 'screener' | 'yfinance' | 'none';
 
 export interface IndicatorConfig {
   id?: string;
@@ -88,6 +98,8 @@ export interface UniverseItem {
   last_close: number;
   change_pct: number;
   near_52w_high_pct: number;
+  high_52w?: number;
+  low_52w?: number;
 }
 
 export interface UniverseResponse {
@@ -342,6 +354,40 @@ export interface RefreshBhavcopyResponse {
   synced_at: string;
 }
 
+export interface FinancialStatementRow {
+  key: string;
+  label: string;
+  values: Array<number | null>;
+  format?: FinancialStatementFormat;
+  emphasis?: FinancialStatementEmphasis;
+}
+
+export interface FinancialStatementTable {
+  basis: FinancialStatementBasis;
+  unit: string;
+  years: string[];
+  rows: FinancialStatementRow[];
+}
+
+export interface FinancialStatementsRecord {
+  symbol: string;
+  basis: FinancialStatementBasis;
+  unit: string;
+  profit_loss: FinancialStatementTable | null;
+  balance_sheet: FinancialStatementTable | null;
+  cash_flow: FinancialStatementTable | null;
+  source: FinancialStatementsSource;
+  updated_at: string | null;
+}
+
+export interface FinancialsBundleResponse {
+  version: number;
+  generated_at: string;
+  financials_last_sync: string | null;
+  count: number;
+  items: Record<string, FinancialStatementsRecord>;
+}
+
 export interface FundamentalRecord {
   symbol: string;
   name: string;
@@ -355,10 +401,15 @@ export interface FundamentalRecord {
   pe_ratio: number | null;
   pb_ratio: number | null;
   roe_pct: number | null;
+  roce_pct?: number | null;
+  operating_margin_pct?: number | null;
+  book_value?: number | null;
+  sales_cagr_3y_pct?: number | null;
   debt_to_equity: number | null;
   dividend_yield_pct: number | null;
   eps_ttm: number | null;
   profit_margin_pct: number | null;
+  statements?: FinancialStatementsRecord | null;
   source: FundamentalSource;
   updated_at: string | null;
   price_adjusted_date: string | null;

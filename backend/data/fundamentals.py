@@ -29,7 +29,9 @@ __all__ = [
     "DEFAULT_BATCH_SIZE",
     "DEFAULT_MAX_WORKERS",
     "DEFAULT_STALE_DAYS",
+    "DEFAULT_STATEMENTS_STALE_DAYS",
     "DEFAULT_SUMMARY_MAX_CHARS",
+    "FINANCIALS_LAST_SYNC_META_KEY",
     "FUNDAMENTALS_LAST_SYNC_META_KEY",
     "FUNDAMENTALS_SCHEMA_VERSION",
     "MAX_CONSECUTIVE_FAILURES",
@@ -42,6 +44,7 @@ __all__ = [
     "apply_price_adjustment",
     "build_metadata_only_record",
     "classify_instrument_type",
+    "compute_yfinance_roce_pct",
     "normalize_yfinance_fundamentals",
     "sync_fundamentals",
     "trim_business_summary",
@@ -52,10 +55,12 @@ logger = logging.getLogger(__name__)
 
 FUNDAMENTALS_SCHEMA_VERSION = 1
 FUNDAMENTALS_LAST_SYNC_META_KEY = "fundamentals_last_sync"
+FINANCIALS_LAST_SYNC_META_KEY = "financials_last_sync"
 DEFAULT_SUMMARY_MAX_CHARS = 560
 PRICE_SCALE_MIN = 0.65
 PRICE_SCALE_MAX = 1.50
 DEFAULT_STALE_DAYS = 6
+DEFAULT_STATEMENTS_STALE_DAYS = 13
 DEFAULT_MAX_WORKERS = 4
 DEFAULT_BATCH_SIZE = 25
 MAX_CONSECUTIVE_FAILURES = 10
@@ -106,10 +111,19 @@ _ETF_WORD_RE = re.compile(r"\betf\b", re.IGNORECASE)
 _REIT_WORD_RE = re.compile(r"\breit\b", re.IGNORECASE)
 
 InstrumentType = Literal["equity", "reit", "etf", "index"]
-FundamentalSource = Literal["yfinance", "yfinance_bo", "nse_index_archive", "metadata_only"]
+FundamentalSource = Literal[
+    "yfinance", "yfinance_bo", "screener", "hybrid", "nse_index_archive", "metadata_only"
+]
 
 _VALID_INSTRUMENT_TYPES: set[str] = {"equity", "reit", "etf", "index"}
-_VALID_SOURCES: set[str] = {"yfinance", "yfinance_bo", "nse_index_archive", "metadata_only"}
+_VALID_SOURCES: set[str] = {
+    "yfinance",
+    "yfinance_bo",
+    "screener",
+    "hybrid",
+    "nse_index_archive",
+    "metadata_only",
+}
 
 
 def _utc_now_iso() -> str:
@@ -157,7 +171,7 @@ def _normalize_source_literal(val: Any) -> FundamentalSource:
 
 @dataclass
 class FundamentalRecord:
-    """Normalized company overview and curated 8-metric fundamental snapshot."""
+    """Normalized company overview and curated 12-metric fundamental snapshot."""
 
     symbol: str
     name: str
@@ -175,6 +189,10 @@ class FundamentalRecord:
     dividend_yield_pct: float | None = None
     eps_ttm: float | None = None
     profit_margin_pct: float | None = None
+    roce_pct: float | None = None
+    operating_margin_pct: float | None = None
+    book_value: float | None = None
+    sales_cagr_3y_pct: float | None = None
     ref_price: float | None = None
     source: FundamentalSource = "metadata_only"
     updated_at: str | None = None
@@ -199,6 +217,10 @@ class FundamentalRecord:
             "dividend_yield_pct": self.dividend_yield_pct,
             "eps_ttm": self.eps_ttm,
             "profit_margin_pct": self.profit_margin_pct,
+            "roce_pct": self.roce_pct,
+            "operating_margin_pct": self.operating_margin_pct,
+            "book_value": self.book_value,
+            "sales_cagr_3y_pct": self.sales_cagr_3y_pct,
             "source": self.source,
             "updated_at": self.updated_at,
             "price_adjusted_date": self.price_adjusted_date,
@@ -221,13 +243,17 @@ class FundamentalRecord:
             "dividend_yield_pct": self.dividend_yield_pct,
             "eps_ttm": self.eps_ttm,
             "profit_margin_pct": self.profit_margin_pct,
+            "roce_pct": self.roce_pct,
+            "operating_margin_pct": self.operating_margin_pct,
+            "book_value": self.book_value,
+            "sales_cagr_3y_pct": self.sales_cagr_3y_pct,
             "ref_price": self.ref_price,
             "source": self.source,
             "updated_at": self.updated_at or _utc_now_iso(),
         }
 
     def populated_metric_count(self) -> int:
-        """Count how many of the 8 core fundamental metrics are populated."""
+        """Count how many of the 12 core fundamental metrics are populated."""
         metrics = (
             self.market_cap_cr,
             self.pe_ratio,
@@ -237,6 +263,10 @@ class FundamentalRecord:
             self.dividend_yield_pct,
             self.eps_ttm,
             self.profit_margin_pct,
+            self.roce_pct,
+            self.operating_margin_pct,
+            self.book_value,
+            self.sales_cagr_3y_pct,
         )
         return sum(1 for m in metrics if m is not None)
 
@@ -285,6 +315,10 @@ class FundamentalRecord:
             dividend_yield_pct=_clean_finite_float(_row_get("dividend_yield_pct")),
             eps_ttm=_clean_finite_float(_row_get("eps_ttm")),
             profit_margin_pct=_clean_finite_float(_row_get("profit_margin_pct")),
+            roce_pct=_clean_finite_float(_row_get("roce_pct")),
+            operating_margin_pct=_clean_finite_float(_row_get("operating_margin_pct")),
+            book_value=_clean_finite_float(_row_get("book_value")),
+            sales_cagr_3y_pct=_clean_finite_float(_row_get("sales_cagr_3y_pct")),
             ref_price=_clean_finite_float(_row_get("ref_price")),
             source=_normalize_source_literal(_row_get("source")),
             updated_at=_clean_text(_row_get("updated_at")),
@@ -417,6 +451,10 @@ def build_metadata_only_record(
         dividend_yield_pct=None,
         eps_ttm=None,
         profit_margin_pct=None,
+        roce_pct=None,
+        operating_margin_pct=None,
+        book_value=None,
+        sales_cagr_3y_pct=None,
         ref_price=None,
         source="metadata_only",
         updated_at=updated_at,
@@ -480,16 +518,60 @@ def _format_headquarters(info: Mapping[str, Any]) -> str | None:
     return city or country
 
 
+def compute_yfinance_roce_pct(
+    income_stmt: Any,
+    balance_sheet: Any,
+) -> float | None:
+    """Compute non-BFSI ROCE % = EBIT / (Total Assets - Current Liabilities) * 100."""
+    if income_stmt is None or balance_sheet is None:
+        return None
+    if getattr(income_stmt, "empty", True) or getattr(balance_sheet, "empty", True):
+        return None
+
+    def _latest_row_val(df: Any, candidates: tuple[str, ...]) -> float | None:
+        idx = getattr(df, "index", None)
+        if idx is None:
+            return None
+        lookup = {str(label).strip().lower(): label for label in idx}
+        for name in candidates:
+            actual = lookup.get(name.lower())
+            if actual is None:
+                continue
+            series = df.loc[actual]
+            for val in series:
+                cleaned = _clean_finite_float(val)
+                if cleaned is not None:
+                    return cleaned
+        return None
+
+    ebit = _latest_row_val(income_stmt, ("EBIT", "Operating Income"))
+    total_assets = _latest_row_val(balance_sheet, ("Total Assets",))
+    current_liabilities = _latest_row_val(
+        balance_sheet, ("Current Liabilities", "Total Current Liabilities")
+    )
+    if ebit is None or total_assets is None or current_liabilities is None:
+        return None
+    capital_employed = total_assets - current_liabilities
+    if capital_employed <= 0.0:
+        return None
+    roce = (ebit / capital_employed) * 100.0
+    if not (-500.0 <= roce <= 500.0):
+        return None
+    return round(roce, 2)
+
+
 def normalize_yfinance_fundamentals(
     symbol_row: Any,
     info: Mapping[str, Any] | None,
     *,
     source: FundamentalSource = "yfinance",
     updated_at: str | None = None,
+    income_stmt: Any = None,
+    balance_sheet: Any = None,
 ) -> FundamentalRecord:
     """Normalize a raw yfinance `Ticker.info` dict into an Indian-unit FundamentalRecord.
 
-    Enforces verified `yfinance 1.5.1` unit rules and avoids USD-distorted ratios
+    Enforces verified `yfinance` unit rules and avoids USD-distorted ratios
     (`priceToSalesTrailing12Months`, `enterpriseToEbitda`, raw revenue/debt totals).
     """
     ts = updated_at or _utc_now_iso()
@@ -537,6 +619,33 @@ def normalize_yfinance_fundamentals(
         round(raw_pm * 100.0, 2) if (raw_pm is not None and -5.0 <= raw_pm <= 5.0) else None
     )
 
+    raw_om = _clean_finite_float(info.get("operatingMargins"))
+    operating_margin_pct = (
+        round(raw_om * 100.0, 2) if (raw_om is not None and -5.0 <= raw_om <= 5.0) else None
+    )
+
+    book_value: float | None = None
+    if is_inr_trading:
+        raw_bv = _clean_finite_float(info.get("bookValue"))
+        if raw_bv is not None and abs(raw_bv) <= 1_000_000.0:
+            book_value = round(raw_bv, 2)
+
+    roce_pct: float | None = None
+    raw_roce = _clean_finite_float(info.get("roce_pct"))
+    if raw_roce is not None and -500.0 <= raw_roce <= 500.0:
+        roce_pct = round(raw_roce, 2)
+    else:
+        roce_pct = compute_yfinance_roce_pct(income_stmt, balance_sheet)
+
+    sales_cagr_3y_pct: float | None = None
+    raw_cagr = _clean_finite_float(info.get("sales_cagr_3y_pct"))
+    if raw_cagr is not None and -100.0 <= raw_cagr <= 1000.0:
+        sales_cagr_3y_pct = round(raw_cagr, 2)
+    else:
+        raw_rg = _clean_finite_float(info.get("revenueGrowth"))
+        if raw_rg is not None and -1.0 <= raw_rg <= 10.0:
+            sales_cagr_3y_pct = round(raw_rg * 100.0, 2)
+
     industry = _clean_text(info.get("industry")) or base.industry
     summary = trim_business_summary(info.get("longBusinessSummary"), max_chars=DEFAULT_SUMMARY_MAX_CHARS)
     headquarters = _format_headquarters(info)
@@ -559,6 +668,10 @@ def normalize_yfinance_fundamentals(
         dividend_yield_pct=dividend_yield_pct,
         eps_ttm=eps_ttm,
         profit_margin_pct=profit_margin_pct,
+        roce_pct=roce_pct,
+        operating_margin_pct=operating_margin_pct,
+        book_value=book_value,
+        sales_cagr_3y_pct=sales_cagr_3y_pct,
         ref_price=ref_price,
         source=source,
         updated_at=ts,
@@ -917,14 +1030,16 @@ def _persist_fundamentals(
             INSERT INTO fundamentals (
                 symbol, instrument_type, industry, summary, headquarters, website,
                 market_cap_cr, pe_ratio, pb_ratio, roe_pct, debt_to_equity,
-                dividend_yield_pct, eps_ttm, profit_margin_pct, ref_price,
-                source, updated_at
+                dividend_yield_pct, eps_ttm, profit_margin_pct,
+                roce_pct, operating_margin_pct, book_value, sales_cagr_3y_pct,
+                ref_price, source, updated_at
             )
             VALUES (
                 :symbol, :instrument_type, :industry, :summary, :headquarters, :website,
                 :market_cap_cr, :pe_ratio, :pb_ratio, :roe_pct, :debt_to_equity,
-                :dividend_yield_pct, :eps_ttm, :profit_margin_pct, :ref_price,
-                :source, :updated_at
+                :dividend_yield_pct, :eps_ttm, :profit_margin_pct,
+                :roce_pct, :operating_margin_pct, :book_value, :sales_cagr_3y_pct,
+                :ref_price, :source, :updated_at
             )
             ON CONFLICT(symbol) DO UPDATE SET
                 instrument_type = excluded.instrument_type,
@@ -940,6 +1055,10 @@ def _persist_fundamentals(
                 dividend_yield_pct = excluded.dividend_yield_pct,
                 eps_ttm = excluded.eps_ttm,
                 profit_margin_pct = excluded.profit_margin_pct,
+                roce_pct = excluded.roce_pct,
+                operating_margin_pct = excluded.operating_margin_pct,
+                book_value = excluded.book_value,
+                sales_cagr_3y_pct = excluded.sales_cagr_3y_pct,
                 ref_price = excluded.ref_price,
                 source = excluded.source,
                 updated_at = excluded.updated_at
@@ -953,6 +1072,71 @@ def _persist_fundamentals(
     return len(records)
 
 
+def _merge_preserved_screener_metrics(
+    rec: FundamentalRecord,
+    existing: FundamentalRecord | None,
+    *,
+    has_statements: bool,
+    is_bank_statement: bool,
+    had_post_update_ca: bool,
+) -> FundamentalRecord:
+    """Preserve Screener-derived ratios across alternating yfinance-only refreshes."""
+    if existing is None:
+        return rec
+
+    merged_roce = rec.roce_pct if rec.roce_pct is not None else existing.roce_pct
+    # Preserve Screener's authoritative 3Y Sales CAGR over yfinance's YoY revenueGrowth
+    if has_statements and existing.sales_cagr_3y_pct is not None:
+        merged_sales_cagr = existing.sales_cagr_3y_pct
+    else:
+        merged_sales_cagr = (
+            rec.sales_cagr_3y_pct
+            if rec.sales_cagr_3y_pct is not None
+            else existing.sales_cagr_3y_pct
+        )
+    # Preserve Screener's P&L-aligned OPM % on non-banks; banks keep yfinance operatingMargins
+    if has_statements and not is_bank_statement and existing.operating_margin_pct is not None:
+        merged_opm = existing.operating_margin_pct
+    else:
+        merged_opm = (
+            rec.operating_margin_pct
+            if rec.operating_margin_pct is not None
+            else existing.operating_margin_pct
+        )
+    # Book value is split-sensitive: do not keep stale pre-CA book value
+    if rec.book_value is not None:
+        merged_bv = rec.book_value
+    elif not had_post_update_ca:
+        merged_bv = existing.book_value
+    else:
+        merged_bv = None
+
+    return dataclasses.replace(
+        rec,
+        roce_pct=merged_roce,
+        operating_margin_pct=merged_opm,
+        book_value=merged_bv,
+        sales_cagr_3y_pct=merged_sales_cagr,
+    )
+
+
+def _statement_uses_bank_template(stmt_record: Mapping[str, Any] | None) -> bool:
+    if not isinstance(stmt_record, Mapping):
+        return False
+    pl = stmt_record.get("profit_loss")
+    if not isinstance(pl, Mapping):
+        return False
+    rows = pl.get("rows")
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if isinstance(row, Mapping):
+            label = str(row.get("label") or "").strip().lower()
+            if "financing profit" in label or "financing margin" in label:
+                return True
+    return False
+
+
 def sync_fundamentals(
     store: MarketDataStore | None = None,
     *,
@@ -964,6 +1148,9 @@ def sync_fundamentals(
     batch_size: int = DEFAULT_BATCH_SIZE,
     fetch_index_archive: bool = True,
     fetcher: Callable[[str], Mapping[str, Any] | None] | None = None,
+    include_statements: bool = False,
+    statements_stale_days: int = DEFAULT_STATEMENTS_STALE_DAYS,
+    statements_delay_seconds: float = 0.85,
 ) -> dict[str, Any]:
     """Sync fundamental profiles and ratios into SQLite with rate-limit safety."""
     from .storage import get_store, normalize_symbol
@@ -992,6 +1179,12 @@ def sync_fundamentals(
         target_infos = list(universe)
 
     existing_map = _load_existing_fundamentals(target_store)
+    existing_statements_map: dict[str, Any] = {}
+    if hasattr(target_store, "get_all_financial_statements"):
+        try:
+            existing_statements_map = dict(target_store.get_all_financial_statements())
+        except (OSError, RuntimeError, ValueError, KeyError):
+            existing_statements_map = {}
     now_utc = datetime.now(UTC)
     now_iso = _utc_now_iso()
 
@@ -1116,6 +1309,28 @@ def sync_fundamentals(
         for info, rec, _had_err in batch_results:
             if rec is not None and rec.has_core_data():
                 consecutive_failures = 0
+                existing = existing_map.get(info.symbol)
+                latest_ca_date = get_latest_ca(info.symbol) if callable(get_latest_ca) else None
+                had_post_ca = False
+                if existing is not None and existing.updated_at and latest_ca_date is not None:
+                    try:
+                        raw_ts = existing.updated_at.strip()
+                        if raw_ts.endswith("Z"):
+                            raw_ts = f"{raw_ts[:-1]}+00:00"
+                        ex_dt = datetime.fromisoformat(raw_ts)
+                        if ex_dt.tzinfo is None:
+                            ex_dt = ex_dt.replace(tzinfo=UTC)
+                        had_post_ca = ex_dt.astimezone(_IST).date() <= latest_ca_date
+                    except ValueError:
+                        had_post_ca = False
+                stmt_rec = existing_statements_map.get(info.symbol)
+                rec = _merge_preserved_screener_metrics(
+                    rec,
+                    existing,
+                    has_statements=stmt_rec is not None,
+                    is_bank_statement=_statement_uses_bank_template(stmt_rec),
+                    had_post_update_ca=had_post_ca,
+                )
                 records_to_save.append(rec)
                 if rec.source == "yfinance_bo":
                     yfinance_bo_fallback_count += 1
@@ -1159,6 +1374,33 @@ def sync_fundamentals(
             update_sync_meta=has_rich_updates or force,
         )
 
+    statements_summary: dict[str, Any] | None = None
+    if include_statements:
+        try:
+            from .financials import sync_financial_statements
+
+            stmt_symbols = [info.symbol for info in target_infos] if symbols else None
+            if limit is not None and limit > 0 and stmt_symbols is None:
+                stmt_symbols = [info.symbol for info in equity_targets[:limit]]
+            statements_summary = sync_financial_statements(
+                target_store,
+                symbols=stmt_symbols,
+                force=force,
+                stale_days=statements_stale_days,
+                delay_seconds=statements_delay_seconds,
+                update_fundamentals_metrics=True,
+            )
+        except ImportError as exc:
+            logger.warning("Financial statements sync skipped (module unavailable): %s", exc)
+        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            logger.warning("Financial statements sync failed (continuing): %s", exc)
+            statements_summary = {
+                "status": "error",
+                "updated_count": 0,
+                "failed_count": 0,
+                "message": str(exc),
+            }
+
     if hasattr(target_store, "get_fundamentals_last_sync"):
         last_sync = target_store.get_fundamentals_last_sync()
     elif hasattr(target_store, "get_meta"):
@@ -1167,9 +1409,14 @@ def sync_fundamentals(
         last_sync = None
     elapsed = round(time.perf_counter() - t0, 2)
 
-    if not to_fetch and not records_to_save:
+    stmts_updated = int((statements_summary or {}).get("updated_count", 0))
+    if not to_fetch and not records_to_save and stmts_updated == 0:
         status = "skipped"
-    elif aborted_early or failed_symbols:
+    elif (
+        aborted_early
+        or failed_symbols
+        or (statements_summary or {}).get("status") in ("error", "aborted", "partial")
+    ):
         status = "partial"
     else:
         status = "ok"
@@ -1191,6 +1438,8 @@ def sync_fundamentals(
         "failed_symbols": failed_symbols,
         "aborted_early": aborted_early,
         "fundamentals_last_sync": last_sync,
+        "statements_updated_count": stmts_updated,
+        "statements_summary": statements_summary,
     }
 
 
@@ -1266,6 +1515,26 @@ def main(argv: list[str] | None = None) -> None:
         help="Skip optional 1-call NSE ind_close_all CSV valuation lookup for indices.",
     )
     parser.add_argument(
+        "--statements-stale-days",
+        type=int,
+        default=DEFAULT_STATEMENTS_STALE_DAYS,
+        help=(
+            "Skip cached 5-year financial statements refreshed within N days "
+            f"(default: {DEFAULT_STATEMENTS_STALE_DAYS})."
+        ),
+    )
+    parser.add_argument(
+        "--statements-delay",
+        type=float,
+        default=0.85,
+        help="Polite sequential delay in seconds between Screener requests (default: 0.85).",
+    )
+    parser.add_argument(
+        "--skip-statements",
+        action="store_true",
+        help="Skip syncing 5-year consolidated financial statements and Screener ratios.",
+    )
+    parser.add_argument(
         "--summary-json",
         default=None,
         help="Optional path to write a structured JSON sync summary.",
@@ -1279,12 +1548,19 @@ def main(argv: list[str] | None = None) -> None:
     if not args.refresh and not args.force and not args.symbols:
         existing = _load_existing_fundamentals(store)
         populated = sum(1 for r in existing.values() if r.has_core_data())
+        stmt_count = (
+            len(store.get_all_financial_statements())
+            if hasattr(store, "get_all_financial_statements")
+            else 0
+        )
         summary: dict[str, Any] = {
             "status": "info",
             "total_universe": len(store.get_universe()),
             "cached_rows": len(existing),
             "populated_rows": populated,
+            "financial_statements_rows": stmt_count,
             "fundamentals_last_sync": store.get_meta(FUNDAMENTALS_LAST_SYNC_META_KEY),
+            "financials_last_sync": store.get_meta(FINANCIALS_LAST_SYNC_META_KEY),
         }
         if args.summary_json:
             _write_summary_atomic(Path(args.summary_json), summary)
@@ -1300,12 +1576,15 @@ def main(argv: list[str] | None = None) -> None:
         max_workers=args.max_workers,
         batch_size=args.batch_size,
         fetch_index_archive=not args.no_index_archive,
+        include_statements=not args.skip_statements,
+        statements_stale_days=args.statements_stale_days,
+        statements_delay_seconds=args.statements_delay,
     )
     if args.summary_json:
         _write_summary_atomic(Path(args.summary_json), summary)
 
     logger.info(
-        "Fundamentals sync finished (%s) in %.2fs | updated=%d | yf=%d | bo=%d | idx=%d | fresh=%d | preserved=%d | failed=%d",
+        "Fundamentals sync finished (%s) in %.2fs | updated=%d | yf=%d | bo=%d | idx=%d | fresh=%d | preserved=%d | failed=%d | stmts=%d",
         summary["status"],
         summary["elapsed_seconds"],
         summary["updated_symbols"],
@@ -1315,6 +1594,7 @@ def main(argv: list[str] | None = None) -> None:
         summary["skipped_fresh_count"],
         summary["preserved_existing_count"],
         summary["failed_count"],
+        summary["statements_updated_count"],
     )
 
 

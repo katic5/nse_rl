@@ -16,7 +16,13 @@ ForYouMode = Literal["all", "exploit", "explore"]
 LearningStage = Literal["cold_start", "warming_up", "personalized", "multi_modal"]
 FactorStatus = Literal["liked", "disliked", "exploring", "neutral"]
 InstrumentType = Literal["equity", "reit", "etf", "index"]
-FundamentalSource = Literal["yfinance", "yfinance_bo", "nse_index_archive", "metadata_only"]
+FundamentalSource = Literal[
+    "yfinance", "yfinance_bo", "screener", "hybrid", "nse_index_archive", "metadata_only"
+]
+StatementBasis = Literal["consolidated", "standalone"]
+StatementFormat = Literal["cr", "pct", "eps", "ratio"]
+StatementEmphasis = Literal["normal", "subtotal", "total"]
+FinancialSource = Literal["screener", "yfinance", "none"]
 
 _INDICATOR_ALIASES: dict[str, IndicatorType] = {
     "ma": "sma",
@@ -171,6 +177,7 @@ class HealthResponse(BaseModel):
     timeframes_available: list[Timeframe]
     bhavcopy_last_sync: str | None = None
     fundamentals_last_sync: str | None = None
+    financials_last_sync: str | None = None
     cache_ready: bool = False
 
 
@@ -185,6 +192,8 @@ class UniverseItem(BaseModel):
     last_close: float
     change_pct: float
     near_52w_high_pct: float
+    high_52w: float | None = None
+    low_52w: float | None = None
 
 
 class UniverseResponse(BaseModel):
@@ -507,6 +516,48 @@ class RefreshBhavcopyResponse(BaseModel):
     synced_at: str
 
 
+class FinancialStatementRow(BaseModel):
+    """Single row in an annual consolidated or standalone financial statement table."""
+
+    key: str
+    label: str
+    values: list[float | None] = Field(default_factory=list)
+    format: StatementFormat = "cr"
+    emphasis: StatementEmphasis = "normal"
+
+
+class FinancialStatementTable(BaseModel):
+    """Structured multi-year financial statement table (P&L, Balance Sheet, or Cash Flow)."""
+
+    basis: StatementBasis = "consolidated"
+    unit: str = "₹ Cr"
+    years: list[str] = Field(default_factory=list)
+    rows: list[FinancialStatementRow] = Field(default_factory=list)
+
+
+class FinancialStatementsRecord(BaseModel):
+    """Consolidated (or standalone) 5-year P&L, Balance Sheet, and Cash Flow bundle for one stock."""
+
+    symbol: str
+    basis: StatementBasis = "consolidated"
+    unit: str = "₹ Cr"
+    profit_loss: FinancialStatementTable | None = None
+    balance_sheet: FinancialStatementTable | None = None
+    cash_flow: FinancialStatementTable | None = None
+    source: FinancialSource = "screener"
+    updated_at: str | None = None
+
+
+class FinancialsBundleResponse(BaseModel):
+    """Response payload for GET /api/financials and static financials.json."""
+
+    version: int = 1
+    generated_at: str
+    financials_last_sync: str | None = None
+    count: int
+    items: dict[str, FinancialStatementsRecord] = Field(default_factory=dict)
+
+
 class FundamentalRecord(BaseModel):
     """Normalized company overview and key fundamental metrics for one NSE symbol."""
 
@@ -526,9 +577,14 @@ class FundamentalRecord(BaseModel):
     dividend_yield_pct: float | None = None
     eps_ttm: float | None = None
     profit_margin_pct: float | None = None
+    roce_pct: float | None = None
+    operating_margin_pct: float | None = None
+    book_value: float | None = None
+    sales_cagr_3y_pct: float | None = None
     source: FundamentalSource = "metadata_only"
     updated_at: str | None = None
     price_adjusted_date: str | None = None
+    statements: FinancialStatementsRecord | None = None
 
 
 class FundamentalsBundleResponse(BaseModel):

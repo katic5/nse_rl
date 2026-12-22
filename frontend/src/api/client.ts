@@ -9,6 +9,8 @@ import type {
   ForYouItem,
   ForYouMode,
   ForYouResponse,
+  FinancialStatementsRecord,
+  FinancialsBundleResponse,
   FundamentalRecord,
   FundamentalsBundleResponse,
   HealthResponse,
@@ -382,6 +384,21 @@ export const api = {
   getFundamentals(symbol: string, signal?: AbortSignal): Promise<FundamentalRecord> {
     if (IS_STATIC_MODE) return staticApi.getFundamentals(symbol);
     return request<FundamentalRecord>(`/fundamentals/${encodeURIComponent(symbol)}`, { signal });
+  },
+
+  getAllFinancials(signal?: AbortSignal): Promise<FinancialsBundleResponse> {
+    if (IS_STATIC_MODE) return staticApi.getAllFinancials();
+    return request<FinancialsBundleResponse>('/financials', { signal });
+  },
+
+  getFinancials(
+    symbol: string,
+    signal?: AbortSignal,
+  ): Promise<FinancialStatementsRecord | null> {
+    if (IS_STATIC_MODE) return staticApi.getFinancials(symbol);
+    return request<FinancialStatementsRecord>(`/financials/${encodeURIComponent(symbol)}`, {
+      signal,
+    });
   },
 
   refreshBhavcopy(): Promise<RefreshBhavcopyResponse> {

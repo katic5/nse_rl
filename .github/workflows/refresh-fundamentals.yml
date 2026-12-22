@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: ''
+      skip_statements:
+        description: 'Skip syncing 5-year consolidated financial statements (ratios only).'
+        required: false
+        type: boolean
+        default: false
       deploy_pages:
         description: 'Trigger GitHub Pages deploy after committing updated fundamentals.'
         required: false
@@ -34,7 +39,7 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     outputs:
       db_changed: ${{ steps.sync.outputs.db_changed }}
       commit_sha: ${{ steps.sync.outputs.commit_sha }}
@@ -63,6 +68,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_FORCE: ${{ inputs.force }}
           INPUT_SYMBOLS: ${{ inputs.symbols }}
+          INPUT_SKIP_STATEMENTS: ${{ inputs.skip_statements }}
           TARGET_BRANCH: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
@@ -72,12 +78,16 @@ jobs:
 
           ARGS=(
             --refresh
+            --statements-stale-days 13
             --summary-json "$SUMMARY_FILE"
           )
 
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             if [[ "$INPUT_FORCE" == "true" ]]; then
               ARGS+=(--force)
+            fi
+            if [[ "$INPUT_SKIP_STATEMENTS" == "true" ]]; then
+              ARGS+=(--skip-statements)
             fi
 
             NORMALIZED_SYMBOLS="$(python - "$INPUT_SYMBOLS" <<'PY'
@@ -186,6 +196,7 @@ jobs:
               "aborted_early": clean(str(bool(data.get("aborted_early"))).lower(), "false"),
               "elapsed_seconds": first_present(("elapsed_seconds",), "n/a"),
               "last_sync": first_present(("fundamentals_last_sync", "updated_at"), ""),
+              "statements_updated_count": first_present(("statements_updated_count",), "0"),
           }
 
           with open(github_output, "a", encoding="utf-8") as fh:
@@ -213,6 +224,7 @@ jobs:
           ABORTED_EARLY: ${{ steps.sync.outputs.aborted_early }}
           ELAPSED_SECONDS: ${{ steps.sync.outputs.elapsed_seconds }}
           LAST_SYNC: ${{ steps.sync.outputs.last_sync }}
+          STATEMENTS_UPDATED_COUNT: ${{ steps.sync.outputs.statements_updated_count }}
           DB_CHANGED: ${{ steps.sync.outputs.db_changed }}
           COMMIT_SHA: ${{ steps.sync.outputs.commit_sha }}
         run: |
@@ -249,6 +261,7 @@ jobs:
             echo "| Target symbols | \`${SYMBOLS_DISPLAY}\` |"
             echo "| Sync status | \`${SYNC_STATUS:-unknown}\` |"
             echo "| Rows updated | \`${UPDATED_COUNT:-n/a}\` (yfinance: \`${YF_PRIMARY_COUNT:-0}\`, .BO fallback: \`${BO_FALLBACK_COUNT:-0}\`, NSE index CSV: \`${INDEX_ARCHIVE_COUNT:-0}\`) |"
+            echo "| Statements updated (5Y) | \`${STATEMENTS_UPDATED_COUNT:-0}\` |"
             echo "| Rows skipped (fresh) | \`${SKIPPED_COUNT:-n/a}\` |"
             echo "| Rows preserved (prior) | \`${PRESERVED_COUNT:-n/a}\` |"
             echo "| Failures | \`${FAILED_COUNT:-n/a}\` (aborted early: \`${ABORTED_EARLY:-false}\`) |"

@@ -16,6 +16,7 @@ import type {
   ForYouResponse,
   IndicatorConfig,
   Timeframe,
+  UniverseItem,
   WatchlistAddRequest,
 } from '../types/api';
 import type { FeedViewMode } from '../lib/historyRoute';
@@ -28,16 +29,19 @@ import {
   formatScore,
 } from '../lib/format';
 import { useFundamentals } from '../lib/useFundamentals';
+import { prefetchStockLogos } from '../lib/useStockLogos';
 import { ChartCanvasActions } from './ChartCanvasActions';
 import { FeedTradingViewChart, DesktopFeedChartSlot } from './FeedTradingViewChart';
 import { FeedViewTabs } from './FeedViewTabs';
 import { FundamentalCardBody } from './FundamentalCardBody';
 import { FundamentalSheetDialog } from './FundamentalSheetDialog';
 import { IndicatorsPopover } from './IndicatorsPopover';
+import { StockLogo } from './StockLogo';
 
 interface ForYouViewProps {
   isActive: boolean;
   data: ForYouResponse | null;
+  universeBySymbol?: ReadonlyMap<string, UniverseItem>;
   loading: boolean;
   loadingMore: boolean;
   hasMore: boolean;
@@ -104,6 +108,7 @@ function stopMobileGesture(e: SyntheticEvent): void {
 export function ForYouView({
   isActive,
   data,
+  universeBySymbol,
   loading,
   loadingMore,
   hasMore,
@@ -136,20 +141,29 @@ export function ForYouView({
 
   // Mobile vertical snap feed state
   const [activeSlideIndex, setActiveSlideIndex] = useState(0);
-  // Mobile Fundamental "Read more" native dialog item
+  // Fundamental "Read more" native dialog item (shared across desktop and mobile)
   const [detailItem, setDetailItem] = useState<ForYouItem | null>(null);
   const effectiveDetailItem = isActive && isFundamentalView ? detailItem : null;
 
   const {
     bySymbol: fundamentalsBySymbol,
+    financialsBySymbol,
     loading: fundamentalsLoading,
+    financialsLoading,
     error: fundamentalsError,
     lastSync: fundamentalsLastSync,
     retry: retryFundamentals,
   } = useFundamentals(isActive && isFundamentalView);
 
+  useEffect(() => {
+    if (isActive) {
+      prefetchStockLogos();
+    }
+  }, [isActive]);
+
   const desktopGridRef = useRef<HTMLDivElement | null>(null);
   const desktopSentinelRef = useRef<HTMLDivElement | null>(null);
+  const mobileSentinelRef = useRef<HTMLDivElement | null>(null);
   const mobileShellRef = useRef<HTMLDivElement | null>(null);
   const mobileScrollerRef = useRef<HTMLDivElement | null>(null);
   const nudgeTargetRef = useRef<HTMLDivElement | null>(null);
@@ -224,15 +238,55 @@ export function ForYouView({
     return () => observer.disconnect();
   }, [isActive, isMobile, hasMore, loadingMore, loading, onLoadMore, loadedItems.length]);
 
-  // Mobile auto-prefetch whenever user approaches within 5 slides of loaded items
+  // Mobile Fundamental infinite scroll observer (natural variable-height card stream)
   useEffect(() => {
-    if (!isActive || !isMobile) return;
+    if (!isActive || !isMobile || !isFundamentalView) return;
+    const node = mobileSentinelRef.current;
+    const scroller = mobileScrollerRef.current;
+    if (!node || !scroller) return;
+    if (!hasMore || loadingMore || loading) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          onLoadMore();
+        }
+      },
+      { root: scroller, rootMargin: '480px 0px' },
+    );
+
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [
+    isActive,
+    isMobile,
+    isFundamentalView,
+    hasMore,
+    loadingMore,
+    loading,
+    onLoadMore,
+    loadedItems.length,
+  ]);
+
+  // Mobile auto-prefetch whenever user approaches within 5 slides of loaded items (Technical snap)
+  useEffect(() => {
+    if (!isActive || !isMobile || isFundamentalView) return;
     if (!hasMore || loadingMore || loading) return;
     if (loadedItems.length === 0) return;
     if (safeSlideIdx >= loadedItems.length - 5) {
       onLoadMore();
     }
-  }, [isActive, isMobile, safeSlideIdx, loadedItems.length, hasMore, loadingMore, loading, onLoadMore]);
+  }, [
+    isActive,
+    isMobile,
+    isFundamentalView,
+    safeSlideIdx,
+    loadedItems.length,
+    hasMore,
+    loadingMore,
+    loading,
+    onLoadMore,
+  ]);
 
   const clearAutoAdvance = () => {
     if (autoAdvanceTimerRef.current !== null) {
@@ -255,14 +309,14 @@ export function ForYouView({
 
   const hasNextMobileSlide = loadedItems.length > safeSlideIdx + 1;
 
-  // Every-visit 2.4s Instagram Reels / YouTube Shorts style upward drag-peek swipe gesture on mobile Feed
+  // Every-visit 2.4s Instagram Reels / YouTube Shorts style upward drag-peek swipe gesture on mobile Technical Feed
   useEffect(() => {
     if (!isActive) {
       playedSwipeHintForVisitRef.current = false;
       cancelSwipeHintRef.current?.();
       return;
     }
-    if (!isMobile || !hasNextMobileSlide) return;
+    if (!isMobile || isFundamentalView || !hasNextMobileSlide) return;
     if (playedSwipeHintForVisitRef.current) return;
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 
@@ -384,7 +438,7 @@ export function ForYouView({
       scroller.removeEventListener('wheel', onUserInteract);
       stopHint();
     };
-  }, [isActive, isMobile, hasNextMobileSlide]);
+  }, [isActive, isMobile, isFundamentalView, hasNextMobileSlide]);
 
   const resetMobileScroll = () => {
     cancelSwipeHintRef.current?.();
@@ -400,7 +454,7 @@ export function ForYouView({
     const isToggleOff = item.current_feedback?.action === action;
     onFeedback(item, action);
 
-    if (isToggleOff) {
+    if (isToggleOff || isFundamentalView) {
       return;
     }
 
@@ -564,19 +618,66 @@ export function ForYouView({
       scrollRafRef.current = null;
       const scroller = mobileScrollerRef.current;
       if (!scroller) return;
-      const slideHeight = scroller.clientHeight;
-      if (slideHeight <= 0) return;
       savedMobileScrollTopRef.current = scroller.scrollTop;
-      const nextIdx = Math.max(
-        0,
-        Math.min(loadedItems.length - 1, Math.round(scroller.scrollTop / slideHeight)),
-      );
+
+      let nextIdx = 0;
+      if (isFundamentalView) {
+        const slides = scroller.querySelectorAll<HTMLElement>('.feed-snap-slide[data-symbol]');
+        const threshold = scroller.scrollTop + 48;
+        for (let i = 0; i < slides.length; i += 1) {
+          if (slides[i].offsetTop <= threshold) {
+            nextIdx = i;
+          } else {
+            break;
+          }
+        }
+      } else {
+        const slideHeight = scroller.clientHeight;
+        if (slideHeight <= 0) return;
+        nextIdx = Math.max(
+          0,
+          Math.min(loadedItems.length - 1, Math.round(scroller.scrollTop / slideHeight)),
+        );
+      }
+
       setActiveSlideIndex(nextIdx);
       if (nextIdx >= loadedItems.length - 5 && hasMore && !loadingMore && !loading) {
         onLoadMore();
       }
     });
   };
+
+  const detailMeta = effectiveDetailItem
+    ? universeBySymbol?.get(effectiveDetailItem.symbol)
+    : undefined;
+
+  const detailDialog = (
+    <FundamentalSheetDialog
+      open={effectiveDetailItem !== null}
+      onClose={() => setDetailItem(null)}
+      symbol={effectiveDetailItem?.symbol ?? ''}
+      name={effectiveDetailItem?.name ?? ''}
+      sector={effectiveDetailItem?.sector ?? ''}
+      lastClose={effectiveDetailItem?.last_close ?? null}
+      changePct={effectiveDetailItem?.change_pct ?? null}
+      high52w={detailMeta?.high_52w ?? null}
+      low52w={detailMeta?.low_52w ?? null}
+      near52wHighPct={effectiveDetailItem?.near_52w_high_pct ?? null}
+      record={effectiveDetailItem ? fundamentalsBySymbol[effectiveDetailItem.symbol] : null}
+      statements={effectiveDetailItem ? financialsBySymbol[effectiveDetailItem.symbol] : null}
+      loading={fundamentalsLoading}
+      statementsLoading={financialsLoading}
+      onOpenChart={
+        effectiveDetailItem
+          ? () => {
+              const target = effectiveDetailItem;
+              setDetailItem(null);
+              onOpenAndFindSimilar(target);
+            }
+          : undefined
+      }
+    />
+  );
 
   // -------------------------------------------------------------------------
   // Mobile View (<= 768px): Full-Bleed Vertical Snap Feed (Technical / Fundamental)
@@ -711,11 +812,14 @@ export function ForYouView({
           ) : (
             <div
               ref={mobileScrollerRef}
-              className="feed-snap-scroller"
+              className={`feed-snap-scroller${isFundamentalView ? ' is-fundamental' : ''}`}
               onScroll={handleMobileScroll}
               aria-label={isFundamentalView ? 'Ranked stock fundamentals feed' : 'Ranked setups feed'}
             >
-              <div ref={nudgeTargetRef} className="feed-snap-inner">
+              <div
+                ref={nudgeTargetRef}
+                className={`feed-snap-inner${isFundamentalView ? ' is-fundamental' : ''}`}
+              >
                 {loadedItems.map((item, idx) => {
                   const liked = item.current_feedback?.action === 'like';
                   const disliked = item.current_feedback?.action === 'dislike';
@@ -732,7 +836,11 @@ export function ForYouView({
                   return (
                     <section
                       key={`${item.symbol}-${item.timeframe}-${item.window_end}`}
-                      className="feed-snap-slide"
+                      className={`feed-snap-slide${
+                        isFundamentalView
+                          ? ` is-fundamental${idx >= 1 ? ' is-deferred' : ''}`
+                          : ''
+                      }`}
                       data-symbol={item.symbol}
                       aria-label={`${item.symbol} ${isFundamentalView ? 'fundamentals' : 'setup'} ${idx + 1} of ${displayTotal}`}
                     >
@@ -740,7 +848,12 @@ export function ForYouView({
                         <div className="feed-mobile-fund-slide">
                           <div className="feed-mobile-fund-header">
                             <div className="feed-mobile-fund-identity">
-                              <span className="feed-mobile-fund-symbol">{item.symbol}</span>
+                              <span className="feed-mobile-fund-symbol-row">
+                                <span className="feed-mobile-fund-symbol">{item.symbol}</span>
+                                {item.asset_type === 'stock' && (
+                                  <StockLogo symbol={item.symbol} size="md" eager={idx < 2} />
+                                )}
+                              </span>
                               <span className="feed-mobile-fund-name">{item.name}</span>
                             </div>
 
@@ -784,8 +897,9 @@ export function ForYouView({
                             name={item.name}
                             sector={item.sector}
                             record={fundamentalsBySymbol[item.symbol]}
+                            statements={financialsBySymbol[item.symbol]}
                             loading={fundamentalsLoading}
-                            near52wHighPct={item.near_52w_high_pct}
+                            statementsLoading={financialsLoading}
                             compact
                             onOpenDetail={() => setDetailItem(item)}
                             onInteract={() => cancelSwipeHintRef.current?.()}
@@ -873,39 +987,40 @@ export function ForYouView({
                   );
                 })}
 
-                {loadingMore && (
-                  <div className="feed-snap-slide" aria-live="polite">
-                    <div className="mobile-tv-stage is-placeholder" data-theme={theme}>
-                      <p className="text-muted">Loading next setups...</p>
-                    </div>
+                {isFundamentalView ? (
+                  <div className="feed-mobile-fund-scroll-footer">
+                    <div
+                      ref={mobileSentinelRef}
+                      className="feed-sentinel"
+                      aria-hidden="true"
+                    />
+                    {loadingMore ? (
+                      <span className="num text-muted">Loading more stocks...</span>
+                    ) : hasMore ? (
+                      <button type="button" className="btn-subtle" onClick={onLoadMore}>
+                        Load more stocks ({loadedItems.length} of {displayTotal})
+                      </button>
+                    ) : (
+                      <span className="num text-muted">
+                        All {displayTotal} ranked stocks loaded
+                      </span>
+                    )}
                   </div>
+                ) : (
+                  loadingMore && (
+                    <div className="feed-snap-slide" aria-live="polite">
+                      <div className="mobile-tv-stage is-placeholder" data-theme={theme}>
+                        <p className="text-muted">Loading next setups...</p>
+                      </div>
+                    </div>
+                  )
                 )}
               </div>
             </div>
           )}
         </div>
 
-        <FundamentalSheetDialog
-          open={effectiveDetailItem !== null}
-          onClose={() => setDetailItem(null)}
-          symbol={effectiveDetailItem?.symbol ?? ''}
-          name={effectiveDetailItem?.name ?? ''}
-          sector={effectiveDetailItem?.sector ?? ''}
-          lastClose={effectiveDetailItem?.last_close ?? null}
-          changePct={effectiveDetailItem?.change_pct ?? null}
-          near52wHighPct={effectiveDetailItem?.near_52w_high_pct ?? null}
-          record={effectiveDetailItem ? fundamentalsBySymbol[effectiveDetailItem.symbol] : null}
-          loading={fundamentalsLoading}
-          onOpenChart={
-            effectiveDetailItem
-              ? () => {
-                  const target = effectiveDetailItem;
-                  setDetailItem(null);
-                  onOpenAndFindSimilar(target);
-                }
-              : undefined
-          }
-        />
+        {detailDialog}
 
         {/* Minimal animated upward double-chevron swipe indicator active only during the 2.4s drag-peek */}
         <div className="feed-swipe-cue" aria-hidden="true">
@@ -1069,8 +1184,11 @@ export function ForYouView({
         )}
 
         {loadedItems.length > 0 && (
-          <div ref={desktopGridRef} className="card-grid feed-grid">
-            {loadedItems.map((item) => {
+          <div
+            ref={desktopGridRef}
+            className={`card-grid feed-grid${isFundamentalView ? ' is-fundamental' : ''}`}
+          >
+            {loadedItems.map((item, idx) => {
               const isUp = item.change_pct >= 0;
               const isExplore = item.recommendation_type === 'explore';
               const isCold = item.recommendation_type === 'cold_start';
@@ -1083,7 +1201,11 @@ export function ForYouView({
               return (
                 <article
                   key={`${item.symbol}-${item.timeframe}-${item.window_end}`}
-                  className={`feed-card${isExplore ? ' is-explore' : ''}`}
+                  className={`feed-card${isExplore ? ' is-explore' : ''}${
+                    isFundamentalView
+                      ? ` is-fundamental${idx >= 2 ? ' is-deferred' : ''}`
+                      : ''
+                  }`}
                   data-symbol={item.symbol}
                 >
                   <div className="feed-card-signal">
@@ -1127,7 +1249,12 @@ export function ForYouView({
                       title={`Open ${item.symbol} chart and find similar setups`}
                       onClick={() => onOpenAndFindSimilar(item)}
                     >
-                      <span className="setup-symbol">{item.symbol}</span>
+                      <span className="setup-symbol-row">
+                        <span className="setup-symbol">{item.symbol}</span>
+                        {item.asset_type === 'stock' && (
+                          <StockLogo symbol={item.symbol} size="sm" eager={idx < 6} />
+                        )}
+                      </span>
                       <span className="setup-sector">
                         {isFundamentalView ? item.name : `${item.name} · ${item.sector}`}
                       </span>
@@ -1152,8 +1279,10 @@ export function ForYouView({
                       name={item.name}
                       sector={item.sector}
                       record={fundamentalsBySymbol[item.symbol]}
+                      statements={financialsBySymbol[item.symbol]}
                       loading={fundamentalsLoading}
-                      near52wHighPct={item.near_52w_high_pct}
+                      statementsLoading={financialsLoading}
+                      onOpenDetail={() => setDetailItem(item)}
                     />
                   ) : (
                     <>
@@ -1284,6 +1413,8 @@ export function ForYouView({
           </div>
         )}
       </div>
+
+      {detailDialog}
     </div>
   );
 }

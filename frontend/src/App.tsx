@@ -56,6 +56,7 @@ import { SimilarSetupsPanel } from './components/SimilarSetupsPanel';
 import { IndicatorsPopover } from './components/IndicatorsPopover';
 import { LayoutsControl } from './components/LayoutsControl';
 import { BrandLogo } from './components/BrandLogo';
+import { StockLogo } from './components/StockLogo';
 import { AccountMenu } from './components/AccountMenu';
 import { MobileHeaderMenu } from './components/MobileHeaderMenu';
 import { useAuth } from './firebase/useAuth';
@@ -1533,7 +1534,17 @@ export function App() {
                 <div className="chart-header">
                   <div className="chart-header-top">
                     <div className="symbol-block">
-                      <h1 className="symbol-title">{chartData?.symbol ?? symbol}</h1>
+                      <div className="symbol-title-row">
+                        <h1 className="symbol-title">{chartData?.symbol ?? symbol}</h1>
+                        {chartData?.asset_type === 'stock' && (
+                          <StockLogo
+                            symbol={chartData.symbol}
+                            size="lg"
+                            eager
+                            className="chart-header-logo"
+                          />
+                        )}
+                      </div>
 
                       {mainStats && (
                         <div className="price-readout">
@@ -1853,6 +1864,7 @@ export function App() {
               <ForYouView
                 isActive={activeTab === 'for-you'}
                 data={forYouData}
+                universeBySymbol={universeBySymbol}
                 loading={forYouLoading}
                 loadingMore={forYouLoadingMore}
                 hasMore={feedHasMore}

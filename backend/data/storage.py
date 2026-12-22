@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import logging
 import math
 import os
@@ -20,6 +22,7 @@ import pandas as pd
 
 from .corporate_actions import CorporateAction
 from .fundamentals import (
+    FINANCIALS_LAST_SYNC_META_KEY,
     FUNDAMENTALS_LAST_SYNC_META_KEY,
     FundamentalRecord,
     apply_price_adjustment,
@@ -42,6 +45,7 @@ __all__ = [
     "DEFAULT_DB_DIR",
     "DEFAULT_SYMBOL",
     "EXTRA_UNIVERSE_DEFINITIONS",
+    "FINANCIAL_STATEMENTS_COLUMNS",
     "FUNDAMENTALS_COLUMNS",
     "INDEX_DEFINITIONS",
     "INDEX_STRIP_DEFINITIONS",
@@ -84,7 +88,33 @@ FUNDAMENTALS_COLUMNS: tuple[str, ...] = (
     "dividend_yield_pct",
     "eps_ttm",
     "profit_margin_pct",
+    "roce_pct",
+    "operating_margin_pct",
+    "book_value",
+    "sales_cagr_3y_pct",
     "ref_price",
+    "source",
+    "updated_at",
+)
+_FUNDAMENTALS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("roce_pct", "REAL"),
+    ("operating_margin_pct", "REAL"),
+    ("book_value", "REAL"),
+    ("sales_cagr_3y_pct", "REAL"),
+)
+_UPDATABLE_FUNDAMENTAL_METRICS: tuple[str, ...] = (
+    "roce_pct",
+    "operating_margin_pct",
+    "book_value",
+    "sales_cagr_3y_pct",
+)
+FINANCIAL_STATEMENTS_COLUMNS: tuple[str, ...] = (
+    "symbol",
+    "basis",
+    "unit",
+    "profit_loss_json",
+    "balance_sheet_json",
+    "cash_flow_json",
     "source",
     "updated_at",
 )
@@ -138,6 +168,91 @@ def _coerce_fundamental_db_row(
     row["source"] = str(row.get("source") or "metadata_only").strip().lower() or "metadata_only"
     row["updated_at"] = str(row.get("updated_at") or default_updated_at).strip() or default_updated_at
     return row
+
+
+def _serialize_statement_json(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        stripped = val.strip()
+        return stripped or None
+    if hasattr(val, "to_dict") and callable(val.to_dict):
+        val = val.to_dict()
+    elif hasattr(val, "model_dump") and callable(val.model_dump):
+        val = val.model_dump()
+    return json.dumps(val, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _deserialize_statement_json(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return copy.deepcopy(raw)
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _coerce_financial_statements_db_row(
+    record: Any,
+    default_updated_at: str,
+) -> dict[str, Any]:
+    if hasattr(record, "to_db_row") and callable(record.to_db_row):
+        raw = dict(record.to_db_row())
+    elif hasattr(record, "to_dict") and callable(record.to_dict):
+        raw = dict(record.to_dict())
+    elif hasattr(record, "model_dump") and callable(record.model_dump):
+        raw = dict(record.model_dump())
+    elif isinstance(record, Mapping):
+        raw = dict(record)
+    else:
+        raise TypeError(f"Unsupported financial statements record type: {type(record)!r}")
+
+    sym_raw = str(raw.get("symbol") or "").strip()
+    if not sym_raw:
+        raise ValueError("Financial statements record missing required 'symbol'.")
+    canonical = normalize_symbol(sym_raw)
+
+    basis_raw = str(raw.get("basis") or "consolidated").strip().lower()
+    basis = "standalone" if basis_raw == "standalone" else "consolidated"
+    unit = str(raw.get("unit") or "₹ Cr").strip() or "₹ Cr"
+    source_raw = str(raw.get("source") or "screener").strip().lower()
+    source = source_raw if source_raw in ("screener", "yfinance", "none") else "screener"
+    updated_at = str(raw.get("updated_at") or default_updated_at).strip() or default_updated_at
+
+    pl_json = (
+        _serialize_statement_json(raw["profit_loss_json"])
+        if "profit_loss_json" in raw and raw["profit_loss_json"] is not None
+        else _serialize_statement_json(raw.get("profit_loss"))
+    )
+    bs_json = (
+        _serialize_statement_json(raw["balance_sheet_json"])
+        if "balance_sheet_json" in raw and raw["balance_sheet_json"] is not None
+        else _serialize_statement_json(raw.get("balance_sheet"))
+    )
+    cf_json = (
+        _serialize_statement_json(raw["cash_flow_json"])
+        if "cash_flow_json" in raw and raw["cash_flow_json"] is not None
+        else _serialize_statement_json(raw.get("cash_flow"))
+    )
+
+    return {
+        "symbol": canonical,
+        "basis": basis,
+        "unit": unit,
+        "profit_loss_json": pl_json,
+        "balance_sheet_json": bs_json,
+        "cash_flow_json": cf_json,
+        "source": source,
+        "updated_at": updated_at,
+    }
 
 
 @dataclass
@@ -316,6 +431,7 @@ class MarketDataStore:
         self._lock = threading.RLock()
         self._universe: dict[str, SymbolInfo] = {}
         self._fundamentals: dict[str, dict[str, Any]] = {}
+        self._financial_statements: dict[str, dict[str, Any]] = {}
         self._corporate_actions: dict[tuple[str, str], dict[str, Any]] = {}
         self._ohlcv_1d: dict[str, pd.DataFrame] = {}
         self._ohlcv_1w: dict[str, pd.DataFrame] = {}
@@ -365,8 +481,22 @@ class MarketDataStore:
                     dividend_yield_pct REAL,
                     eps_ttm REAL,
                     profit_margin_pct REAL,
+                    roce_pct REAL,
+                    operating_margin_pct REAL,
+                    book_value REAL,
+                    sales_cagr_3y_pct REAL,
                     ref_price REAL,
                     source TEXT NOT NULL DEFAULT 'metadata_only',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS financial_statements (
+                    symbol TEXT PRIMARY KEY REFERENCES symbols(symbol) ON DELETE CASCADE,
+                    basis TEXT NOT NULL DEFAULT 'consolidated',
+                    unit TEXT NOT NULL DEFAULT '₹ Cr',
+                    profit_loss_json TEXT,
+                    balance_sheet_json TEXT,
+                    cash_flow_json TEXT,
+                    source TEXT NOT NULL DEFAULT 'screener',
                     updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS corporate_actions (
@@ -389,6 +519,15 @@ class MarketDataStore:
                 );
                 """
             )
+            existing_fund_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(fundamentals)").fetchall()
+            }
+            for col_name, col_type in _FUNDAMENTALS_MIGRATION_COLUMNS:
+                if col_name not in existing_fund_cols:
+                    conn.execute(
+                        f"ALTER TABLE fundamentals ADD COLUMN {col_name} {col_type}"
+                    )
 
     def set_meta(self, key: str, value: str) -> None:
         with self._lock:
@@ -443,6 +582,7 @@ class MarketDataStore:
                 self._meta_kv = {str(r["key"]): str(r["value"]) for r in meta_rows}
 
             self._load_fundamentals()
+            self._load_financial_statements()
             self._load_corporate_actions()
             self._ohlcv_1d = self._load_parquet_by_symbol(self.ohlcv_1d_path)
             self._ohlcv_1h = self._load_parquet_by_symbol(self.ohlcv_1h_path)
@@ -619,14 +759,16 @@ class MarketDataStore:
                     INSERT INTO fundamentals (
                         symbol, instrument_type, industry, summary, headquarters, website,
                         market_cap_cr, pe_ratio, pb_ratio, roe_pct, debt_to_equity,
-                        dividend_yield_pct, eps_ttm, profit_margin_pct, ref_price,
-                        source, updated_at
+                        dividend_yield_pct, eps_ttm, profit_margin_pct,
+                        roce_pct, operating_margin_pct, book_value, sales_cagr_3y_pct,
+                        ref_price, source, updated_at
                     )
                     VALUES (
                         :symbol, :instrument_type, :industry, :summary, :headquarters, :website,
                         :market_cap_cr, :pe_ratio, :pb_ratio, :roe_pct, :debt_to_equity,
-                        :dividend_yield_pct, :eps_ttm, :profit_margin_pct, :ref_price,
-                        :source, :updated_at
+                        :dividend_yield_pct, :eps_ttm, :profit_margin_pct,
+                        :roce_pct, :operating_margin_pct, :book_value, :sales_cagr_3y_pct,
+                        :ref_price, :source, :updated_at
                     )
                     ON CONFLICT(symbol) DO UPDATE SET
                         instrument_type = excluded.instrument_type,
@@ -642,6 +784,10 @@ class MarketDataStore:
                         dividend_yield_pct = excluded.dividend_yield_pct,
                         eps_ttm = excluded.eps_ttm,
                         profit_margin_pct = excluded.profit_margin_pct,
+                        roce_pct = excluded.roce_pct,
+                        operating_margin_pct = excluded.operating_margin_pct,
+                        book_value = excluded.book_value,
+                        sales_cagr_3y_pct = excluded.sales_cagr_3y_pct,
                         ref_price = excluded.ref_price,
                         source = excluded.source,
                         updated_at = excluded.updated_at
@@ -659,6 +805,205 @@ class MarketDataStore:
             for row in prepared:
                 self._fundamentals[row["symbol"]] = dict(row)
             return len(prepared)
+
+    def update_fundamental_metrics(
+        self,
+        updates: Mapping[str, Any],
+    ) -> int:
+        """Merge non-None supplemental metrics into existing `fundamentals` rows."""
+        if not updates:
+            return 0
+        synced_at = _utc_now_iso_z()
+        updated_count = 0
+
+        with self._lock:
+            existing_updates: list[tuple[dict[str, float], str]] = []
+            new_rows: list[dict[str, Any]] = []
+
+            for raw_sym, metric_obj in updates.items():
+                canonical = normalize_symbol(str(raw_sym))
+                if not canonical:
+                    continue
+                fields: dict[str, float] = {}
+                for col in _UPDATABLE_FUNDAMENTAL_METRICS:
+                    if isinstance(metric_obj, Mapping):
+                        val = metric_obj.get(col)
+                    else:
+                        val = getattr(metric_obj, col, None)
+                    if val is None or isinstance(val, bool):
+                        continue
+                    try:
+                        fval = float(val)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(fval):
+                        fields[col] = round(fval, 2)
+                if not fields:
+                    continue
+
+                if canonical in self._fundamentals:
+                    existing_updates.append((fields, canonical))
+                elif canonical in self._universe:
+                    base = build_metadata_only_record(
+                        self._universe[canonical], updated_at=synced_at
+                    )
+                    row = base.to_db_row()
+                    row["source"] = "screener"
+                    row.update(fields)
+                    new_rows.append(row)
+
+            if not existing_updates and not new_rows:
+                return 0
+
+            with self._connect_meta() as conn:
+                for fields, sym in existing_updates:
+                    set_clause = ", ".join(f"{col} = ?" for col in fields)
+                    params = [*fields.values(), sym]
+                    conn.execute(
+                        f"UPDATE fundamentals SET {set_clause} WHERE symbol = ?",
+                        params,
+                    )
+                    updated_count += 1
+                if new_rows:
+                    conn.executemany(
+                        """
+                        INSERT INTO fundamentals (
+                            symbol, instrument_type, industry, summary, headquarters, website,
+                            market_cap_cr, pe_ratio, pb_ratio, roe_pct, debt_to_equity,
+                            dividend_yield_pct, eps_ttm, profit_margin_pct,
+                            roce_pct, operating_margin_pct, book_value, sales_cagr_3y_pct,
+                            ref_price, source, updated_at
+                        )
+                        VALUES (
+                            :symbol, :instrument_type, :industry, :summary, :headquarters, :website,
+                            :market_cap_cr, :pe_ratio, :pb_ratio, :roe_pct, :debt_to_equity,
+                            :dividend_yield_pct, :eps_ttm, :profit_margin_pct,
+                            :roce_pct, :operating_margin_pct, :book_value, :sales_cagr_3y_pct,
+                            :ref_price, :source, :updated_at
+                        )
+                        ON CONFLICT(symbol) DO UPDATE SET
+                            roce_pct = COALESCE(excluded.roce_pct, fundamentals.roce_pct),
+                            operating_margin_pct = COALESCE(excluded.operating_margin_pct, fundamentals.operating_margin_pct),
+                            book_value = COALESCE(excluded.book_value, fundamentals.book_value),
+                            sales_cagr_3y_pct = COALESCE(excluded.sales_cagr_3y_pct, fundamentals.sales_cagr_3y_pct)
+                        """,
+                        new_rows,
+                    )
+                    updated_count += len(new_rows)
+
+            self._load_fundamentals()
+            return updated_count
+
+    def _load_financial_statements(self) -> None:
+        cols = ", ".join(FINANCIAL_STATEMENTS_COLUMNS)
+        with self._connect_meta() as conn:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='financial_statements'"
+            ).fetchone()
+            if not has_tbl:
+                self._financial_statements = {}
+                return
+            rows = conn.execute(f"SELECT {cols} FROM financial_statements").fetchall()
+        loaded: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            sym = normalize_symbol(str(row["symbol"]))
+            loaded[sym] = {
+                "symbol": sym,
+                "basis": str(row["basis"] or "consolidated"),
+                "unit": str(row["unit"] or "₹ Cr"),
+                "profit_loss": _deserialize_statement_json(row["profit_loss_json"]),
+                "balance_sheet": _deserialize_statement_json(row["balance_sheet_json"]),
+                "cash_flow": _deserialize_statement_json(row["cash_flow_json"]),
+                "source": str(row["source"] or "screener"),
+                "updated_at": str(row["updated_at"]) if row["updated_at"] else None,
+            }
+        self._financial_statements = loaded
+
+    def save_financial_statements(
+        self,
+        records: Iterable[Any],
+        *,
+        last_sync_iso: str | None = None,
+        update_sync_meta: bool = True,
+    ) -> int:
+        """Atomically upsert 5-year financial statement bundles into SQLite."""
+        synced_at = _utc_now_iso_z()
+        prepared = [_coerce_financial_statements_db_row(rec, synced_at) for rec in records]
+        if not prepared:
+            return 0
+
+        meta_ts = last_sync_iso.strip() if isinstance(last_sync_iso, str) and last_sync_iso.strip() else (
+            synced_at if update_sync_meta else None
+        )
+
+        with self._lock:
+            with self._connect_meta() as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO financial_statements (
+                        symbol, basis, unit, profit_loss_json, balance_sheet_json,
+                        cash_flow_json, source, updated_at
+                    )
+                    VALUES (
+                        :symbol, :basis, :unit, :profit_loss_json, :balance_sheet_json,
+                        :cash_flow_json, :source, :updated_at
+                    )
+                    ON CONFLICT(symbol) DO UPDATE SET
+                        basis = excluded.basis,
+                        unit = excluded.unit,
+                        profit_loss_json = excluded.profit_loss_json,
+                        balance_sheet_json = excluded.balance_sheet_json,
+                        cash_flow_json = excluded.cash_flow_json,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at
+                    """,
+                    prepared,
+                )
+                if meta_ts is not None:
+                    conn.execute(
+                        "INSERT INTO sync_meta (key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (FINANCIALS_LAST_SYNC_META_KEY, meta_ts),
+                    )
+            if meta_ts is not None:
+                self._meta_kv[FINANCIALS_LAST_SYNC_META_KEY] = meta_ts
+            for row in prepared:
+                sym = row["symbol"]
+                self._financial_statements[sym] = {
+                    "symbol": sym,
+                    "basis": row["basis"],
+                    "unit": row["unit"],
+                    "profit_loss": _deserialize_statement_json(row["profit_loss_json"]),
+                    "balance_sheet": _deserialize_statement_json(row["balance_sheet_json"]),
+                    "cash_flow": _deserialize_statement_json(row["cash_flow_json"]),
+                    "source": row["source"],
+                    "updated_at": row["updated_at"],
+                }
+            return len(prepared)
+
+    def get_financial_statements(self, symbol: str) -> dict[str, Any] | None:
+        """Return parsed financial statement bundle for a single symbol, or None."""
+        canonical = normalize_symbol(symbol)
+        with self._lock:
+            rec = self._financial_statements.get(canonical)
+            return copy.deepcopy(rec) if rec is not None else None
+
+    def get_all_financial_statements(self) -> dict[str, dict[str, Any]]:
+        """Return all stored financial statement bundles in canonical universe order."""
+        with self._lock:
+            ordered: dict[str, dict[str, Any]] = {}
+            for info in self._universe.values():
+                rec = self._financial_statements.get(info.symbol)
+                if rec is not None:
+                    ordered[info.symbol] = copy.deepcopy(rec)
+            for sym, rec in self._financial_statements.items():
+                if sym not in ordered:
+                    ordered[sym] = copy.deepcopy(rec)
+            return ordered
+
+    def get_financials_last_sync(self) -> str | None:
+        """Return the ISO-8601 UTC timestamp of the last financial statements refresh."""
+        return self.get_meta(FINANCIALS_LAST_SYNC_META_KEY)
 
     def get_stored_fundamentals(self) -> dict[str, dict[str, Any]]:
         """Return raw SQLite fundamental rows (without synthesized fallbacks)."""
@@ -1145,10 +1490,12 @@ class MarketDataStore:
             dirty_1d = False
             dirty_1h = False
             dirty_fundamentals = False
+            dirty_statements = False
             dirty_symbols = False
 
             ledger_rows_to_write: list[dict[str, Any]] = []
-            fund_updates: list[tuple[float, float | None, str]] = []
+            fund_updates: list[tuple[float, float | None, float | None, str]] = []
+            statement_pl_updates: list[tuple[str, str]] = []
             isin_updates: list[tuple[str, str]] = []
             applied_summaries: list[dict[str, Any]] = []
             skipped_summaries: list[dict[str, Any]] = []
@@ -1320,16 +1667,16 @@ class MarketDataStore:
                         else:
                             note_parts.append("1h_already_adjusted")
 
-                # 3. Scale-guarded fundamentals adjustment (ref_price & eps_ttm only if pre-action)
+                # 3. Scale-guarded fundamentals adjustment (ref_price, eps_ttm & book_value if pre-action)
                 applied_fundamentals = 0
+                try:
+                    ex_dt_obj: date | None = date.fromisoformat(ex_str)
+                except ValueError:
+                    ex_dt_obj = None
                 fund_row = self._fundamentals.get(sym)
                 if fund_row is not None:
                     raw_ref = fund_row.get("ref_price")
                     updated_ist = self._parse_updated_ist_date(fund_row.get("updated_at"))
-                    try:
-                        ex_dt_obj = date.fromisoformat(ex_str)
-                    except ValueError:
-                        ex_dt_obj = None
                     if (
                         raw_ref is not None
                         and float(raw_ref) > 0.0
@@ -1367,11 +1714,61 @@ class MarketDataStore:
                                     if raw_eps is not None
                                     else None
                                 )
+                                raw_bv = fund_row.get("book_value")
+                                new_bv = (
+                                    round(float(raw_bv) * pf, 2)
+                                    if raw_bv is not None
+                                    else None
+                                )
                                 fund_row["ref_price"] = new_ref
                                 fund_row["eps_ttm"] = new_eps
-                                fund_updates.append((new_ref, new_eps, sym))
+                                fund_row["book_value"] = new_bv
+                                fund_updates.append((new_ref, new_eps, new_bv, sym))
                                 dirty_fundamentals = True
                                 applied_fundamentals = 1
+                                adjusted_symbols.add(sym)
+
+                # 3b. Scale P&L per-share EPS row in financial_statements if pre-action
+                stmt_row = self._financial_statements.get(sym)
+                if (
+                    stmt_row is not None
+                    and cut_str == ex_str
+                    and (applied_1d == 1 or applied_fundamentals == 1)
+                    and ex_dt_obj is not None
+                ):
+                    stmt_updated_ist = self._parse_updated_ist_date(stmt_row.get("updated_at"))
+                    pl_table = stmt_row.get("profit_loss")
+                    if (
+                        stmt_updated_ist is not None
+                        and stmt_updated_ist <= ex_dt_obj
+                        and isinstance(pl_table, dict)
+                        and isinstance(pl_table.get("rows"), list)
+                    ):
+                        pl_copy = copy.deepcopy(pl_table)
+                        eps_modified = False
+                        for r_item in pl_copy["rows"]:
+                            if isinstance(r_item, dict) and r_item.get("key") == "eps":
+                                vals = r_item.get("values")
+                                if isinstance(vals, list):
+                                    new_vals: list[float | None] = []
+                                    for v in vals:
+                                        if v is not None and not isinstance(v, bool):
+                                            try:
+                                                fv = float(v)
+                                                if math.isfinite(fv):
+                                                    new_vals.append(round(fv * pf, 2))
+                                                    eps_modified = True
+                                                    continue
+                                            except (TypeError, ValueError):
+                                                pass
+                                        new_vals.append(None)
+                                    r_item["values"] = new_vals
+                        if eps_modified:
+                            pl_json = _serialize_statement_json(pl_copy)
+                            if pl_json is not None:
+                                stmt_row["profit_loss"] = pl_copy
+                                statement_pl_updates.append((pl_json, sym))
+                                dirty_statements = True
                                 adjusted_symbols.add(sym)
 
                 # 4. Update symbols.isin if an updated ISIN was supplied (e.g., face-value split)
@@ -1421,7 +1818,7 @@ class MarketDataStore:
             if dirty_1h:
                 self._persist_hourly_parquet()
 
-            if ledger_rows_to_write or fund_updates or isin_updates:
+            if ledger_rows_to_write or fund_updates or statement_pl_updates or isin_updates:
                 with self._connect_meta() as conn:
                     if ledger_rows_to_write:
                         conn.executemany(
@@ -1459,8 +1856,13 @@ class MarketDataStore:
                         )
                     if fund_updates:
                         conn.executemany(
-                            "UPDATE fundamentals SET ref_price = ?, eps_ttm = ? WHERE symbol = ?",
+                            "UPDATE fundamentals SET ref_price = ?, eps_ttm = ?, book_value = ? WHERE symbol = ?",
                             fund_updates,
+                        )
+                    if statement_pl_updates:
+                        conn.executemany(
+                            "UPDATE financial_statements SET profit_loss_json = ? WHERE symbol = ?",
+                            statement_pl_updates,
                         )
                     if isin_updates:
                         conn.executemany(
@@ -1472,6 +1874,8 @@ class MarketDataStore:
                 self._load_universe_and_stats()
             if dirty_fundamentals:
                 self._load_fundamentals()
+            if dirty_statements:
+                self._load_financial_statements()
 
             return {
                 "applied": applied_summaries,
@@ -1514,6 +1918,7 @@ class MarketDataStore:
             "hourly_cached_count": len(self._ohlcv_1h),
             "bhavcopy_last_sync": self.get_meta("bhavcopy_last_sync"),
             "fundamentals_last_sync": self.get_fundamentals_last_sync(),
+            "financials_last_sync": self.get_financials_last_sync(),
         }
 
 
