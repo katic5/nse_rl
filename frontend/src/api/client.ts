@@ -9,6 +9,8 @@ import type {
   ForYouItem,
   ForYouMode,
   ForYouResponse,
+  FundamentalRecord,
+  FundamentalsBundleResponse,
   HealthResponse,
   IndicatorConfig,
   LayoutCreateRequest,
@@ -370,6 +372,16 @@ export const api = {
     return request<WatchlistDeleteResponse>(`/watchlist/${encodeURIComponent(canonical)}`, {
       method: 'DELETE',
     });
+  },
+
+  getAllFundamentals(signal?: AbortSignal): Promise<FundamentalsBundleResponse> {
+    if (IS_STATIC_MODE) return staticApi.getAllFundamentals();
+    return request<FundamentalsBundleResponse>('/fundamentals', { signal });
+  },
+
+  getFundamentals(symbol: string, signal?: AbortSignal): Promise<FundamentalRecord> {
+    if (IS_STATIC_MODE) return staticApi.getFundamentals(symbol);
+    return request<FundamentalRecord>(`/fundamentals/${encodeURIComponent(symbol)}`, { signal });
   },
 
   refreshBhavcopy(): Promise<RefreshBhavcopyResponse> {

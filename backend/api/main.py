@@ -19,6 +19,7 @@ from backend.api.db import AppStateDB
 from backend.api.routes_charts import MarketRuntime
 from backend.api.routes_charts import router as charts_router
 from backend.api.routes_feedback import router as feedback_router
+from backend.api.routes_fundamentals import router as fundamentals_router
 from backend.api.routes_layouts import router as layouts_router
 from backend.api.routes_similarity import router as similarity_router
 from backend.api.routes_watchlist import router as watchlist_router
@@ -146,6 +147,7 @@ def create_app(
     )
 
     fastapi_app.include_router(charts_router)
+    fastapi_app.include_router(fundamentals_router)
     fastapi_app.include_router(similarity_router)
     fastapi_app.include_router(feedback_router)
     fastapi_app.include_router(layouts_router)

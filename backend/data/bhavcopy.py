@@ -5,9 +5,14 @@ from __future__ import annotations
 import io
 import json
 import logging
+import random
 import time
 import zipfile
+import zlib
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -25,18 +30,39 @@ from .storage import (
     normalize_symbol,
 )
 
+try:
+    from curl_cffi import curl as _curl_cffi_curl  # type: ignore[import-not-found]
+    from curl_cffi import requests as _curl_requests  # type: ignore[import-not-found]
+except ImportError:
+    _curl_cffi_curl = None
+    _curl_requests = None
+
 logger = logging.getLogger(__name__)
 
 IST = ZoneInfo("Asia/Kolkata")
+MARKET_OPEN_HOUR_IST = 9
+MARKET_OPEN_MINUTE_IST = 15
 EOD_FINALIZED_HOUR_IST = 15
 EOD_FINALIZED_MINUTE_IST = 35
 MAX_HOURLY_BARS_PER_SYMBOL = 450
 
-NSE_HOME_URL = "https://www.nseindia.com"
+OFFICIAL_BHAVCOPY_META_KEY = "official_bhavcopy_latest_date"
+YFINANCE_FALLBACK_SINCE_META_KEY = "yfinance_fallback_since_date"
+
+UDIFF_LAUNCH_DATE = date(2024, 7, 8)
+ZIP_MAGIC = b"PK\x03\x04"
+
+NSE_HOME_URL = "https://www.nseindia.com/"
+NSE_HOLIDAY_API_URL = "https://www.nseindia.com/api/holiday-master?type=trading"
+NSE_HOLIDAY_REFERER = "https://www.nseindia.com/resources/exchange-communication-holidays"
 NSE_ALL_INDICES_URL = "https://www.nseindia.com/api/allIndices"
 NSE_INDEX_HISTORY_URL = "https://www.nseindia.com/api/historicalOR/indicesHistory"
 NSE_UDIFF_URL_TEMPLATE = (
     "https://nsearchives.nseindia.com/content/cm/"
+    "BhavCopy_NSE_CM_0_0_0_{ymd}_F_0000.csv.zip"
+)
+NSE_UDIFF_FALLBACK_URL_TEMPLATE = (
+    "https://archives.nseindia.com/content/cm/"
     "BhavCopy_NSE_CM_0_0_0_{ymd}_F_0000.csv.zip"
 )
 NSE_LEGACY_URL_TEMPLATE = (
@@ -46,15 +72,29 @@ NSE_LEGACY_URL_TEMPLATE = (
 
 NSE_HEADERS: dict[str, str] = {
     "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "application/zip, application/octet-stream, */*; q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
     "Accept-Encoding": "gzip, deflate",
-    "Referer": "https://www.nseindia.com/all-reports",
-    "Connection": "keep-alive",
+    "Referer": NSE_HOME_URL,
+}
+
+NSE_HOME_HEADERS: dict[str, str] = {
+    "User-Agent": NSE_HEADERS["User-Agent"],
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+NSE_HOLIDAY_HEADERS: dict[str, str] = {
+    "User-Agent": NSE_HEADERS["User-Agent"],
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": NSE_HOLIDAY_REFERER,
+    "X-Requested-With": "XMLHttpRequest",
 }
 
 NSE_INDEX_NAME_MAP: dict[str, str] = {
@@ -86,6 +126,50 @@ NSE_INDEX_HISTORY_NAMES: dict[str, str] = {
 
 ALLOWED_EQUITY_SERIES = {"EQ", "BE", "BZ", "SM", "RR"}
 
+MAX_BACKOFF_403_SECONDS = 300.0
+MAX_BACKOFF_TRANSIENT_SECONDS = 240.0
+MIN_FINAL_POLL_SLEEP_SECONDS = 1.0
+
+
+def _collect_curl_exceptions() -> tuple[type[BaseException], ...]:
+    """Collect curl_cffi exception classes defensively across library versions."""
+    candidates: list[Any] = [OSError, TimeoutError]
+    if _curl_requests is not None:
+        candidates.append(getattr(_curl_requests, "RequestsError", None))
+        exceptions_mod = getattr(_curl_requests, "exceptions", None)
+        if exceptions_mod is not None:
+            candidates.append(getattr(exceptions_mod, "RequestException", None))
+            candidates.append(getattr(exceptions_mod, "RequestsError", None))
+        errors_mod = getattr(_curl_requests, "errors", None)
+        if errors_mod is not None:
+            candidates.append(getattr(errors_mod, "RequestsError", None))
+    if _curl_cffi_curl is not None:
+        candidates.append(getattr(_curl_cffi_curl, "CurlError", None))
+
+    unique: list[type[BaseException]] = []
+    for candidate in candidates:
+        if (
+            isinstance(candidate, type)
+            and issubclass(candidate, BaseException)
+            and candidate not in unique
+        ):
+            unique.append(candidate)
+    return tuple(unique)
+
+
+_CURL_EXCEPTIONS = _collect_curl_exceptions()
+
+
+@dataclass(frozen=True)
+class FetchResponse:
+    """Normalized HTTP response returned by `NSEBhavcopyFetcher._request_get`."""
+
+    status_code: int
+    content: bytes
+    content_type: str = ""
+    retry_after: float | None = None
+    error: str = ""
+
 
 def now_ist(now: datetime | None = None) -> datetime:
     """Return the current (or provided) timezone-aware datetime in IST."""
@@ -101,6 +185,18 @@ def today_ist(now: datetime | None = None) -> date:
     return now_ist(now).date()
 
 
+def is_market_hours_ist(now: datetime | None = None) -> bool:
+    """Return True on Mon-Fri during live NSE market hours (09:15 to 15:35 IST)."""
+    current = now_ist(now)
+    if current.weekday() >= 5:
+        return False
+    hm = (current.hour, current.minute)
+    return (MARKET_OPEN_HOUR_IST, MARKET_OPEN_MINUTE_IST) <= hm < (
+        EOD_FINALIZED_HOUR_IST,
+        EOD_FINALIZED_MINUTE_IST,
+    )
+
+
 def is_eod_finalized_ist(bar_date: date, now: datetime | None = None) -> bool:
     """Return True if `bar_date` can be treated as finalized EOD in IST.
 
@@ -114,6 +210,11 @@ def is_eod_finalized_ist(bar_date: date, now: datetime | None = None) -> bool:
     if bar_date > cur_date:
         return False
     return (current.hour, current.minute) >= (EOD_FINALIZED_HOUR_IST, EOD_FINALIZED_MINUTE_IST)
+
+
+def is_muhurat_holiday_description(description: str) -> bool:
+    """Return True when an NSE CM holiday entry denotes a special Muhurat session."""
+    return "*" in description or "muhurat" in description.lower()
 
 
 def list_missing_weekdays(
@@ -155,6 +256,33 @@ def _parse_iso_date(raw: str | None) -> date | None:
         return None
 
 
+def _parse_retry_after(raw_value: str | None) -> float | None:
+    if not raw_value:
+        return None
+    value = raw_value.strip()
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+        if seconds > 0:
+            return min(seconds, MAX_BACKOFF_403_SECONDS)
+        return None
+    except ValueError:
+        pass
+
+    try:
+        retry_dt = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+
+    if retry_dt.tzinfo is None:
+        retry_dt = retry_dt.replace(tzinfo=UTC)
+    delta = (retry_dt - datetime.now(UTC)).total_seconds()
+    if delta > 0:
+        return min(delta, MAX_BACKOFF_403_SECONDS)
+    return None
+
+
 def _inspect_store_dates(
     universe: list[SymbolInfo],
 ) -> tuple[date | None, date | None, dict[str, date]]:
@@ -187,6 +315,11 @@ def build_udiff_url(target_date: date) -> str:
     return NSE_UDIFF_URL_TEMPLATE.format(ymd=target_date.strftime("%Y%m%d"))
 
 
+def build_udiff_fallback_url(target_date: date) -> str:
+    """Return the secondary host NSE UDiFF CM Bhavcopy ZIP URL for `target_date`."""
+    return NSE_UDIFF_FALLBACK_URL_TEMPLATE.format(ymd=target_date.strftime("%Y%m%d"))
+
+
 def build_legacy_url(target_date: date) -> str:
     """Return the legacy NSE CM Bhavcopy ZIP URL for `target_date`."""
     return NSE_LEGACY_URL_TEMPLATE.format(
@@ -194,6 +327,52 @@ def build_legacy_url(target_date: date) -> str:
         mon=target_date.strftime("%b").upper(),
         day=target_date.strftime("%d"),
     )
+
+
+def build_archive_urls(target_date: date) -> list[str]:
+    """Return archive URLs for `target_date` (UDiFF hosts from 2024-07-08; legacy before)."""
+    if target_date >= UDIFF_LAUNCH_DATE:
+        return [build_udiff_url(target_date), build_udiff_fallback_url(target_date)]
+    return [build_legacy_url(target_date)]
+
+
+def validate_bhavcopy_zip_bytes(
+    raw_bytes: bytes,
+    content_type: str = "",
+) -> tuple[bool, str]:
+    """Validate non-HTML Content-Type, ZIP magic bytes, CRC integrity, and non-empty CSV."""
+    ct_lower = content_type.lower()
+    if "text/html" in ct_lower or "xhtml" in ct_lower:
+        return False, f"unexpected HTML Content-Type ({content_type!r})"
+
+    if not raw_bytes or len(raw_bytes) < 4:
+        return False, "payload is empty or shorter than 4 bytes"
+
+    if not raw_bytes.startswith(ZIP_MAGIC):
+        return False, f"missing ZIP magic bytes PK\\x03\\x04 (got {raw_bytes[:4]!r})"
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                return False, f"ZIP CRC verification failed on member {bad_member!r}"
+            csv_infos = [
+                info
+                for info in zf.infolist()
+                if not info.is_dir()
+                and not info.filename.startswith("__MACOSX/")
+                and info.filename.lower().endswith(".csv")
+            ]
+            if not csv_infos:
+                return False, "ZIP archive contains no .csv entry"
+            if all(info.file_size <= 0 for info in csv_infos):
+                return False, "ZIP archive contains only empty .csv entries"
+    except zipfile.BadZipFile as exc:
+        return False, f"invalid ZIP archive: {exc}"
+    except (OSError, RuntimeError, zlib.error) as exc:
+        return False, f"ZIP read error: {exc}"
+
+    return True, ""
 
 
 def parse_bhavcopy_bytes(
@@ -210,11 +389,26 @@ def parse_bhavcopy_bytes(
 
     csv_bytes = raw_bytes
     if raw_bytes[:2] == b"PK":
+        if not raw_bytes.startswith(ZIP_MAGIC):
+            raise zipfile.BadZipFile(
+                "Payload starts with PK but lacks ZIP magic header PK\\x03\\x04"
+            )
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-            csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
-            if not csv_names:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                raise zipfile.BadZipFile(f"Corrupt ZIP member: {bad_member}")
+            csv_infos = [
+                info
+                for info in zf.infolist()
+                if not info.is_dir()
+                and not info.filename.startswith("__MACOSX/")
+                and info.filename.lower().endswith(".csv")
+                and info.file_size > 0
+            ]
+            if not csv_infos:
                 return pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
-            csv_bytes = zf.read(csv_names[0])
+            selected = sorted(csv_infos, key=lambda info: Path(info.filename).name.lower())[0]
+            csv_bytes = zf.read(selected.filename)
 
     df = pd.read_csv(io.BytesIO(csv_bytes), low_memory=False)
     df.columns = [str(c).strip() for c in df.columns]
@@ -284,76 +478,318 @@ def _parse_legacy_df(df: pd.DataFrame) -> pd.DataFrame:
 
 
 class NSEBhavcopyFetcher:
-    """Session-aware fetcher for official NSE CM Bhavcopy archives and NSE indices."""
+    """Persistent session fetcher for official NSE CM Bhavcopy, holidays, and indices.
+
+    Uses ``curl_cffi.requests.Session(impersonate="chrome")`` first for Akamai TLS
+    compatibility, with an automatic fallback to ``requests.Session``. Always uses
+    HTTP ``GET`` (never ``HEAD``).
+    """
 
     def __init__(self, timeout: float = 20.0) -> None:
         self.timeout = timeout
-        self._session = requests.Session()
-        self._session.headers.update(NSE_HEADERS)
+        self._connect_timeout = min(15.0, float(timeout))
+        self._read_timeout = float(timeout)
+        self._backend = "curl_cffi" if _curl_requests is not None else "requests"
+        self._session: Any = None
+        self._primed = False
+        self._cm_holidays_cache: dict[date, str] | None = None
+        self._cm_holidays_fetched = False
+        self.last_fetch_status: str = "ok"
+        self.last_fetch_detail: str = ""
+        self.last_retry_after: float | None = None
+        self._open_session()
+
+    def __enter__(self) -> NSEBhavcopyFetcher:
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.close()
+
+    @property
+    def backend(self) -> str:
+        """Return the active HTTP backend name (`curl_cffi` or `requests`)."""
+        return self._backend
+
+    def _open_session(self) -> None:
+        if self._backend == "curl_cffi" and _curl_requests is not None:
+            try:
+                self._session = _curl_requests.Session(impersonate="chrome")
+                self._primed = False
+                return
+            except Exception as exc:  # pragma: no cover - defensive runtime fallback
+                logger.warning("curl_cffi Session init failed (%s); falling back to requests.", exc)
+                self._backend = "requests"
+
+        session = requests.Session()
+        session.headers.update(NSE_HEADERS)
+        self._session = session
         self._primed = False
 
-    def _prime_session(self) -> None:
-        if self._primed:
-            return
-        try:
-            self._session.get(NSE_HOME_URL, timeout=self.timeout)
-            self._primed = True
-        except requests.RequestException as exc:
-            logger.debug("NSE homepage warm-up failed: %s", exc)
+    def close(self) -> None:
+        """Close the underlying HTTP session and release sockets/handles."""
+        if self._session is not None and hasattr(self._session, "close"):
+            try:
+                self._session.close()
+            except Exception as exc:  # pragma: no cover - defensive cleanup
+                logger.debug("Error closing NSE HTTP session: %s", exc)
+        self._session = None
+        self._primed = False
 
-    def _http_get(self, url: str, extra_headers: dict[str, str] | None = None) -> bytes | None:
+    def reset_session(self) -> None:
+        """Discard the active session (and Akamai cookies) and open a fresh session."""
+        self.close()
+        self._open_session()
+
+    def _prepare_headers(self, extra_headers: dict[str, str] | None = None) -> dict[str, str]:
         headers = dict(NSE_HEADERS)
+        if self._backend == "curl_cffi":
+            # Let curl_cffi negotiate native compression (br/gzip/deflate).
+            headers.pop("Accept-Encoding", None)
         if extra_headers:
             headers.update(extra_headers)
+        return headers
 
+    def _request_get(
+        self,
+        url: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> FetchResponse:
+        if self._session is None:
+            self._open_session()
+
+        headers = self._prepare_headers(extra_headers)
+        timeout_arg = (self._connect_timeout, self._read_timeout)
         try:
-            resp = self._session.get(url, headers=headers, timeout=self.timeout)
-            if resp.status_code == 200 and resp.content:
-                return resp.content
-            if resp.status_code in (401, 403):
-                self._primed = False
-                self._prime_session()
-                resp = self._session.get(url, headers=headers, timeout=self.timeout)
-                if resp.status_code == 200 and resp.content:
-                    return resp.content
-        except requests.RequestException as exc:
-            logger.debug("requests fetch failed for %s: %s", url, exc)
+            resp = self._session.get(
+                url,
+                headers=headers,
+                params=params,
+                timeout=timeout_arg,
+                allow_redirects=True,
+            )
+        except (*_CURL_EXCEPTIONS, requests.RequestException) as exc:
+            logger.debug("%s GET failed for %s: %s", self._backend, url, exc)
+            return FetchResponse(status_code=0, content=b"", error=str(exc))
 
-        # Optional curl_cffi browser TLS impersonation fallback for Akamai-protected NSE routes
-        try:
-            from curl_cffi import requests as curl_requests
+        norm_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+        return FetchResponse(
+            status_code=int(resp.status_code),
+            content=bytes(resp.content or b""),
+            content_type=norm_headers.get("content-type", ""),
+            retry_after=_parse_retry_after(norm_headers.get("retry-after")),
+        )
 
-            with curl_requests.Session(impersonate="chrome") as csession:
-                csession.get(NSE_HOME_URL, timeout=self.timeout)
-                resp2 = csession.get(url, headers=headers, timeout=self.timeout)
-                if resp2.status_code == 200 and resp2.content:
-                    return resp2.content
-        except (ImportError, OSError, RuntimeError) as exc:
-            logger.debug("curl_cffi fetch failed for %s: %s", url, exc)
+    def _prime_session(self) -> bool:
+        if self._primed and self._session is not None:
+            return True
+        resp = self._request_get(NSE_HOME_URL, extra_headers=NSE_HOME_HEADERS)
+        if 200 <= resp.status_code < 400:
+            self._primed = True
+            return True
+        logger.debug(
+            "NSE homepage warm-up failed via %s (status=%d, error=%s).",
+            self._backend,
+            resp.status_code,
+            resp.error,
+        )
+        self._primed = False
+        return False
 
+    def _http_get(self, url: str, extra_headers: dict[str, str] | None = None) -> bytes | None:
+        resp = self._request_get(url, extra_headers=extra_headers)
+        if resp.status_code == 200 and resp.content:
+            return resp.content
+        if resp.status_code in (401, 403):
+            self.reset_session()
+            self._prime_session()
+            retry_resp = self._request_get(url, extra_headers=extra_headers)
+            if retry_resp.status_code == 200 and retry_resp.content:
+                return retry_resp.content
         return None
+
+    def fetch_cm_holidays(self, *, use_cache: bool = True) -> dict[date, str] | None:
+        """Fetch NSE Capital Market (`CM`) trading holidays (`%d-%b-%Y`).
+
+        Returns a mapping `{holiday_date: description}` on success, or `None` on
+        HTTP 403, timeout, or invalid JSON so callers can degrade gracefully.
+        """
+        if use_cache and self._cm_holidays_fetched:
+            return self._cm_holidays_cache
+
+        self._prime_session()
+        resp = self._request_get(NSE_HOLIDAY_API_URL, extra_headers=NSE_HOLIDAY_HEADERS)
+        if resp.status_code == 403:
+            logger.warning(
+                "NSE holiday API returned HTTP 403 (Akamai/WAF); resetting session and "
+                "degrading gracefully."
+            )
+            self.reset_session()
+            self._cm_holidays_fetched = True
+            self._cm_holidays_cache = None
+            return None
+
+        if resp.status_code != 200 or not resp.content:
+            logger.warning(
+                "NSE holiday API unavailable (status=%d, error=%s); degrading gracefully.",
+                resp.status_code,
+                resp.error,
+            )
+            self._cm_holidays_fetched = True
+            self._cm_holidays_cache = None
+            return None
+
+        ct_lower = resp.content_type.lower()
+        if "text/html" in ct_lower or "xhtml" in ct_lower:
+            logger.warning(
+                "NSE holiday API returned HTML (%s); resetting session and degrading gracefully.",
+                resp.content_type,
+            )
+            self.reset_session()
+            self._cm_holidays_fetched = True
+            self._cm_holidays_cache = None
+            return None
+
+        try:
+            payload = json.loads(resp.content.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            logger.warning("NSE holiday API returned invalid JSON (%s); degrading gracefully.", exc)
+            self._cm_holidays_fetched = True
+            self._cm_holidays_cache = None
+            return None
+
+        cm_entries = payload.get("CM") if isinstance(payload, dict) else None
+        if not isinstance(cm_entries, list):
+            logger.warning("NSE holiday API payload missing 'CM' list; degrading gracefully.")
+            self._cm_holidays_fetched = True
+            self._cm_holidays_cache = None
+            return None
+
+        holidays: dict[date, str] = {}
+        for entry in cm_entries:
+            if not isinstance(entry, dict):
+                continue
+            raw_date = str(entry.get("tradingDate", "")).strip()
+            if not raw_date:
+                continue
+            try:
+                parsed_date = datetime.strptime(raw_date, "%d-%b-%Y").date()
+            except ValueError:
+                logger.debug("Skipping unparseable NSE holiday date: %r", raw_date)
+                continue
+            description = str(entry.get("description", "")).strip() or "NSE CM Holiday"
+            holidays[parsed_date] = description
+
+        self._cm_holidays_fetched = True
+        self._cm_holidays_cache = holidays
+        return holidays
 
     def fetch_date(
         self,
         target_date: date,
         symbols_filter: set[str] | None = None,
+        *,
+        allow_weekend: bool = False,
+        retry_on_403: bool = True,
     ) -> pd.DataFrame:
-        """Fetch and parse NSE CM Bhavcopy for a single date (UDiFF first, legacy fallback)."""
-        if target_date.weekday() >= 5:
+        """Fetch and parse NSE CM Bhavcopy for a single date.
+
+        Uses `nsearchives.nseindia.com` primary and `archives.nseindia.com` fallback
+        for UDiFF dates (`>= 2024-07-08`), and legacy URLs strictly before `2024-07-08`.
+        Sets `self.last_fetch_status` to one of:
+        `"ok"`, `"not_ready"`, `"forbidden"`, `"invalid_payload"`, `"transient"`, `"weekend"`.
+        """
+        self.last_retry_after = None
+        if target_date.weekday() >= 5 and not allow_weekend:
+            self.last_fetch_status = "weekend"
+            self.last_fetch_detail = f"{target_date.isoformat()} is a weekend"
             return pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
 
         self._prime_session()
-        for url in (build_udiff_url(target_date), build_legacy_url(target_date)):
-            raw = self._http_get(url)
-            if not raw:
-                continue
-            try:
-                parsed = parse_bhavcopy_bytes(raw, symbols_filter=symbols_filter)
-                if not parsed.empty:
-                    return parsed
-            except (ValueError, zipfile.BadZipFile, KeyError) as exc:
-                logger.warning("Failed parsing Bhavcopy from %s: %s", url, exc)
-        return pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
+        urls = build_archive_urls(target_date)
+
+        def _probe_urls() -> tuple[pd.DataFrame, str, str, float | None]:
+            saw_not_ready = False
+            saw_forbidden = False
+            saw_invalid = False
+            retry_after: float | None = None
+            details: list[str] = []
+
+            for url in urls:
+                resp = self._request_get(url)
+                status = resp.status_code
+                if status == 200:
+                    valid, reason = validate_bhavcopy_zip_bytes(resp.content, resp.content_type)
+                    if not valid:
+                        saw_invalid = True
+                        detail = f"{url} returned invalid HTTP 200 archive: {reason}"
+                        details.append(detail)
+                        logger.warning("%s", detail)
+                        continue
+                    try:
+                        parsed = parse_bhavcopy_bytes(resp.content, symbols_filter=symbols_filter)
+                        if not parsed.empty:
+                            return parsed, "ok", f"downloaded from {url}", None
+                        saw_invalid = True
+                        detail = f"{url} parsed 0 matching equity rows"
+                        details.append(detail)
+                        logger.warning("%s", detail)
+                    except (ValueError, zipfile.BadZipFile, KeyError) as exc:
+                        saw_invalid = True
+                        detail = f"Failed parsing Bhavcopy from {url}: {exc}"
+                        details.append(detail)
+                        logger.warning("%s", detail)
+                    continue
+
+                if status == 404:
+                    saw_not_ready = True
+                    details.append(f"{url} returned HTTP 404")
+                    continue
+
+                if status in (401, 403):
+                    saw_forbidden = True
+                    details.append(f"{url} returned HTTP {status}")
+                    continue
+
+                if status == 429 or 500 <= status <= 599:
+                    if resp.retry_after is not None:
+                        retry_after = (
+                            resp.retry_after
+                            if retry_after is None
+                            else max(retry_after, resp.retry_after)
+                        )
+                    details.append(f"{url} returned HTTP {status}")
+                    continue
+
+                if status == 0:
+                    details.append(f"{url} transport error: {resp.error}")
+                else:
+                    details.append(f"{url} returned HTTP {status}")
+
+            combined = "; ".join(details) or "all archive hosts failed"
+            empty = pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
+            if saw_not_ready:
+                return empty, "not_ready", combined, retry_after
+            if saw_forbidden:
+                return empty, "forbidden", combined, retry_after
+            if saw_invalid:
+                return empty, "invalid_payload", combined, retry_after
+            return empty, "transient", combined, retry_after
+
+        df, outcome, detail, retry_after = _probe_urls()
+        if df.empty and outcome in ("forbidden", "invalid_payload") and retry_on_403:
+            logger.warning(
+                "Resetting NSE session after %s (%s) and retrying once.", outcome, detail
+            )
+            self.reset_session()
+            self._prime_session()
+            df, outcome, detail, retry_after = _probe_urls()
+
+        self.last_fetch_status = outcome
+        self.last_fetch_detail = detail
+        self.last_retry_after = retry_after
+        return df
 
     def fetch_latest_available(
         self,
@@ -433,54 +869,43 @@ class NSEBhavcopyFetcher:
     ) -> pd.DataFrame:
         """Fetch multi-day daily OHLCV history for an NSE index via historicalOR API."""
         records_by_date: dict[str, dict[str, Any]] = {}
-        try:
-            from curl_cffi import requests as curl_requests
-
-            session: Any = curl_requests.Session(impersonate="chrome")
-            use_cm = True
-        except ImportError:
-            session = self._session
-            use_cm = False
-
+        self._prime_session()
         headers = {
             "Accept": "application/json, text/plain, */*",
             "Referer": "https://www.nseindia.com/reports-indices-historical-index-data",
         }
 
-        def _run_chunks(sess: Any) -> None:
-            try:
-                sess.get(NSE_HOME_URL, timeout=self.timeout)
-            except (OSError, RuntimeError, requests.RequestException):
-                pass
-            cur = start_date
-            while cur <= end_date:
-                nxt = min(cur + timedelta(days=chunk_days), end_date)
-                params = {
-                    "indexType": nse_index_name,
-                    "from": cur.strftime("%d-%m-%Y"),
-                    "to": nxt.strftime("%d-%m-%Y"),
-                }
+        cur = start_date
+        while cur <= end_date:
+            nxt = min(cur + timedelta(days=chunk_days), end_date)
+            params = {
+                "indexType": nse_index_name,
+                "from": cur.strftime("%d-%m-%Y"),
+                "to": nxt.strftime("%d-%m-%Y"),
+            }
+            resp = self._request_get(
+                NSE_INDEX_HISTORY_URL,
+                extra_headers=headers,
+                params=params,
+            )
+            if resp.status_code in (401, 403):
+                self.reset_session()
+                self._prime_session()
+                resp = self._request_get(
+                    NSE_INDEX_HISTORY_URL,
+                    extra_headers=headers,
+                    params=params,
+                )
+            if resp.status_code == 200 and resp.content:
                 try:
-                    resp = sess.get(
-                        NSE_INDEX_HISTORY_URL,
-                        params=params,
-                        headers=headers,
-                        timeout=self.timeout,
-                    )
-                    if resp.status_code == 200:
-                        for rec in resp.json().get("data", []):
-                            ts_key = str(rec.get("EOD_TIMESTAMP", ""))
-                            if ts_key:
-                                records_by_date[ts_key] = rec
-                except (OSError, ValueError, RuntimeError, requests.RequestException) as exc:
-                    logger.debug("Index history chunk failed for %s: %s", nse_index_name, exc)
-                cur = nxt + timedelta(days=1)
-
-        if use_cm:
-            with session as sess:
-                _run_chunks(sess)
-        else:
-            _run_chunks(session)
+                    payload = json.loads(resp.content.decode("utf-8", errors="replace"))
+                    for rec in payload.get("data", []):
+                        ts_key = str(rec.get("EOD_TIMESTAMP", ""))
+                        if ts_key:
+                            records_by_date[ts_key] = rec
+                except (json.JSONDecodeError, ValueError) as exc:
+                    logger.debug("Index history JSON failed for %s: %s", nse_index_name, exc)
+            cur = nxt + timedelta(days=1)
 
         if not records_by_date:
             return pd.DataFrame(columns=OHLCV_COLUMNS)
@@ -512,7 +937,136 @@ class NSEBhavcopyFetcher:
             )
         if not rows:
             return pd.DataFrame(columns=OHLCV_COLUMNS)
-        return pd.DataFrame(rows, columns=OHLCV_COLUMNS).sort_values("timestamp").reset_index(drop=True)
+        return (
+            pd.DataFrame(rows, columns=OHLCV_COLUMNS)
+            .sort_values("timestamp")
+            .reset_index(drop=True)
+        )
+
+
+def _compute_poll_delay_seconds(
+    status: str,
+    *,
+    poll_interval_seconds: int,
+    consecutive_403: int,
+    consecutive_transient: int,
+    retry_after: float | None = None,
+) -> float:
+    """Compute a jittered delay separating 404 polling from 403 and 429/5xx backoff."""
+    interval = max(1, int(poll_interval_seconds))
+    if status == "not_ready":
+        return max(1.0, interval * random.uniform(0.85, 1.15))
+
+    base = float(min(max(interval, 5), 60))
+    if status in ("forbidden", "invalid_payload"):
+        exponent = min(max(consecutive_403 - 1, 0), 4)
+        raw = min(base * (2**exponent), MAX_BACKOFF_403_SECONDS)
+        return max(1.0, raw * random.uniform(0.8, 1.25))
+
+    if retry_after is not None and retry_after > 0:
+        return max(1.0, retry_after * random.uniform(1.0, 1.15))
+
+    exponent = min(max(consecutive_transient - 1, 0), 4)
+    raw = min(base * (2**exponent), MAX_BACKOFF_TRANSIENT_SECONDS)
+    return max(1.0, raw * random.uniform(0.8, 1.25))
+
+
+def _fetch_date_with_polling(
+    fetcher: Any,
+    day: date,
+    *,
+    symbols_filter: set[str] | None,
+    allow_weekend: bool,
+    wait_seconds: int,
+    poll_interval_seconds: int,
+) -> tuple[pd.DataFrame, str, str]:
+    """Fetch a trading day's official NSE Bhavcopy with bounded polling and backoff."""
+    is_real_fetcher = isinstance(fetcher, NSEBhavcopyFetcher)
+    bounded_wait = max(0, int(wait_seconds))
+    interval = max(1, int(poll_interval_seconds))
+    start_monotonic = time.monotonic()
+    deadline = start_monotonic + float(bounded_wait)
+
+    attempt = 0
+    consecutive_403 = 0
+    consecutive_transient = 0
+    last_status = "not_ready"
+    last_detail = ""
+
+    while True:
+        attempt += 1
+        if is_real_fetcher:
+            day_df = fetcher.fetch_date(
+                day,
+                symbols_filter=symbols_filter,
+                allow_weekend=allow_weekend,
+                retry_on_403=(bounded_wait == 0),
+            )
+            raw_status = getattr(fetcher, "last_fetch_status", None)
+            last_status = raw_status if isinstance(raw_status, str) else "not_ready"
+            raw_detail = getattr(fetcher, "last_fetch_detail", "")
+            last_detail = raw_detail if isinstance(raw_detail, str) else ""
+            raw_ra = getattr(fetcher, "last_retry_after", None)
+            retry_after = raw_ra if isinstance(raw_ra, (int, float)) else None
+        else:
+            day_df = fetcher.fetch_date(day, symbols_filter=symbols_filter)
+            raw_status = getattr(fetcher, "last_fetch_status", None)
+            last_status = (
+                raw_status
+                if isinstance(raw_status, str)
+                else ("ok" if not day_df.empty else "not_ready")
+            )
+            raw_detail = getattr(fetcher, "last_fetch_detail", "")
+            last_detail = raw_detail if isinstance(raw_detail, str) else ""
+            retry_after = None
+
+        if not day_df.empty:
+            return day_df, "ok", last_detail
+
+        if last_status == "not_ready":
+            consecutive_403 = 0
+            consecutive_transient = 0
+        elif last_status in ("forbidden", "invalid_payload"):
+            consecutive_403 += 1
+            consecutive_transient = 0
+            if is_real_fetcher:
+                fetcher.reset_session()
+        else:
+            consecutive_transient += 1
+            if consecutive_transient >= 2 and is_real_fetcher:
+                fetcher.reset_session()
+
+        remaining = deadline - time.monotonic()
+        if bounded_wait == 0 or remaining <= 0:
+            break
+
+        delay = _compute_poll_delay_seconds(
+            last_status,
+            poll_interval_seconds=interval,
+            consecutive_403=consecutive_403,
+            consecutive_transient=consecutive_transient,
+            retry_after=retry_after,
+        )
+        if delay > remaining:
+            if remaining < MIN_FINAL_POLL_SLEEP_SECONDS:
+                break
+            sleep_for = remaining
+        else:
+            sleep_for = delay
+
+        logger.info(
+            "NSE Bhavcopy for %s returned %s on attempt %d (%s); waiting %.1fs "
+            "(%.1fs left in poll window).",
+            day.isoformat(),
+            last_status,
+            attempt,
+            last_detail or "no detail",
+            sleep_for,
+            remaining,
+        )
+        time.sleep(sleep_for)
+
+    return pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS]), last_status, last_detail
 
 
 def _extract_yf_batch_frames(
@@ -743,12 +1297,26 @@ def sync_latest_bhavcopy(
     force: bool = False,
     now: datetime | None = None,
     fetcher: NSEBhavcopyFetcher | None = None,
+    allow_yfinance_fallback: bool = True,
+    wait_seconds: int = 0,
+    poll_interval_seconds: int = 45,
 ) -> dict[str, Any]:
-    """Gap-free IST daily EOD sync using NSE CM Bhavcopy with resilient yfinance fallback."""
+    """Gap-free IST daily EOD sync using NSE CM Bhavcopy with optional bounded polling."""
     target_store = store or get_store()
     current_now = now_ist(now)
     current_today = current_now.date()
     synced_at = datetime.now(UTC).isoformat()
+
+    # Cap automated runs before 15:35 IST to the previous calendar day so delayed runs
+    # firing after midnight IST (18:30 UTC) never query a future pre-market date.
+    if target_date is None:
+        effective_end_date = (
+            current_today
+            if is_eod_finalized_ist(current_today, current_now)
+            else current_today - timedelta(days=1)
+        )
+    else:
+        effective_end_date = target_date
 
     universe = target_store.get_universe()
     stock_infos = [item for item in universe if item.asset_type == "stock"]
@@ -758,12 +1326,28 @@ def sync_latest_bhavcopy(
     ]
 
     stock_latest, index_latest, existing_by_sym = _inspect_store_dates(universe)
-    latest_candidates = [d for d in (stock_latest, index_latest) if d is not None]
+    official_latest = _parse_iso_date(target_store.get_meta(OFFICIAL_BHAVCOPY_META_KEY))
+    yf_fallback_since = _parse_iso_date(target_store.get_meta(YFINANCE_FALLBACK_SINCE_META_KEY))
+
+    # Keep any date synced only via yfinance_fallback eligible for an official NSE upgrade.
+    if official_latest is not None and stock_latest is not None and official_latest < stock_latest:
+        stock_official_latest: date | None = official_latest
+    elif (
+        official_latest is None
+        and yf_fallback_since is not None
+        and stock_latest is not None
+        and yf_fallback_since <= stock_latest
+    ):
+        stock_official_latest = yf_fallback_since - timedelta(days=1)
+    else:
+        stock_official_latest = stock_latest
+
+    latest_candidates = [d for d in (stock_official_latest, index_latest) if d is not None]
     min_latest = min(latest_candidates) if latest_candidates else None
 
     if target_date is None and not force:
         overall_missing = list_missing_weekdays(
-            min_latest, current_today, max_lookback_days=max_lookback_days
+            min_latest, effective_end_date, max_lookback_days=max_lookback_days
         )
         if not overall_missing:
             latest_str = target_store.get_health_summary().get("latest_date")
@@ -774,217 +1358,362 @@ def sync_latest_bhavcopy(
                 "updated_symbols": 0,
                 "rows_upserted": 0,
                 "latest_date": latest_str,
+                "official_bhavcopy_latest_date": target_store.get_meta(OFFICIAL_BHAVCOPY_META_KEY),
                 "bhavcopy_date": None,
                 "synced_dates": [],
                 "message": (
-                    f"Market data is already up to date through {latest_str or current_today.isoformat()}."
+                    f"Market data is already up to date through "
+                    f"{latest_str or effective_end_date.isoformat()}."
                 ),
                 "synced_at": synced_at,
             }
 
     if target_date is not None:
-        stock_missing_days = [target_date] if target_date.weekday() < 5 else []
-        index_missing_days = list(stock_missing_days)
+        # Explicit target_date allows special weekend sessions (for example Budget Saturdays).
+        stock_missing_days = [target_date]
+        index_missing_days = [target_date]
+        yfinance_missing_days = [target_date]
     else:
         stock_missing_days = list_missing_weekdays(
-            stock_latest, current_today, max_lookback_days=max_lookback_days
+            stock_official_latest, effective_end_date, max_lookback_days=max_lookback_days
+        )
+        yfinance_missing_days = list_missing_weekdays(
+            stock_latest, effective_end_date, max_lookback_days=max_lookback_days
         )
         index_missing_days = list_missing_weekdays(
-            index_latest, current_today, max_lookback_days=max_lookback_days
+            index_latest, effective_end_date, max_lookback_days=max_lookback_days
         )
         if force and not stock_missing_days:
-            stock_missing_days = [_most_recent_weekday(current_today)]
+            forced_day = _most_recent_weekday(effective_end_date)
+            stock_missing_days = [forced_day]
+            yfinance_missing_days = [forced_day]
         if force and not index_missing_days:
-            index_missing_days = [_most_recent_weekday(current_today)]
+            index_missing_days = [_most_recent_weekday(effective_end_date)]
 
-    active_fetcher = fetcher or NSEBhavcopyFetcher()
-    frames_to_upsert: list[pd.DataFrame] = []
-    official_equity_keys: set[tuple[str, date]] = set()
-    official_index_keys: set[tuple[str, date]] = set()
-    nse_bhav_dates: list[date] = []
-    equity_source: str | None = None
-
-    # 1. Fetch official NSE CM Bhavcopy for every missing weekday (oldest to newest)
-    bhav_frames: list[pd.DataFrame] = []
-    for day in stock_missing_days:
-        day_df = active_fetcher.fetch_date(day, symbols_filter=stock_symbols or None)
-        if not day_df.empty:
-            bhav_frames.append(day_df)
-            nse_bhav_dates.append(day)
-            for row in day_df.itertuples(index=False):
-                official_equity_keys.add((str(row.symbol), pd.Timestamp(row.timestamp).date()))
-
-    if bhav_frames:
-        bhav_combined = pd.concat(bhav_frames, ignore_index=True)
-        frames_to_upsert.append(bhav_combined)
-        equity_source = "nse_bhavcopy"
-    elif stock_missing_days and stock_infos:
-        # 2. Resilient yfinance daily fallback when NSE CM Bhavcopy returns 0 equity rows
-        logger.warning(
-            "Official NSE CM Bhavcopy returned 0 rows for %s; trying batched yfinance fallback.",
-            [d.isoformat() for d in stock_missing_days],
-        )
-        yf_eq_df = _fetch_recent_equities_yfinance(
-            stock_infos=stock_infos,
-            existing_latest_by_sym=existing_by_sym,
-            max_date=current_today,
-            current_now=current_now,
-            official_keys=official_equity_keys,
-            target_date=target_date,
-            force=force,
-            period="10d",
-            batch_size=50,
-        )
-        if not yf_eq_df.empty:
-            frames_to_upsert.append(yf_eq_df)
-            equity_source = "yfinance_fallback"
-
-    # 3. Fetch official NSE indices (latest snapshot + multi-day history backfill if >1 day behind)
-    # Also finalize today's index EOD closes if equities just synced today after market close.
-    equity_synced_today = (
-        current_today in nse_bhav_dates
-        or (
-            equity_source == "yfinance_fallback"
-            and is_eod_finalized_ist(current_today, current_now)
-            and current_today in stock_missing_days
-        )
-    )
-    effective_index_days = list(index_missing_days)
-    force_index_today = False
-    if equity_synced_today and current_today not in effective_index_days:
-        effective_index_days.append(current_today)
-        force_index_today = True
-
-    idx_frames: list[pd.DataFrame] = []
-    if effective_index_days:
-        if len(effective_index_days) > 1 or (target_date is not None and target_date < current_today):
-            start_idx_dt = min(effective_index_days)
-            end_idx_dt = max(effective_index_days)
-            for idx_sym in index_symbols_in_store:
-                nse_name = NSE_INDEX_HISTORY_NAMES.get(idx_sym)
-                if not nse_name:
-                    continue
-                hist_df = active_fetcher.fetch_nse_index_history(
-                    nse_name, start_idx_dt, end_idx_dt
-                )
-                if not hist_df.empty:
-                    part = hist_df.copy()
-                    part.insert(0, "symbol", idx_sym)
-                    filtered_hist = _filter_new_bars(
-                        part,
-                        existing_latest_by_sym=existing_by_sym,
-                        max_date=current_today,
-                        target_date=target_date,
-                        force=force or force_index_today,
-                    )
-                    if not filtered_hist.empty:
-                        idx_frames.append(filtered_hist)
-                        for row in filtered_hist.itertuples(index=False):
-                            official_index_keys.add(
-                                (str(row.symbol), pd.Timestamp(row.timestamp).date())
-                            )
-
-        latest_idx_df = active_fetcher.fetch_nse_indices_latest()
-        if not latest_idx_df.empty:
-            filtered_latest = _filter_new_bars(
-                latest_idx_df,
-                existing_latest_by_sym=existing_by_sym,
-                max_date=current_today,
-                target_date=target_date,
-                force=force or force_index_today,
-            )
-            if not filtered_latest.empty:
-                idx_frames.append(filtered_latest)
-                for row in filtered_latest.itertuples(index=False):
-                    official_index_keys.add((str(row.symbol), pd.Timestamp(row.timestamp).date()))
-
-        if idx_frames:
-            frames_to_upsert.append(pd.concat(idx_frames, ignore_index=True))
-
-        # 4. Refresh SENSEX + any benchmark index still missing requested dates via yfinance (10d)
-        covered_latest_day = max(effective_index_days)
-        indices_needing_yf = [
-            sym
-            for sym in index_symbols_in_store
-            if sym == "SENSEX"
-            or (sym, covered_latest_day) not in official_index_keys
-            or len(effective_index_days) > 1
-        ]
-        if indices_needing_yf:
-            yf_idx_df = _fetch_recent_indices_yfinance(
-                target_store,
-                indices_needing_yf,
-                period="10d",
-                existing_latest_by_sym=existing_by_sym,
-                max_date=current_today,
-                current_now=current_now,
-                official_keys=official_index_keys,
-                target_date=target_date,
-                force=force or force_index_today,
-            )
-            if not yf_idx_df.empty:
-                frames_to_upsert.append(yf_idx_df)
-
-    if not frames_to_upsert:
-        latest_str = target_store.get_health_summary().get("latest_date")
-        return {
-            "status": "ok",
-            "source": "none",
-            "already_up_to_date": True,
-            "updated_symbols": 0,
-            "rows_upserted": 0,
-            "latest_date": latest_str,
-            "bhavcopy_date": None,
-            "synced_dates": [],
-            "message": (
-                "No new trading session data published (market holiday, pre-close, or already current)."
-            ),
-            "synced_at": synced_at,
-        }
-
-    combined = pd.concat(frames_to_upsert, ignore_index=True)
-    # Deduplicate keeping first so official NSE rows take precedence over any fallback row
-    combined["timestamp"] = pd.to_datetime(combined["timestamp"]).dt.normalize()
-    combined = combined.drop_duplicates(subset=["symbol", "timestamp"], keep="first")
-
-    synced_dates = sorted({pd.Timestamp(ts).date() for ts in combined["timestamp"]})
-    result = target_store.upsert_daily_bars(combined, source="bhavcopy")
-
-    bhav_date_str = max(nse_bhav_dates).isoformat() if nse_bhav_dates else None
-    if equity_source == "nse_bhavcopy":
-        resolved_source = "nse_bhavcopy"
-        status = "ok"
-        msg = (
-            f"Synced official NSE Bhavcopy ({', '.join(d.isoformat() for d in sorted(nse_bhav_dates))}) "
-            f"for {result['symbols_updated']} symbols ({result['rows_upserted']} bars)."
-        )
-    elif equity_source == "yfinance_fallback":
-        resolved_source = "yfinance_fallback"
-        status = "ok"
-        msg = (
-            f"Synced EOD bars via yfinance fallback ({', '.join(d.isoformat() for d in synced_dates)}) "
-            f"for {result['symbols_updated']} symbols ({result['rows_upserted']} bars)."
-        )
-    else:
-        resolved_source = "indices_only"
-        status = "partial"
-        msg = (
-            f"Refreshed {result['symbols_updated']} index symbols; "
-            "no new equity Bhavcopy rows were available."
-        )
-
-    return {
-        "status": status,
-        "source": resolved_source,
-        "already_up_to_date": False,
-        "updated_symbols": int(result["symbols_updated"]),
-        "rows_upserted": int(result["rows_upserted"]),
-        "latest_date": result["latest_date"],
-        "bhavcopy_date": bhav_date_str,
-        "synced_dates": [d.isoformat() for d in synced_dates],
-        "message": msg,
-        "synced_at": result["synced_at"],
+    upgrade_dates = {
+        day for day in stock_missing_days if stock_latest is not None and day <= stock_latest
     }
+
+    owns_fetcher = fetcher is None
+    active_fetcher: Any = fetcher if fetcher is not None else NSEBhavcopyFetcher()
+    try:
+        # Check NSE CM holiday calendar on automated runs (bypassed for explicit target_date/force).
+        skipped_holidays: list[tuple[date, str]] = []
+        if target_date is None and not force and isinstance(active_fetcher, NSEBhavcopyFetcher):
+            cm_holidays = active_fetcher.fetch_cm_holidays()
+            if isinstance(cm_holidays, dict):
+                filtered_stock_days: list[date] = []
+                for day in stock_missing_days:
+                    desc = cm_holidays.get(day)
+                    if desc is not None and not is_muhurat_holiday_description(desc):
+                        logger.info(
+                            "Skipping %s (%s): confirmed NSE CM trading holiday.",
+                            day.isoformat(),
+                            desc,
+                        )
+                        skipped_holidays.append((day, desc))
+                        continue
+                    if desc is not None:
+                        logger.info(
+                            "NSE CM holiday calendar lists %s (%s) as a Muhurat session; "
+                            "polling official archive.",
+                            day.isoformat(),
+                            desc,
+                        )
+                    filtered_stock_days.append(day)
+
+                skipped_day_set = {day for day, _ in skipped_holidays}
+                stock_missing_days = filtered_stock_days
+                yfinance_missing_days = [
+                    d for d in yfinance_missing_days if d not in skipped_day_set
+                ]
+                index_missing_days = [d for d in index_missing_days if d not in skipped_day_set]
+
+                if skipped_holidays and not stock_missing_days and not index_missing_days:
+                    latest_str = target_store.get_health_summary().get("latest_date")
+                    holiday_summary = ", ".join(
+                        f"{d.isoformat()} ({desc})" for d, desc in skipped_holidays
+                    )
+                    return {
+                        "status": "holiday",
+                        "source": "none",
+                        "already_up_to_date": True,
+                        "updated_symbols": 0,
+                        "rows_upserted": 0,
+                        "latest_date": latest_str,
+                        "official_bhavcopy_latest_date": target_store.get_meta(
+                            OFFICIAL_BHAVCOPY_META_KEY
+                        ),
+                        "bhavcopy_date": None,
+                        "synced_dates": [],
+                        "message": f"Skipped NSE CM trading holiday: {holiday_summary}.",
+                        "synced_at": synced_at,
+                    }
+
+        frames_to_upsert: list[pd.DataFrame] = []
+        official_equity_keys: set[tuple[str, date]] = set()
+        official_index_keys: set[tuple[str, date]] = set()
+        nse_bhav_dates: list[date] = []
+        equity_source: str | None = None
+        last_nse_status = "not_ready"
+        last_nse_detail = ""
+
+        # 1. Fetch official NSE CM Bhavcopy for every missing weekday (oldest to newest).
+        bhav_frames: list[pd.DataFrame] = []
+        latest_requested_day = max(stock_missing_days) if stock_missing_days else None
+        for day in stock_missing_days:
+            should_poll = wait_seconds > 0 and (
+                target_date is not None or day == latest_requested_day
+            )
+            day_df, day_status, day_detail = _fetch_date_with_polling(
+                active_fetcher,
+                day,
+                symbols_filter=stock_symbols or None,
+                allow_weekend=(target_date is not None or force),
+                wait_seconds=wait_seconds if should_poll else 0,
+                poll_interval_seconds=poll_interval_seconds,
+            )
+            last_nse_status = day_status
+            last_nse_detail = day_detail
+            if not day_df.empty:
+                bhav_frames.append(day_df)
+                nse_bhav_dates.append(day)
+                for row in day_df.itertuples(index=False):
+                    official_equity_keys.add(
+                        (str(row.symbol), pd.Timestamp(row.timestamp).date())
+                    )
+
+        if bhav_frames:
+            bhav_combined = pd.concat(bhav_frames, ignore_index=True)
+            frames_to_upsert.append(bhav_combined)
+            equity_source = "nse_bhavcopy"
+        elif stock_missing_days and stock_infos:
+            if not allow_yfinance_fallback:
+                logger.info(
+                    "Official NSE CM Bhavcopy returned 0 rows for %s (status=%s) and "
+                    "allow_yfinance_fallback=False; skipping yfinance fallback.",
+                    [d.isoformat() for d in stock_missing_days],
+                    last_nse_status,
+                )
+                latest_str = target_store.get_health_summary().get("latest_date")
+                outcome_status = (
+                    "not_ready" if last_nse_status == "not_ready" else "error"
+                )
+                return {
+                    "status": outcome_status,
+                    "source": "none",
+                    "already_up_to_date": False,
+                    "updated_symbols": 0,
+                    "rows_upserted": 0,
+                    "latest_date": latest_str,
+                    "official_bhavcopy_latest_date": target_store.get_meta(
+                        OFFICIAL_BHAVCOPY_META_KEY
+                    ),
+                    "bhavcopy_date": None,
+                    "synced_dates": [],
+                    "message": (
+                        f"Official NSE Bhavcopy not available for "
+                        f"{', '.join(d.isoformat() for d in stock_missing_days)} "
+                        f"({last_nse_status}: {last_nse_detail or 'no rows'}; "
+                        "yfinance fallback disabled)."
+                    ),
+                    "synced_at": synced_at,
+                }
+
+            if yfinance_missing_days or force:
+                # 2. Resilient yfinance daily fallback when NSE CM Bhavcopy returns 0 equity rows
+                logger.warning(
+                    "Official NSE CM Bhavcopy returned 0 rows for %s; trying batched "
+                    "yfinance fallback.",
+                    [d.isoformat() for d in stock_missing_days],
+                )
+                yf_eq_df = _fetch_recent_equities_yfinance(
+                    stock_infos=stock_infos,
+                    existing_latest_by_sym=existing_by_sym,
+                    max_date=effective_end_date,
+                    current_now=current_now,
+                    official_keys=official_equity_keys,
+                    target_date=target_date,
+                    force=force,
+                    period="10d",
+                    batch_size=50,
+                )
+                if not yf_eq_df.empty:
+                    frames_to_upsert.append(yf_eq_df)
+                    equity_source = "yfinance_fallback"
+
+        # 3. Fetch official NSE indices (latest snapshot + multi-day history backfill).
+        # Also refresh index EOD closes if equities just synced/upgraded via official NSE.
+        equity_synced_end_day = effective_end_date in nse_bhav_dates or (
+            equity_source == "yfinance_fallback"
+            and is_eod_finalized_ist(effective_end_date, current_now)
+            and effective_end_date in stock_missing_days
+        )
+        effective_index_days = list(index_missing_days)
+        force_index_refresh = False
+        if equity_synced_end_day and effective_end_date not in effective_index_days:
+            effective_index_days.append(effective_end_date)
+            force_index_refresh = True
+        for upg_day in sorted(upgrade_dates):
+            if upg_day in nse_bhav_dates:
+                if upg_day not in effective_index_days:
+                    effective_index_days.append(upg_day)
+                force_index_refresh = True
+
+        idx_frames: list[pd.DataFrame] = []
+        if effective_index_days:
+            if len(effective_index_days) > 1 or (
+                target_date is not None and target_date < current_today
+            ):
+                start_idx_dt = min(effective_index_days)
+                end_idx_dt = max(effective_index_days)
+                for idx_sym in index_symbols_in_store:
+                    nse_name = NSE_INDEX_HISTORY_NAMES.get(idx_sym)
+                    if not nse_name:
+                        continue
+                    hist_df = active_fetcher.fetch_nse_index_history(
+                        nse_name, start_idx_dt, end_idx_dt
+                    )
+                    if not hist_df.empty:
+                        part = hist_df.copy()
+                        part.insert(0, "symbol", idx_sym)
+                        filtered_hist = _filter_new_bars(
+                            part,
+                            existing_latest_by_sym=existing_by_sym,
+                            max_date=effective_end_date,
+                            target_date=target_date,
+                            force=force or force_index_refresh,
+                        )
+                        if not filtered_hist.empty:
+                            idx_frames.append(filtered_hist)
+                            for row in filtered_hist.itertuples(index=False):
+                                official_index_keys.add(
+                                    (str(row.symbol), pd.Timestamp(row.timestamp).date())
+                                )
+
+            latest_idx_df = active_fetcher.fetch_nse_indices_latest()
+            if not latest_idx_df.empty:
+                filtered_latest = _filter_new_bars(
+                    latest_idx_df,
+                    existing_latest_by_sym=existing_by_sym,
+                    max_date=effective_end_date,
+                    target_date=target_date,
+                    force=force or force_index_refresh,
+                )
+                if not filtered_latest.empty:
+                    idx_frames.append(filtered_latest)
+                    for row in filtered_latest.itertuples(index=False):
+                        official_index_keys.add(
+                            (str(row.symbol), pd.Timestamp(row.timestamp).date())
+                        )
+
+            if idx_frames:
+                frames_to_upsert.append(pd.concat(idx_frames, ignore_index=True))
+
+            # 4. Refresh SENSEX + any benchmark index still missing requested dates via yfinance
+            covered_latest_day = max(effective_index_days)
+            indices_needing_yf = [
+                sym
+                for sym in index_symbols_in_store
+                if sym == "SENSEX"
+                or (sym, covered_latest_day) not in official_index_keys
+                or len(effective_index_days) > 1
+            ]
+            if indices_needing_yf:
+                yf_idx_df = _fetch_recent_indices_yfinance(
+                    target_store,
+                    indices_needing_yf,
+                    period="10d",
+                    existing_latest_by_sym=existing_by_sym,
+                    max_date=effective_end_date,
+                    current_now=current_now,
+                    official_keys=official_index_keys,
+                    target_date=target_date,
+                    force=force or force_index_refresh,
+                )
+                if not yf_idx_df.empty:
+                    frames_to_upsert.append(yf_idx_df)
+
+        if not frames_to_upsert:
+            latest_str = target_store.get_health_summary().get("latest_date")
+            return {
+                "status": "ok",
+                "source": "none",
+                "already_up_to_date": True,
+                "updated_symbols": 0,
+                "rows_upserted": 0,
+                "latest_date": latest_str,
+                "official_bhavcopy_latest_date": target_store.get_meta(
+                    OFFICIAL_BHAVCOPY_META_KEY
+                ),
+                "bhavcopy_date": None,
+                "synced_dates": [],
+                "message": (
+                    "No new trading session data published "
+                    "(market holiday, pre-close, or already current)."
+                ),
+                "synced_at": synced_at,
+            }
+
+        combined = pd.concat(frames_to_upsert, ignore_index=True)
+        # Deduplicate keeping first so official NSE rows take precedence over any fallback row
+        combined["timestamp"] = pd.to_datetime(combined["timestamp"]).dt.normalize()
+        combined = combined.drop_duplicates(subset=["symbol", "timestamp"], keep="first")
+
+        synced_dates = sorted({pd.Timestamp(ts).date() for ts in combined["timestamp"]})
+        result = target_store.upsert_daily_bars(combined, source="bhavcopy")
+
+        bhav_date_str = max(nse_bhav_dates).isoformat() if nse_bhav_dates else None
+        if equity_source == "nse_bhavcopy" and nse_bhav_dates:
+            max_official_date = max(nse_bhav_dates)
+            if official_latest is not None and official_latest > max_official_date:
+                max_official_date = official_latest
+            target_store.set_meta(OFFICIAL_BHAVCOPY_META_KEY, max_official_date.isoformat())
+            resolved_source = "nse_bhavcopy"
+            status = "ok"
+            msg = (
+                f"Synced official NSE Bhavcopy "
+                f"({', '.join(d.isoformat() for d in sorted(nse_bhav_dates))}) "
+                f"for {result['symbols_updated']} symbols ({result['rows_upserted']} bars)."
+            )
+        elif equity_source == "yfinance_fallback":
+            if synced_dates:
+                min_yf_date = min(synced_dates)
+                if yf_fallback_since is None or min_yf_date < yf_fallback_since:
+                    target_store.set_meta(
+                        YFINANCE_FALLBACK_SINCE_META_KEY, min_yf_date.isoformat()
+                    )
+            resolved_source = "yfinance_fallback"
+            status = "ok"
+            msg = (
+                f"Synced EOD bars via yfinance fallback "
+                f"({', '.join(d.isoformat() for d in synced_dates)}) "
+                f"for {result['symbols_updated']} symbols ({result['rows_upserted']} bars)."
+            )
+        else:
+            resolved_source = "indices_only"
+            status = "partial"
+            msg = (
+                f"Refreshed {result['symbols_updated']} index symbols; "
+                "no new equity Bhavcopy rows were available."
+            )
+
+        return {
+            "status": status,
+            "source": resolved_source,
+            "already_up_to_date": False,
+            "updated_symbols": int(result["symbols_updated"]),
+            "rows_upserted": int(result["rows_upserted"]),
+            "latest_date": result["latest_date"],
+            "official_bhavcopy_latest_date": target_store.get_meta(OFFICIAL_BHAVCOPY_META_KEY),
+            "bhavcopy_date": bhav_date_str,
+            "synced_dates": [d.isoformat() for d in synced_dates],
+            "message": msg,
+            "synced_at": result["synced_at"],
+        }
+    finally:
+        if owns_fetcher and hasattr(active_fetcher, "close"):
+            active_fetcher.close()
 
 
 def sync_recent_hourly(
@@ -993,9 +1722,21 @@ def sync_recent_hourly(
     batch_size: int = 50,
     pause_seconds: float = 0.2,
     max_bars_per_symbol: int = MAX_HOURLY_BARS_PER_SYMBOL,
+    *,
+    skip_during_market_hours: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Non-fatal recent 1H bar refresh into `ohlcv_1h.parquet` (skips write if unchanged)."""
     t0 = time.perf_counter()
+    if skip_during_market_hours and is_market_hours_ist(now):
+        return {
+            "status": "skipped_market_hours",
+            "updated_symbols": 0,
+            "new_bars": 0,
+            "elapsed_seconds": 0.0,
+            "message": "Skipped 1H refresh during live NSE market hours (09:15-15:35 IST).",
+        }
+
     target_store = store or get_store()
 
     try:

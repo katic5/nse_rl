@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import threading
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -20,11 +21,13 @@ from backend.api.schemas import (
     CandleBar,
     ChartResponse,
     ChartStats,
+    FundamentalSource,
     HealthResponse,
     IndicatorConfig,
     IndicatorPane,
     IndicatorPoint,
     IndicatorSeries,
+    InstrumentType,
     MiniIndicatorSeries,
     RefreshBhavcopyResponse,
     Timeframe,
@@ -63,6 +66,196 @@ SYMBOL_ALIASES: dict[str, str] = {
 
 MINI_BARS_DEFAULT = 45
 SNAPSHOT_BARS_DEFAULT = 60
+
+_VALID_INSTRUMENT_TYPES: frozenset[str] = frozenset({"equity", "reit", "etf", "index"})
+_VALID_FUNDAMENTAL_SOURCES: frozenset[str] = frozenset(
+    {"yfinance", "yfinance_bo", "nse_index_archive", "metadata_only"}
+)
+_PRICE_ADJUST_MIN_SCALE = 0.65
+_PRICE_ADJUST_MAX_SCALE = 1.50
+
+
+def _infer_instrument_type(meta: dict[str, Any]) -> InstrumentType:
+    """Classify a universe symbol as equity, reit, etf, or index."""
+    asset_type = str(meta.get("asset_type") or "stock")
+    isin = str(meta.get("isin") or "")
+    sector = str(meta.get("sector") or "")
+    name = str(meta.get("name") or "")
+    try:
+        from backend.data.fundamentals import classify_instrument_type
+
+        classified = classify_instrument_type(
+            asset_type=asset_type,
+            isin=isin,
+            sector=sector,
+            name=name,
+        )
+        if classified in _VALID_INSTRUMENT_TYPES:
+            return classified  # type: ignore[return-value]
+    except (ImportError, TypeError, ValueError):
+        pass
+
+    if asset_type.strip().lower() == "index":
+        return "index"
+    isin_upper = isin.strip().upper()
+    sector_lower = sector.strip().lower()
+    name_lower = name.strip().lower()
+    if isin_upper.startswith("INF") or sector_lower == "gold etf" or "etf" in sector_lower:
+        return "etf"
+    if (
+        (len(isin_upper) >= 9 and isin_upper[7:9] == "25")
+        or "reit" in name_lower
+        or "real estate investment trust" in name_lower
+        or "real estate trust" in name_lower
+    ):
+        return "reit"
+    return "equity"
+
+
+def _build_metadata_only_fundamental(sym: str, meta: dict[str, Any]) -> dict[str, Any]:
+    """Synthesize a clean metadata_only FundamentalRecord dict from universe metadata."""
+    return {
+        "symbol": sym,
+        "name": str(meta.get("name") or sym),
+        "instrument_type": _infer_instrument_type(meta),
+        "sector": str(meta.get("sector") or "Other"),
+        "industry": meta.get("industry") or meta.get("sector"),
+        "summary": None,
+        "headquarters": None,
+        "website": None,
+        "market_cap_cr": None,
+        "pe_ratio": None,
+        "pb_ratio": None,
+        "roe_pct": None,
+        "debt_to_equity": None,
+        "dividend_yield_pct": None,
+        "eps_ttm": None,
+        "profit_margin_pct": None,
+        "source": "metadata_only",
+        "updated_at": None,
+        "price_adjusted_date": None,
+    }
+
+
+def _clean_metric_float(val: Any, decimals: int = 2) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    return _clean_optional_float(val, decimals=decimals)
+
+
+def _record_to_public_dict(
+    raw: Any,
+    *,
+    sym: str,
+    meta: dict[str, Any],
+    apply_scale_if_needed: bool = False,
+    latest_date_fallback: str | None = None,
+) -> dict[str, Any]:
+    """Normalize a storage FundamentalRecord or dict into the 19-field API contract."""
+    candidate = raw
+    if apply_scale_if_needed and not isinstance(candidate, dict):
+        last_close = _clean_metric_float(meta.get("last_close"), decimals=4)
+        latest_date = meta.get("latest_date") or latest_date_fallback
+        ref_price = _clean_metric_float(getattr(candidate, "ref_price", None), decimals=4)
+        if (
+            ref_price is not None
+            and ref_price > 0
+            and last_close is not None
+            and last_close > 0
+            and getattr(candidate, "price_adjusted_date", None) is None
+        ):
+            try:
+                from backend.data.fundamentals import apply_price_adjustment
+
+                candidate = apply_price_adjustment(candidate, last_close, latest_date)
+                apply_scale_if_needed = False
+            except (ImportError, TypeError, ValueError):
+                pass
+
+    if hasattr(candidate, "to_public_dict") and callable(candidate.to_public_dict):
+        data = dict(candidate.to_public_dict())
+        raw_ref_price = _clean_metric_float(getattr(candidate, "ref_price", None), decimals=4)
+    elif dataclasses.is_dataclass(candidate) and not isinstance(candidate, type):
+        data = dataclasses.asdict(candidate)
+        raw_ref_price = _clean_metric_float(data.get("ref_price"), decimals=4)
+    elif hasattr(candidate, "model_dump") and callable(candidate.model_dump):
+        data = dict(candidate.model_dump())
+        raw_ref_price = _clean_metric_float(data.get("ref_price"), decimals=4)
+    else:
+        data = dict(candidate)
+        raw_ref_price = _clean_metric_float(data.get("ref_price"), decimals=4)
+
+    market_cap_cr = _clean_metric_float(data.get("market_cap_cr"), decimals=1)
+    pe_ratio = _clean_metric_float(data.get("pe_ratio"), decimals=2)
+    pb_ratio = _clean_metric_float(data.get("pb_ratio"), decimals=2)
+    roe_pct = _clean_metric_float(data.get("roe_pct"), decimals=2)
+    debt_to_equity = _clean_metric_float(data.get("debt_to_equity"), decimals=2)
+    dividend_yield_pct = _clean_metric_float(data.get("dividend_yield_pct"), decimals=2)
+    eps_ttm = _clean_metric_float(data.get("eps_ttm"), decimals=2)
+    profit_margin_pct = _clean_metric_float(data.get("profit_margin_pct"), decimals=2)
+    price_adjusted_date = (
+        str(data["price_adjusted_date"]) if data.get("price_adjusted_date") else None
+    )
+
+    if apply_scale_if_needed and price_adjusted_date is None:
+        last_close = _clean_metric_float(meta.get("last_close"), decimals=4)
+        latest_date = meta.get("latest_date") or latest_date_fallback
+        if (
+            raw_ref_price is not None
+            and raw_ref_price > 0
+            and last_close is not None
+            and last_close > 0
+        ):
+            scale = last_close / raw_ref_price
+            if _PRICE_ADJUST_MIN_SCALE <= scale <= _PRICE_ADJUST_MAX_SCALE:
+                if market_cap_cr is not None:
+                    market_cap_cr = round(market_cap_cr * scale, 1)
+                if pe_ratio is not None:
+                    pe_ratio = round(pe_ratio * scale, 2)
+                if pb_ratio is not None:
+                    pb_ratio = round(pb_ratio * scale, 2)
+                if dividend_yield_pct is not None:
+                    dividend_yield_pct = round(dividend_yield_pct / scale, 2)
+                price_adjusted_date = str(latest_date) if latest_date else None
+
+    raw_instrument_type = str(data.get("instrument_type") or "").strip().lower()
+    instrument_type: InstrumentType = (
+        raw_instrument_type  # type: ignore[assignment]
+        if raw_instrument_type in _VALID_INSTRUMENT_TYPES
+        else _infer_instrument_type(meta)
+    )
+    raw_source = str(data.get("source") or "metadata_only").strip().lower()
+    source: FundamentalSource = (
+        raw_source  # type: ignore[assignment]
+        if raw_source in _VALID_FUNDAMENTAL_SOURCES
+        else "metadata_only"
+    )
+
+    return {
+        "symbol": sym,
+        "name": str(data.get("name") or meta.get("name") or sym),
+        "instrument_type": instrument_type,
+        "sector": str(data.get("sector") or meta.get("sector") or "Other"),
+        "industry": (
+            str(data["industry"])
+            if data.get("industry")
+            else (str(meta["industry"]) if meta.get("industry") else None)
+        ),
+        "summary": str(data["summary"]) if data.get("summary") else None,
+        "headquarters": str(data["headquarters"]) if data.get("headquarters") else None,
+        "website": str(data["website"]) if data.get("website") else None,
+        "market_cap_cr": market_cap_cr,
+        "pe_ratio": pe_ratio,
+        "pb_ratio": pb_ratio,
+        "roe_pct": roe_pct,
+        "debt_to_equity": debt_to_equity,
+        "dividend_yield_pct": dividend_yield_pct,
+        "eps_ttm": eps_ttm,
+        "profit_margin_pct": profit_margin_pct,
+        "source": source,
+        "updated_at": str(data["updated_at"]) if data.get("updated_at") else None,
+        "price_adjusted_date": price_adjusted_date,
+    }
 
 
 def _utc_now_iso() -> str:
@@ -471,10 +664,12 @@ class MarketRuntime:
 
         self.universe_meta: dict[str, dict[str, Any]] = {}
         self.ohlcv_cache: dict[tuple[Timeframe, str], pd.DataFrame] = {}
+        self.fundamentals_cache: dict[str, dict[str, Any]] = {}
         self.feature_cache: Any = None
         self.timeframes_available: list[Timeframe] = ["1D", "1W", "1H"]
         self.latest_date: str | None = None
         self.bhavcopy_last_sync: str | None = db.get_meta("bhavcopy_last_sync")
+        self.fundamentals_last_sync: str | None = None
         self.cache_ready: bool = False
 
     def _resolve_storage(self) -> Any:
@@ -520,13 +715,22 @@ class MarketRuntime:
                 return canonical
         except (ImportError, ValueError, TypeError):
             canonical = ""
-        alias = SYMBOL_ALIASES.get(cleaned.replace(" ", ""), SYMBOL_ALIASES.get(cleaned))
+        stripped = cleaned.removesuffix(".NS").removesuffix(".BO")
+        if stripped in self.universe_meta:
+            return stripped
+        alias = SYMBOL_ALIASES.get(
+            stripped.replace(" ", ""),
+            SYMBOL_ALIASES.get(
+                stripped,
+                SYMBOL_ALIASES.get(cleaned.replace(" ", ""), SYMBOL_ALIASES.get(cleaned)),
+            ),
+        )
         if alias and alias in self.universe_meta:
             return alias
-        return canonical or alias or cleaned
+        return canonical or alias or stripped
 
     def warm_caches(self) -> None:
-        """Pre-warm universe metadata, OHLCV tables, and base candlestick features."""
+        """Pre-warm universe metadata, OHLCV tables, fundamentals, and candlestick features."""
         with self._lock:
             storage = self._resolve_storage()
             if storage is None:
@@ -535,6 +739,8 @@ class MarketRuntime:
 
             self.universe_meta.clear()
             self.ohlcv_cache.clear()
+            self.fundamentals_cache.clear()
+            self.fundamentals_last_sync = None
             self.clear_feature_caches()
 
             # Load universe metadata
@@ -547,9 +753,11 @@ class MarketRuntime:
                     "sector": str(row.get("sector") or row.get("industry") or "Other"),
                     "industry": row.get("industry") or row.get("sector"),
                     "asset_type": "index" if str(row.get("asset_type", "")).lower() == "index" else "stock",
+                    "isin": str(row.get("isin") or ""),
                     "last_close": _clean_float(row.get("last_close"), 0.0, 2),
                     "change_pct": _clean_float(row.get("change_pct"), 0.0, 2),
                     "near_52w_high_pct": _clean_float(row.get("near_52w_high_pct"), 0.0, 2),
+                    "latest_date": row.get("latest_date"),
                 }
 
             # Pre-load 1D, 1W, and cached 1H OHLCV
@@ -570,6 +778,7 @@ class MarketRuntime:
                     meta["change_pct"] = stats.change_pct
                     meta["near_52w_high_pct"] = stats.near_52w_high_pct
                     ts = _extract_timestamps(daily_df)[-1]
+                    meta["latest_date"] = ts.strftime("%Y-%m-%d")
                     if latest_ts is None or ts > latest_ts:
                         latest_ts = ts
 
@@ -578,18 +787,24 @@ class MarketRuntime:
             elif hasattr(storage, "get_latest_date"):
                 self.latest_date = storage.get_latest_date()
 
-            if self.bhavcopy_last_sync is None:
-                if hasattr(storage, "get_health_summary"):
-                    try:
-                        summary = storage.get_health_summary()
+            if hasattr(storage, "get_health_summary"):
+                try:
+                    summary = storage.get_health_summary()
+                    if self.bhavcopy_last_sync is None:
                         self.bhavcopy_last_sync = summary.get("bhavcopy_last_sync")
-                        if self.latest_date is None:
-                            self.latest_date = summary.get("latest_date")
-                    except (OSError, RuntimeError, ValueError, KeyError) as exc:
-                        logger.warning("Could not read storage health summary: %s", exc)
-                elif hasattr(storage, "get_last_sync"):
-                    self.bhavcopy_last_sync = storage.get_last_sync()
+                    if self.latest_date is None:
+                        self.latest_date = summary.get("latest_date")
+                    if summary.get("fundamentals_last_sync") is not None:
+                        self.fundamentals_last_sync = str(summary["fundamentals_last_sync"])
+                except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                    logger.warning("Could not read storage health summary: %s", exc)
+            elif self.bhavcopy_last_sync is None and hasattr(storage, "get_last_sync"):
+                self.bhavcopy_last_sync = storage.get_last_sync()
 
+            if self.fundamentals_last_sync is None:
+                self.fundamentals_last_sync = self._read_fundamentals_last_sync(storage)
+
+            self._load_fundamentals_cache(storage)
             self._warm_engine_features()
             self.cache_ready = len(self.universe_meta) > 0
 
@@ -730,6 +945,154 @@ class MarketRuntime:
         with self._lock:
             return self.universe_meta.get(norm_sym)
 
+    def _read_fundamentals_last_sync(self, storage: Any) -> str | None:
+        if storage is None:
+            return None
+        if hasattr(storage, "get_fundamentals_last_sync"):
+            try:
+                val = storage.get_fundamentals_last_sync()
+                if val:
+                    return str(val)
+            except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                logger.warning("Could not read fundamentals_last_sync: %s", exc)
+        if hasattr(storage, "get_health_summary"):
+            try:
+                summary = storage.get_health_summary()
+                val = summary.get("fundamentals_last_sync")
+                if val:
+                    return str(val)
+            except (OSError, RuntimeError, ValueError, KeyError):
+                pass
+        if hasattr(storage, "get_meta"):
+            try:
+                val = storage.get_meta("fundamentals_last_sync")
+                if val:
+                    return str(val)
+            except (OSError, RuntimeError, ValueError, KeyError):
+                pass
+        return None
+
+    def get_fundamentals_last_sync(self) -> str | None:
+        """Return ISO-8601 UTC timestamp of the last fundamentals refresh, if known."""
+        with self._lock:
+            if self.fundamentals_last_sync is not None:
+                return self.fundamentals_last_sync
+            storage = self._resolve_storage()
+            if storage is not None:
+                self.fundamentals_last_sync = self._read_fundamentals_last_sync(storage)
+            return self.fundamentals_last_sync
+
+    def _load_fundamentals_cache(self, storage: Any) -> None:
+        """Load and normalize fundamentals records into memory with daily price scaling."""
+        raw_map: dict[str, Any] = {}
+        storage_applied_scale = False
+        if storage is not None and hasattr(storage, "get_all_fundamentals"):
+            try:
+                raw_map = dict(storage.get_all_fundamentals(apply_daily_price_scale=True))
+                storage_applied_scale = True
+            except TypeError:
+                try:
+                    raw_map = dict(storage.get_all_fundamentals())
+                except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                    logger.warning("Could not load fundamentals from storage: %s", exc)
+            except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                logger.warning("Could not load fundamentals from storage: %s", exc)
+
+        cache: dict[str, dict[str, Any]] = {}
+        for sym, meta in self.universe_meta.items():
+            raw = raw_map.get(sym)
+            row_scaled = storage_applied_scale
+            if raw is None and not raw_map and storage is not None and hasattr(storage, "get_fundamentals"):
+                try:
+                    raw = storage.get_fundamentals(sym, apply_daily_price_scale=True)
+                    row_scaled = True
+                except TypeError:
+                    try:
+                        raw = storage.get_fundamentals(sym)
+                        row_scaled = False
+                    except (OSError, RuntimeError, ValueError, KeyError):
+                        raw = None
+                except (OSError, RuntimeError, ValueError, KeyError):
+                    raw = None
+
+            if raw is not None:
+                cache[sym] = _record_to_public_dict(
+                    raw,
+                    sym=sym,
+                    meta=meta,
+                    apply_scale_if_needed=not row_scaled,
+                    latest_date_fallback=self.latest_date,
+                )
+            else:
+                cache[sym] = _build_metadata_only_fundamental(sym, meta)
+
+        self.fundamentals_cache = cache
+
+    def _ensure_fundamentals_cache_locked(self) -> None:
+        if not self.fundamentals_cache and self.universe_meta:
+            storage = self._resolve_storage()
+            self._load_fundamentals_cache(storage)
+            if self.fundamentals_last_sync is None and storage is not None:
+                self.fundamentals_last_sync = self._read_fundamentals_last_sync(storage)
+
+    def get_fundamentals(self, symbol: str) -> dict[str, Any]:
+        """Return normalized public fundamental record for one known universe symbol."""
+        norm_sym = self.normalize_symbol(symbol)
+        with self._lock:
+            if norm_sym not in self.universe_meta:
+                raise KeyError(f"Unknown symbol: {symbol}")
+            self._ensure_fundamentals_cache_locked()
+            cached = self.fundamentals_cache.get(norm_sym)
+            if cached is not None:
+                return dict(cached)
+            fallback = _build_metadata_only_fundamental(norm_sym, self.universe_meta[norm_sym])
+            self.fundamentals_cache[norm_sym] = fallback
+            return dict(fallback)
+
+    def get_all_fundamentals(
+        self,
+        symbols: Iterable[str] | str | None = None,
+    ) -> dict[str, Any]:
+        """Return a FundamentalsBundleResponse-compatible dict for all or selected symbols."""
+        with self._lock:
+            self._ensure_fundamentals_cache_locked()
+            items: dict[str, dict[str, Any]] = {}
+
+            filter_list: list[str] | None
+            if symbols is None:
+                filter_list = None
+            elif isinstance(symbols, str):
+                parsed = [part.strip() for part in symbols.split(",") if part.strip()]
+                filter_list = parsed if parsed else None
+            else:
+                filter_list = [str(part).strip() for part in symbols if str(part).strip()]
+
+            if filter_list is None:
+                for sym, meta in self.universe_meta.items():
+                    rec = self.fundamentals_cache.get(sym)
+                    if rec is None:
+                        rec = _build_metadata_only_fundamental(sym, meta)
+                        self.fundamentals_cache[sym] = rec
+                    items[sym] = dict(rec)
+            else:
+                for raw_sym in filter_list:
+                    norm_sym = self.normalize_symbol(raw_sym)
+                    if norm_sym in items or norm_sym not in self.universe_meta:
+                        continue
+                    rec = self.fundamentals_cache.get(norm_sym)
+                    if rec is None:
+                        rec = _build_metadata_only_fundamental(norm_sym, self.universe_meta[norm_sym])
+                        self.fundamentals_cache[norm_sym] = rec
+                    items[norm_sym] = dict(rec)
+
+            return {
+                "version": 1,
+                "generated_at": _utc_now_iso(),
+                "fundamentals_last_sync": self.get_fundamentals_last_sync(),
+                "count": len(items),
+                "items": items,
+            }
+
     def clear_feature_caches(self) -> None:
         with self._lock:
             if self.feature_cache is not None and hasattr(self.feature_cache, "invalidate"):
@@ -845,6 +1208,7 @@ def get_health(request: Request) -> HealthResponse:
         latest_date=runtime.latest_date,
         timeframes_available=runtime.timeframes_available,
         bhavcopy_last_sync=runtime.bhavcopy_last_sync,
+        fundamentals_last_sync=runtime.get_fundamentals_last_sync(),
         cache_ready=runtime.cache_ready,
     )
 

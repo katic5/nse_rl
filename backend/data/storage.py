@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,6 +16,12 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from .fundamentals import (
+    FUNDAMENTALS_LAST_SYNC_META_KEY,
+    FundamentalRecord,
+    apply_price_adjustment,
+    build_metadata_only_record,
+)
 from .universe import (
     BENCHMARK_FALLBACK_INDICES,
     DEFAULT_SYMBOL,
@@ -31,6 +38,7 @@ __all__ = [
     "DEFAULT_DB_DIR",
     "DEFAULT_SYMBOL",
     "EXTRA_UNIVERSE_DEFINITIONS",
+    "FUNDAMENTALS_COLUMNS",
     "INDEX_DEFINITIONS",
     "INDEX_STRIP_DEFINITIONS",
     "INDEX_STRIP_SYMBOLS",
@@ -57,8 +65,57 @@ Timeframe = Literal["1H", "1D", "1W"]
 
 SUPPORTED_TIMEFRAMES: tuple[str, ...] = ("1H", "1D", "1W")
 OHLCV_COLUMNS: list[str] = ["timestamp", "open", "high", "low", "close", "volume"]
+FUNDAMENTALS_COLUMNS: tuple[str, ...] = (
+    "symbol",
+    "instrument_type",
+    "industry",
+    "summary",
+    "headquarters",
+    "website",
+    "market_cap_cr",
+    "pe_ratio",
+    "pb_ratio",
+    "roe_pct",
+    "debt_to_equity",
+    "dividend_yield_pct",
+    "eps_ttm",
+    "profit_margin_pct",
+    "ref_price",
+    "source",
+    "updated_at",
+)
 
 DEFAULT_DB_DIR = Path(__file__).resolve().parent.parent / "db"
+
+
+def _utc_now_iso_z() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _coerce_fundamental_db_row(
+    record: FundamentalRecord | Mapping[str, Any],
+    default_updated_at: str,
+) -> dict[str, Any]:
+    if isinstance(record, FundamentalRecord):
+        raw = record.to_db_row()
+    elif hasattr(record, "to_db_row"):
+        raw = dict(record.to_db_row())
+    elif isinstance(record, Mapping):
+        raw = dict(record)
+    else:
+        raise TypeError(f"Unsupported fundamental record type: {type(record)!r}")
+
+    sym_raw = str(raw.get("symbol") or "").strip()
+    if not sym_raw:
+        raise ValueError("Fundamental record missing required 'symbol'.")
+    canonical = normalize_symbol(sym_raw)
+
+    row: dict[str, Any] = {col: raw.get(col) for col in FUNDAMENTALS_COLUMNS}
+    row["symbol"] = canonical
+    row["instrument_type"] = str(row.get("instrument_type") or "equity").strip().lower() or "equity"
+    row["source"] = str(row.get("source") or "metadata_only").strip().lower() or "metadata_only"
+    row["updated_at"] = str(row.get("updated_at") or default_updated_at).strip() or default_updated_at
+    return row
 
 
 @dataclass
@@ -236,6 +293,7 @@ class MarketDataStore:
 
         self._lock = threading.RLock()
         self._universe: dict[str, SymbolInfo] = {}
+        self._fundamentals: dict[str, dict[str, Any]] = {}
         self._ohlcv_1d: dict[str, pd.DataFrame] = {}
         self._ohlcv_1w: dict[str, pd.DataFrame] = {}
         self._ohlcv_1h: dict[str, pd.DataFrame] = {}
@@ -268,6 +326,25 @@ class MarketDataStore:
                 CREATE TABLE IF NOT EXISTS sync_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS fundamentals (
+                    symbol TEXT PRIMARY KEY REFERENCES symbols(symbol) ON DELETE CASCADE,
+                    instrument_type TEXT NOT NULL DEFAULT 'equity',
+                    industry TEXT,
+                    summary TEXT,
+                    headquarters TEXT,
+                    website TEXT,
+                    market_cap_cr REAL,
+                    pe_ratio REAL,
+                    pb_ratio REAL,
+                    roe_pct REAL,
+                    debt_to_equity REAL,
+                    dividend_yield_pct REAL,
+                    eps_ttm REAL,
+                    profit_margin_pct REAL,
+                    ref_price REAL,
+                    source TEXT NOT NULL DEFAULT 'metadata_only',
+                    updated_at TEXT NOT NULL
                 );
                 """
             )
@@ -324,6 +401,7 @@ class MarketDataStore:
                 meta_rows = conn.execute("SELECT key, value FROM sync_meta").fetchall()
                 self._meta_kv = {str(r["key"]): str(r["value"]) for r in meta_rows}
 
+            self._load_fundamentals()
             self._ohlcv_1d = self._load_parquet_by_symbol(self.ohlcv_1d_path)
             self._ohlcv_1h = self._load_parquet_by_symbol(self.ohlcv_1h_path)
             self._ohlcv_1w = {}
@@ -468,6 +546,131 @@ class MarketDataStore:
                     substring.append(item)
             items = exact + prefix + substring
         return items
+
+    def _load_fundamentals(self) -> None:
+        cols = ", ".join(FUNDAMENTALS_COLUMNS)
+        with self._connect_meta() as conn:
+            rows = conn.execute(f"SELECT {cols} FROM fundamentals").fetchall()
+        loaded: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            sym = normalize_symbol(str(row["symbol"]))
+            item = {col: row[col] for col in FUNDAMENTALS_COLUMNS}
+            item["symbol"] = sym
+            loaded[sym] = item
+        self._fundamentals = loaded
+
+    def save_fundamentals(
+        self,
+        records: Iterable[FundamentalRecord | Mapping[str, Any]],
+        update_sync_meta: bool = True,
+    ) -> int:
+        """Atomically upsert fundamental snapshots without deleting untouched rows."""
+        synced_at = _utc_now_iso_z()
+        prepared = [_coerce_fundamental_db_row(rec, synced_at) for rec in records]
+        if not prepared:
+            return 0
+
+        with self._lock:
+            with self._connect_meta() as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO fundamentals (
+                        symbol, instrument_type, industry, summary, headquarters, website,
+                        market_cap_cr, pe_ratio, pb_ratio, roe_pct, debt_to_equity,
+                        dividend_yield_pct, eps_ttm, profit_margin_pct, ref_price,
+                        source, updated_at
+                    )
+                    VALUES (
+                        :symbol, :instrument_type, :industry, :summary, :headquarters, :website,
+                        :market_cap_cr, :pe_ratio, :pb_ratio, :roe_pct, :debt_to_equity,
+                        :dividend_yield_pct, :eps_ttm, :profit_margin_pct, :ref_price,
+                        :source, :updated_at
+                    )
+                    ON CONFLICT(symbol) DO UPDATE SET
+                        instrument_type = excluded.instrument_type,
+                        industry = excluded.industry,
+                        summary = excluded.summary,
+                        headquarters = excluded.headquarters,
+                        website = excluded.website,
+                        market_cap_cr = excluded.market_cap_cr,
+                        pe_ratio = excluded.pe_ratio,
+                        pb_ratio = excluded.pb_ratio,
+                        roe_pct = excluded.roe_pct,
+                        debt_to_equity = excluded.debt_to_equity,
+                        dividend_yield_pct = excluded.dividend_yield_pct,
+                        eps_ttm = excluded.eps_ttm,
+                        profit_margin_pct = excluded.profit_margin_pct,
+                        ref_price = excluded.ref_price,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at
+                    """,
+                    prepared,
+                )
+                if update_sync_meta:
+                    conn.execute(
+                        "INSERT INTO sync_meta (key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (FUNDAMENTALS_LAST_SYNC_META_KEY, synced_at),
+                    )
+            if update_sync_meta:
+                self._meta_kv[FUNDAMENTALS_LAST_SYNC_META_KEY] = synced_at
+            for row in prepared:
+                self._fundamentals[row["symbol"]] = dict(row)
+            return len(prepared)
+
+    def get_stored_fundamentals(self) -> dict[str, dict[str, Any]]:
+        """Return raw SQLite fundamental rows (without synthesized fallbacks)."""
+        with self._lock:
+            return {sym: dict(row) for sym, row in self._fundamentals.items()}
+
+    def get_fundamentals_last_sync(self) -> str | None:
+        """Return the ISO-8601 UTC timestamp of the last fundamentals refresh."""
+        return self.get_meta(FUNDAMENTALS_LAST_SYNC_META_KEY)
+
+    def _build_fundamental_record(
+        self,
+        info: SymbolInfo,
+        *,
+        apply_daily_price_scale: bool,
+    ) -> FundamentalRecord:
+        raw_row = self._fundamentals.get(info.symbol)
+        if raw_row is not None:
+            record = FundamentalRecord.from_db_row(info, raw_row)
+        else:
+            record = build_metadata_only_record(info, updated_at=None)
+        if apply_daily_price_scale:
+            record = apply_price_adjustment(record, info.last_close, info.latest_date)
+        return record
+
+    def get_fundamentals(
+        self,
+        symbol: str,
+        apply_daily_price_scale: bool = True,
+    ) -> FundamentalRecord | None:
+        """Return a normalized FundamentalRecord for a universe symbol, or None if unknown."""
+        canonical = normalize_symbol(symbol)
+        with self._lock:
+            info = self._universe.get(canonical)
+            if info is None:
+                return None
+            return self._build_fundamental_record(
+                info,
+                apply_daily_price_scale=apply_daily_price_scale,
+            )
+
+    def get_all_fundamentals(
+        self,
+        apply_daily_price_scale: bool = True,
+    ) -> dict[str, FundamentalRecord]:
+        """Return normalized FundamentalRecords for every symbol in canonical universe order."""
+        with self._lock:
+            return {
+                info.symbol: self._build_fundamental_record(
+                    info,
+                    apply_daily_price_scale=apply_daily_price_scale,
+                )
+                for info in self._universe.values()
+            }
 
     def get_symbol_info(self, symbol: str) -> SymbolInfo | None:
         """Return SymbolInfo for a canonical or aliased symbol."""
@@ -765,6 +968,7 @@ class MarketDataStore:
             "timeframes_available": timeframes_available,
             "hourly_cached_count": len(self._ohlcv_1h),
             "bhavcopy_last_sync": self.get_meta("bhavcopy_last_sync"),
+            "fundamentals_last_sync": self.get_fundamentals_last_sync(),
         }
 
 

@@ -5,11 +5,49 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      date:
+        description: 'Optional target trading date in YYYY-MM-DD (IST). Leave empty for automatic IST EOD date.'
+        required: false
+        type: string
+        default: ''
+      force:
+        description: 'Force Bhavcopy sync even if the latest date is already present.'
+        required: false
+        type: boolean
+        default: false
+      wait_seconds:
+        description: 'Maximum poll wait in seconds for NSE Bhavcopy (0 to 900). Defaults to 0.'
+        required: false
+        type: string
+        default: '0'
+      allow_yfinance_fallback:
+        description: 'Allow yfinance fallback if official NSE Bhavcopy is unavailable.'
+        required: false
+        type: boolean
+        default: true
   schedule:
-    # 7:30 PM IST (14:00 UTC), Monday through Friday, after NSE CM Bhavcopy publication
-    - cron: '0 14 * * 1-5'
-    # 9:00 PM IST (15:30 UTC), Monday through Friday, idempotent retry for late Bhavcopy releases
-    - cron: '30 15 * * 1-5'
+    # IST = UTC+05:30 all year (no DST). Every slot below is before 18:30 UTC,
+    # so POSIX weekday 1-5 (Monday-Friday UTC) matches Monday-Friday IST.
+    # Off-peak prime minutes avoid :00, :15, :30, and :45 GitHub Actions cron spikes.
+    # Live NSE UDiFF Bhavcopy publishes around 11:03 UTC (16:33 IST).
+    # Early slots (11:07-13:23 UTC) poll NSE only (--no-yfinance-fallback).
+    - cron: '7 11 * * 1-5'   # 11:07 UTC = 16:37 IST (early primary slot, polls ~10 min, NSE only)
+    - cron: '23 11 * * 1-5'  # 11:23 UTC = 16:53 IST (early retry slot, polls ~10 min, NSE only)
+    - cron: '47 11 * * 1-5'  # 11:47 UTC = 17:17 IST (early-to-typical slot, polls ~10 min, NSE only)
+    - cron: '13 12 * * 1-5'  # 12:13 UTC = 17:43 IST (typical release slot, polls ~10 min, NSE only)
+    - cron: '47 12 * * 1-5'  # 12:47 UTC = 18:17 IST (common delay slot, polls ~10 min, NSE only)
+    - cron: '23 13 * * 1-5'  # 13:23 UTC = 18:53 IST (extended delay slot, polls ~10 min, NSE only)
+    # Late fallback slots (14:43 and 15:47 UTC) allow yfinance fallback if NSE is still unavailable.
+    - cron: '43 14 * * 1-5'  # 14:43 UTC = 20:13 IST (late fallback slot, polls ~10 min, fallback allowed)
+    - cron: '47 15 * * 1-5'  # 15:47 UTC = 21:17 IST (final tail slot, polls ~10 min, fallback allowed)
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Optional Git ref or commit SHA to check out before exporting and deploying.'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -23,87 +61,314 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     outputs:
-      should_deploy: ${{ steps.export.outputs.should_deploy }}
+      should_deploy: ${{ (steps.precheck.outputs.should_run == 'true' && steps.export.outputs.should_deploy == 'true') && 'true' || 'false' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
 
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
+      - name: Fast SQLite precheck for scheduled runs
+        id: precheck
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import os
+          import sqlite3
+          from pathlib import Path
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+          event_name = os.environ.get("EVENT_NAME", "")
+          github_output = os.environ["GITHUB_OUTPUT"]
+
+          def emit(should_run: bool, reason: str, expected: str = "", official: str = "") -> None:
+              with open(github_output, "a", encoding="utf-8") as fh:
+                  fh.write(f"should_run={'true' if should_run else 'false'}\n")
+                  fh.write(f"reason={reason}\n")
+                  fh.write(f"expected_eod_date={expected}\n")
+                  fh.write(f"official_latest_date={official}\n")
+
+          if event_name != "schedule":
+              print(f"Trigger is '{event_name}'. Precheck skip applies only to schedule runs.")
+              emit(True, "non_schedule_trigger")
+              raise SystemExit(0)
+
+          try:
+              from zoneinfo import ZoneInfo
+              ist = ZoneInfo("Asia/Kolkata")
+          except Exception:
+              ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+          now_ist = datetime.datetime.now(ist)
+          candidate = now_ist.date()
+          if (now_ist.hour, now_ist.minute) < (15, 35):
+              candidate -= datetime.timedelta(days=1)
+          while candidate.weekday() >= 5:
+              candidate -= datetime.timedelta(days=1)
+
+          expected_str = candidate.isoformat()
+          official_date = None
+          official_str = ""
+
+          db_path = Path("backend/db/market_meta.sqlite")
+          if db_path.is_file():
+              try:
+                  conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+                  try:
+                      row = conn.execute(
+                          "SELECT value FROM sync_meta WHERE key = ?",
+                          ("official_bhavcopy_latest_date",),
+                      ).fetchone()
+                  finally:
+                      conn.close()
+                  if row and row[0]:
+                      raw_val = str(row[0]).strip()
+                      if len(raw_val) == 10:
+                          try:
+                              official_date = datetime.datetime.strptime(raw_val, "%Y-%m-%d").date()
+                              official_str = official_date.isoformat()
+                          except ValueError:
+                              official_date = None
+              except sqlite3.Error as exc:
+                  print(f"Precheck could not read sync_meta ({exc}); continuing with full sync.")
+
+          if official_date is not None and official_date >= candidate:
+              print(
+                  f"Official Bhavcopy is already up to date "
+                  f"(official_bhavcopy_latest_date={official_str} >= expected_eod_date={expected_str}). "
+                  "Skipping Python setup, export, and Pages deploy."
+              )
+              emit(False, "already_up_to_date", expected_str, official_str)
+          else:
+              reason = "official_meta_missing" if official_date is None else "sync_needed"
+              print(
+                  f"Sync required ({reason}): "
+                  f"official_bhavcopy_latest_date={official_str or 'missing'}, "
+                  f"expected_eod_date={expected_str}."
+              )
+              emit(True, reason, expected_str, official_str)
+          PY
+
+      - name: Configure Python 3.11
+        if: steps.precheck.outputs.should_run == 'true'
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: pip
           cache-dependency-path: backend/requirements.txt
 
-      - name: Set up Node 20
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
       - name: Install Python dependencies
+        if: steps.precheck.outputs.should_run == 'true'
         run: |
+          set -euo pipefail
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
 
       - name: Export static market data bundle and persist daily updates
         id: export
+        if: steps.precheck.outputs.should_run == 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_DATE: ${{ inputs.date }}
+          INPUT_FORCE: ${{ inputs.force }}
+          INPUT_WAIT_SECONDS: ${{ inputs.wait_seconds }}
+          INPUT_ALLOW_YFINANCE_FALLBACK: ${{ inputs.allow_yfinance_fallback }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
           SUMMARY_FILE="/tmp/export_summary.json"
-          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            python -m backend.data.export_static \
-              --out frontend/public/static-data \
-              --refresh-bhavcopy \
-              --refresh-hourly \
-              --summary-json "${SUMMARY_FILE}"
-            if [ -f "${SUMMARY_FILE}" ]; then
+          rm -f "$SUMMARY_FILE"
+
+          DB_CHANGED="false"
+          SHOULD_DEPLOY="false"
+
+          if [[ "$EVENT_NAME" == "schedule" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            ARGS=(
+              --out frontend/public/static-data
+              --refresh-bhavcopy
+              --refresh-hourly
+              --poll-interval-seconds 45
+              --summary-json "$SUMMARY_FILE"
+            )
+
+            if [[ "$EVENT_NAME" == "schedule" ]]; then
+              ARGS+=(
+                --wait-bhavcopy-seconds 600
+                --skip-hourly-during-market
+                --skip-export-if-unchanged
+              )
+              if [[ "$EVENT_SCHEDULE" != "43 14 * * 1-5" && "$EVENT_SCHEDULE" != "47 15 * * 1-5" ]]; then
+                ARGS+=(--no-yfinance-fallback)
+              fi
+            else
+              TRIMMED_DATE="${INPUT_DATE#"${INPUT_DATE%%[![:space:]]*}"}"
+              TRIMMED_DATE="${TRIMMED_DATE%"${TRIMMED_DATE##*[![:space:]]}"}"
+              if [[ -n "$TRIMMED_DATE" ]]; then
+                if [[ ! "$TRIMMED_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+                  echo "::error::Invalid date input '${TRIMMED_DATE}'. Expected YYYY-MM-DD."
+                  exit 1
+                fi
+                python - "$TRIMMED_DATE" <<'PY'
+          import datetime
+          import sys
+          try:
+              datetime.datetime.strptime(sys.argv[1], "%Y-%m-%d")
+          except ValueError:
+              print(f"::error::Invalid calendar date '{sys.argv[1]}'.")
+              raise SystemExit(1)
+          PY
+                ARGS+=(--target-date "$TRIMMED_DATE")
+              fi
+
+              TRIMMED_WAIT="${INPUT_WAIT_SECONDS#"${INPUT_WAIT_SECONDS%%[![:space:]]*}"}"
+              TRIMMED_WAIT="${TRIMMED_WAIT%"${TRIMMED_WAIT##*[![:space:]]}"}"
+              WAIT_SECS="${TRIMMED_WAIT:-0}"
+              if [[ ! "$WAIT_SECS" =~ ^[0-9]+$ ]]; then
+                echo "::error::Invalid wait_seconds input '${WAIT_SECS}'. Expected a non-negative integer."
+                exit 1
+              fi
+              if (( 10#$WAIT_SECS > 900 )); then
+                echo "::error::Invalid wait_seconds input '${WAIT_SECS}'. Maximum allowed value is 900 seconds."
+                exit 1
+              fi
+              NORMALIZED_WAIT="$((10#$WAIT_SECS))"
+              ARGS+=(--wait-bhavcopy-seconds "$NORMALIZED_WAIT")
+
+              if [[ "$INPUT_FORCE" == "true" ]]; then
+                ARGS+=(--force-bhavcopy)
+              fi
+              if [[ "$INPUT_ALLOW_YFINANCE_FALLBACK" == "false" ]]; then
+                ARGS+=(--no-yfinance-fallback)
+              fi
+            fi
+
+            python -m backend.data.export_static "${ARGS[@]}"
+
+            if [[ -f "$SUMMARY_FILE" ]]; then
               echo "=== Export Summary ==="
-              cat "${SUMMARY_FILE}"
+              cat "$SUMMARY_FILE"
               echo ""
             fi
 
-            DB_CHANGED="false"
-            if ! git diff --quiet backend/db/; then
-              DB_CHANGED="true"
-              LATEST_DATE="$(python -c "import json, datetime; d=json.load(open('${SUMMARY_FILE}')); print(d.get('latest_date') or datetime.date.today().isoformat())" 2>/dev/null || date -u +%Y-%m-%d)"
-              git config user.name "github-actions[bot]"
-              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-              git add backend/db/market_meta.sqlite backend/db/ohlcv_1d.parquet backend/db/ohlcv_1h.parquet
-              if ! git diff --cached --quiet; then
-                git commit -m "chore(data): daily NSE Bhavcopy update (${LATEST_DATE}) [skip ci]"
-                git pull --rebase origin main
-                git push origin HEAD:main
+            if ! git diff --quiet -- backend/db/market_meta.sqlite backend/db/ohlcv_1d.parquet backend/db/ohlcv_1h.parquet; then
+              if [[ "$REF_TYPE" == "branch" && "$TARGET_BRANCH" == "main" ]]; then
+                LATEST_DATE="$(python - "$SUMMARY_FILE" <<'PY'
+          import datetime
+          import json
+          import sys
+          try:
+              data = json.load(open(sys.argv[1], encoding="utf-8"))
+              val = data.get("latest_date")
+          except Exception:
+              val = None
+          if val:
+              print(val)
+          else:
+              ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+              print(datetime.datetime.now(ist).date().isoformat())
+          PY
+          )"
+                git config user.name "github-actions[bot]"
+                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                git add -- backend/db/market_meta.sqlite backend/db/ohlcv_1d.parquet backend/db/ohlcv_1h.parquet
+                if ! git diff --cached --quiet -- backend/db/market_meta.sqlite backend/db/ohlcv_1d.parquet backend/db/ohlcv_1h.parquet; then
+                  git commit -m "chore(data): daily NSE Bhavcopy update (${LATEST_DATE}) [skip ci]"
+                  git pull --rebase origin main
+                  git push origin HEAD:main
+                  DB_CHANGED="true"
+                fi
+              else
+                echo "::warning::Skipping DB commit and push because ref '${TARGET_BRANCH}' (${REF_TYPE}) is not branch 'main'."
               fi
             else
-              echo "No changes in backend/db/ (already up to date or market holiday)."
+              echo "No changes in backend/db/ (already up to date, holiday, or not published yet)."
             fi
 
-            if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${DB_CHANGED}" = "true" ]; then
-              echo "should_deploy=true" >> "${GITHUB_OUTPUT}"
+            EXPORT_SKIPPED="$(python - "$SUMMARY_FILE" <<'PY'
+          import json
+          import sys
+          try:
+              data = json.load(open(sys.argv[1], encoding="utf-8"))
+              print("true" if data.get("export_skipped") else "false")
+          except Exception:
+              print("false")
+          PY
+          )"
+
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              SHOULD_DEPLOY="true"
+            elif [[ "$DB_CHANGED" == "true" && "$EXPORT_SKIPPED" != "true" ]]; then
+              SHOULD_DEPLOY="true"
             else
-              echo "Skipping frontend build and deploy on no-op scheduled run."
-              echo "should_deploy=false" >> "${GITHUB_OUTPUT}"
+              echo "Skipping frontend build and Pages deploy on no-op scheduled run."
+              SHOULD_DEPLOY="false"
             fi
           else
             python -m backend.data.export_static \
               --out frontend/public/static-data \
-              --summary-json "${SUMMARY_FILE}"
-            if [ -f "${SUMMARY_FILE}" ]; then
+              --summary-json "$SUMMARY_FILE"
+            if [[ -f "$SUMMARY_FILE" ]]; then
               echo "=== Export Summary ==="
-              cat "${SUMMARY_FILE}"
+              cat "$SUMMARY_FILE"
               echo ""
             fi
-            echo "should_deploy=true" >> "${GITHUB_OUTPUT}"
+            SHOULD_DEPLOY="true"
           fi
 
+          python - "$SUMMARY_FILE" "$DB_CHANGED" "$SHOULD_DEPLOY" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import sys
+
+          summary_file, db_changed, should_deploy, github_output = sys.argv[1:5]
+          try:
+              data = json.load(open(summary_file, encoding="utf-8"))
+          except Exception:
+              data = {}
+
+          bhav = data.get("bhavcopy") or {}
+          hourly = data.get("hourly") or {}
+
+          def clean(val, default=""):
+              s = default if val is None else str(val)
+              return s.replace("\r", " ").replace("\n", " ").strip()
+
+          outputs = {
+              "should_deploy": should_deploy,
+              "db_changed": db_changed,
+              "export_skipped": "true" if data.get("export_skipped") else "false",
+              "sync_status": clean(bhav.get("status"), "not_run"),
+              "sync_source": clean(bhav.get("source"), "none"),
+              "latest_date": clean(data.get("latest_date"), ""),
+              "official_latest_date": clean(data.get("official_bhavcopy_latest_date"), ""),
+              "hourly_status": clean(hourly.get("status"), "not_run"),
+          }
+
+          with open(github_output, "a", encoding="utf-8") as fh:
+              for key, value in outputs.items():
+                  fh.write(f"{key}={value}\n")
+          PY
+
+      - name: Configure GitHub Pages
+        if: steps.precheck.outputs.should_run == 'true' && steps.export.outputs.should_deploy == 'true'
+        uses: actions/configure-pages@v6
+
+      - name: Configure Node 22
+        if: steps.precheck.outputs.should_run == 'true' && steps.export.outputs.should_deploy == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
       - name: Build static frontend
-        if: steps.export.outputs.should_deploy == 'true'
+        if: steps.precheck.outputs.should_run == 'true' && steps.export.outputs.should_deploy == 'true'
         working-directory: frontend
         env:
           VITE_STATIC_MODE: 'true'
@@ -116,24 +381,84 @@ jobs:
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
           VITE_FIREBASE_MEASUREMENT_ID: ${{ secrets.VITE_FIREBASE_MEASUREMENT_ID }}
         run: |
+          set -euo pipefail
           npm ci
           npm run build
           touch dist/.nojekyll
 
       - name: Upload GitHub Pages artifact
-        if: steps.export.outputs.should_deploy == 'true'
-        uses: actions/upload-pages-artifact@v3
+        if: steps.precheck.outputs.should_run == 'true' && steps.export.outputs.should_deploy == 'true'
+        uses: actions/upload-pages-artifact@v5
         with:
           path: frontend/dist
+
+      - name: Write job summary
+        if: always()
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          JOB_STATUS: ${{ job.status }}
+          PRECHECK_SHOULD_RUN: ${{ steps.precheck.outputs.should_run }}
+          PRECHECK_REASON: ${{ steps.precheck.outputs.reason }}
+          PRECHECK_EXPECTED_DATE: ${{ steps.precheck.outputs.expected_eod_date }}
+          PRECHECK_OFFICIAL_DATE: ${{ steps.precheck.outputs.official_latest_date }}
+          EXPORT_SHOULD_DEPLOY: ${{ steps.export.outputs.should_deploy }}
+          EXPORT_DB_CHANGED: ${{ steps.export.outputs.db_changed }}
+          EXPORT_SYNC_STATUS: ${{ steps.export.outputs.sync_status }}
+          EXPORT_SYNC_SOURCE: ${{ steps.export.outputs.sync_source }}
+          EXPORT_LATEST_DATE: ${{ steps.export.outputs.latest_date }}
+          EXPORT_OFFICIAL_DATE: ${{ steps.export.outputs.official_latest_date }}
+          EXPORT_HOURLY_STATUS: ${{ steps.export.outputs.hourly_status }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$PRECHECK_SHOULD_RUN" == "false" ]]; then
+            SYNC_STATUS="already_up_to_date"
+            SYNC_SOURCE="sqlite_precheck"
+            LATEST_DATE="${PRECHECK_OFFICIAL_DATE:-unknown}"
+            OFFICIAL_DATE="${PRECHECK_OFFICIAL_DATE:-none}"
+            DB_CHANGED="false"
+            DEPLOY_DECISION="false"
+          else
+            SYNC_STATUS="${EXPORT_SYNC_STATUS:-unknown}"
+            SYNC_SOURCE="${EXPORT_SYNC_SOURCE:-none}"
+            LATEST_DATE="${EXPORT_LATEST_DATE:-unknown}"
+            OFFICIAL_DATE="${EXPORT_OFFICIAL_DATE:-none}"
+            DB_CHANGED="${EXPORT_DB_CHANGED:-false}"
+            DEPLOY_DECISION="${EXPORT_SHOULD_DEPLOY:-false}"
+          fi
+
+          {
+            echo "### NSE Bhavcopy & Pages Deploy Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Trigger | \`${EVENT_NAME}\` |"
+            echo "| Schedule (UTC) | \`${EVENT_SCHEDULE:-n/a}\` |"
+            echo "| Job status | \`${JOB_STATUS}\` |"
+            echo "| Precheck | \`${PRECHECK_REASON:-n/a}\` (expected EOD: \`${PRECHECK_EXPECTED_DATE:-n/a}\`) |"
+            echo "| Sync status | \`${SYNC_STATUS}\` |"
+            echo "| Sync source | \`${SYNC_SOURCE}\` |"
+            echo "| Hourly status | \`${EXPORT_HOURLY_STATUS:-skipped}\` |"
+            echo "| Latest DB date | \`${LATEST_DATE}\` |"
+            echo "| Official Bhavcopy date | \`${OFFICIAL_DATE}\` |"
+            echo "| DB committed | \`${DB_CHANGED}\` |"
+            echo "| Deploy Pages | \`${DEPLOY_DECISION}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$SYNC_STATUS" == "not_ready" && "$EVENT_SCHEDULE" == "47 15 * * 1-5" ]]; then
+            echo "::warning::Official NSE Bhavcopy was still unavailable at the final 21:17 IST slot."
+          fi
 
   deploy:
     needs: build
     if: needs.build.outputs.should_deploy == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

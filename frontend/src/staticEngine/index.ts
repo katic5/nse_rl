@@ -8,8 +8,11 @@ import type {
   ForYouItem,
   ForYouMode,
   ForYouResponse,
+  FundamentalRecord,
+  FundamentalsBundleResponse,
   HealthResponse,
   IndicatorConfig,
+  InstrumentType,
   LayoutCreateRequest,
   LayoutDeleteResponse,
   LayoutListResponse,
@@ -27,6 +30,8 @@ import type {
 import { normalizeIndicator } from '../lib/indicators';
 import {
   extractCandleBars,
+  getFundamentalsBundle,
+  getFundamentalsBySymbol,
   getMetaBySymbol,
   loadBootstrap,
   loadMeta,
@@ -34,6 +39,7 @@ import {
   prefetchMeta,
   prefetchTimeframeBundle,
   resolveSymbolName,
+  type StaticUniverseMeta,
 } from './loader';
 import {
   buildChartIndicators,
@@ -71,6 +77,42 @@ import {
 } from '../firebase/cloudSession';
 
 const SNAPSHOT_BARS = 60;
+
+function inferInstrumentType(meta: StaticUniverseMeta): InstrumentType {
+  if (meta.asset_type === 'index') return 'index';
+  const sym = meta.symbol.trim().toUpperCase();
+  if (sym === 'GOLDBEES' || (meta.sector || '').trim().toLowerCase() === 'gold etf') {
+    return 'etf';
+  }
+  if (/\breit\b|real estate(?: investment)? trust/i.test(meta.name)) {
+    return 'reit';
+  }
+  return 'equity';
+}
+
+function buildMetadataOnlyFundamental(meta: StaticUniverseMeta): FundamentalRecord {
+  return {
+    symbol: meta.symbol,
+    name: meta.name,
+    instrument_type: inferInstrumentType(meta),
+    sector: meta.sector,
+    industry: meta.industry ?? null,
+    summary: null,
+    headquarters: null,
+    website: null,
+    market_cap_cr: null,
+    pe_ratio: null,
+    pb_ratio: null,
+    roe_pct: null,
+    debt_to_equity: null,
+    dividend_yield_pct: null,
+    eps_ttm: null,
+    profit_margin_pct: null,
+    source: 'metadata_only',
+    updated_at: null,
+    price_adjusted_date: null,
+  };
+}
 
 export const staticApi = {
   async getHealth(): Promise<HealthResponse> {
@@ -421,6 +463,27 @@ export const staticApi = {
       return { deleted: await deleteCloudWatchlistItem(canonical), symbol: canonical };
     }
     return { deleted: deleteStoredWatchlistItem(canonical), symbol: canonical };
+  },
+
+  async getAllFundamentals(): Promise<FundamentalsBundleResponse> {
+    return getFundamentalsBundle();
+  },
+
+  async getFundamentals(symbol: string): Promise<FundamentalRecord> {
+    const canonical = resolveSymbolName(symbol);
+    const bySymbol = await getFundamentalsBySymbol();
+    const existing = bySymbol.get(canonical);
+    if (existing) {
+      return existing;
+    }
+
+    const metaMap = await getMetaBySymbol();
+    const meta = metaMap.get(canonical);
+    if (meta) {
+      return buildMetadataOnlyFundamental(meta);
+    }
+
+    throw new Error(`No fundamentals available for '${symbol}'.`);
   },
 
   async refreshBhavcopy(): Promise<RefreshBhavcopyResponse> {

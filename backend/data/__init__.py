@@ -13,6 +13,13 @@ from .bhavcopy import (
     sync_recent_hourly,
     today_ist,
 )
+from .fundamentals import (
+    FUNDAMENTALS_SCHEMA_VERSION,
+    FundamentalRecord,
+    apply_price_adjustment,
+    classify_instrument_type,
+    sync_fundamentals,
+)
 from .indicators import (
     atr,
     bollinger_bands,
@@ -52,6 +59,8 @@ __all__ = [
     "BENCHMARK_FALLBACK_INDICES",
     "DEFAULT_SYMBOL",
     "EXTRA_UNIVERSE_DEFINITIONS",
+    "FUNDAMENTALS_SCHEMA_VERSION",
+    "FundamentalRecord",
     "INDEX_DEFINITIONS",
     "INDEX_STRIP_DEFINITIONS",
     "INDEX_STRIP_SYMBOLS",
@@ -62,10 +71,12 @@ __all__ = [
     "MarketDataStore",
     "NSEBhavcopyFetcher",
     "SymbolInfo",
+    "apply_price_adjustment",
     "atr",
     "bollinger_bands",
     "build_legacy_url",
     "build_udiff_url",
+    "classify_instrument_type",
     "compute_indicator",
     "compute_indicators_payload",
     "compute_indicators_series",
@@ -86,6 +97,7 @@ __all__ = [
     "resample_weekly",
     "rsi",
     "sma",
+    "sync_fundamentals",
     "sync_latest_bhavcopy",
     "sync_recent_hourly",
     "today_ist",

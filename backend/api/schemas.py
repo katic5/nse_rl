@@ -15,6 +15,8 @@ RecommendationType = Literal["exploit", "explore", "cold_start"]
 ForYouMode = Literal["all", "exploit", "explore"]
 LearningStage = Literal["cold_start", "warming_up", "personalized", "multi_modal"]
 FactorStatus = Literal["liked", "disliked", "exploring", "neutral"]
+InstrumentType = Literal["equity", "reit", "etf", "index"]
+FundamentalSource = Literal["yfinance", "yfinance_bo", "nse_index_archive", "metadata_only"]
 
 _INDICATOR_ALIASES: dict[str, IndicatorType] = {
     "ma": "sma",
@@ -168,6 +170,7 @@ class HealthResponse(BaseModel):
     latest_date: str | None = None
     timeframes_available: list[Timeframe]
     bhavcopy_last_sync: str | None = None
+    fundamentals_last_sync: str | None = None
     cache_ready: bool = False
 
 
@@ -502,3 +505,37 @@ class RefreshBhavcopyResponse(BaseModel):
     latest_date: str | None = None
     message: str
     synced_at: str
+
+
+class FundamentalRecord(BaseModel):
+    """Normalized company overview and key fundamental metrics for one NSE symbol."""
+
+    symbol: str
+    name: str
+    instrument_type: InstrumentType = "equity"
+    sector: str
+    industry: str | None = None
+    summary: str | None = None
+    headquarters: str | None = None
+    website: str | None = None
+    market_cap_cr: float | None = None
+    pe_ratio: float | None = None
+    pb_ratio: float | None = None
+    roe_pct: float | None = None
+    debt_to_equity: float | None = None
+    dividend_yield_pct: float | None = None
+    eps_ttm: float | None = None
+    profit_margin_pct: float | None = None
+    source: FundamentalSource = "metadata_only"
+    updated_at: str | None = None
+    price_adjusted_date: str | None = None
+
+
+class FundamentalsBundleResponse(BaseModel):
+    """Response payload for GET /api/fundamentals and static fundamentals.json."""
+
+    version: int = 1
+    generated_at: str
+    fundamentals_last_sync: str | None = None
+    count: int
+    items: dict[str, FundamentalRecord] = Field(default_factory=dict)

@@ -53,3 +53,89 @@ export function format52wProximity(pct: number | null | undefined): string {
   if (Math.abs(pct) < 0.15) return 'At 52W high';
   return `${pct.toFixed(1)}% from 52W high`;
 }
+
+const MISSING_VALUE = '—';
+
+const INR_INT_FORMATTER = new Intl.NumberFormat('en-IN', {
+  maximumFractionDigits: 0,
+});
+
+const INR_CURRENCY_FORMATTER = new Intl.NumberFormat('en-IN', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+const IST_DATE_FORMATTER = new Intl.DateTimeFormat('en-IN', {
+  day: '2-digit',
+  month: 'short',
+  year: 'numeric',
+  timeZone: 'Asia/Kolkata',
+});
+
+const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+export function formatInrCr(cr: number | null | undefined): string {
+  if (cr === null || cr === undefined || !Number.isFinite(cr)) return MISSING_VALUE;
+  const abs = Math.abs(cr);
+  const sign = cr < 0 && abs >= 0.05 ? '-' : '';
+  if (abs >= 100_000 || Math.round(abs) >= 100_000) {
+    return `${sign}₹${(abs / 1e5).toFixed(2)}L Cr`;
+  }
+  if (abs >= 1_000) {
+    return `${sign}₹${INR_INT_FORMATTER.format(Math.round(abs))} Cr`;
+  }
+  return `${sign}₹${abs.toFixed(1)} Cr`;
+}
+
+export function formatRatio(
+  val: number | null | undefined,
+  decimals = 1,
+  suffix = 'x',
+): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return MISSING_VALUE;
+  const threshold = 0.5 * 10 ** -decimals;
+  const safe = Object.is(val, -0) || Math.abs(val) < threshold ? 0 : val;
+  return `${safe.toFixed(decimals)}${suffix}`;
+}
+
+export function formatMetricPct(val: number | null | undefined, decimals = 1): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return MISSING_VALUE;
+  const threshold = 0.5 * 10 ** -decimals;
+  const safe = Object.is(val, -0) || Math.abs(val) < threshold ? 0 : val;
+  return `${safe.toFixed(decimals)}%`;
+}
+
+export function formatInrCurrency(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return MISSING_VALUE;
+  const safe = Object.is(val, -0) || Math.abs(val) < 0.005 ? 0 : val;
+  const sign = safe < 0 ? '-' : '';
+  return `${sign}₹${INR_CURRENCY_FORMATTER.format(Math.abs(safe))}`;
+}
+
+export function formatAsOfDate(input: string | null | undefined): string | null {
+  if (!input || typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  const dateOnlyMatch = DATE_ONLY_RE.exec(trimmed);
+  let parsed: Date;
+  if (dateOnlyMatch) {
+    const year = Number(dateOnlyMatch[1]);
+    const month = Number(dateOnlyMatch[2]);
+    const day = Number(dateOnlyMatch[3]);
+    parsed = new Date(`${trimmed}T12:00:00Z`);
+    if (
+      Number.isNaN(parsed.getTime()) ||
+      parsed.getUTCFullYear() !== year ||
+      parsed.getUTCMonth() + 1 !== month ||
+      parsed.getUTCDate() !== day
+    ) {
+      return null;
+    }
+  } else {
+    parsed = new Date(trimmed);
+    if (Number.isNaN(parsed.getTime())) return null;
+  }
+
+  return IST_DATE_FORMATTER.format(parsed);
+}

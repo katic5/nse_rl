@@ -9,14 +9,15 @@ import logging
 import os
 import sys
 import time
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from .bhavcopy import sync_latest_bhavcopy, sync_recent_hourly
+from .bhavcopy import OFFICIAL_BHAVCOPY_META_KEY, sync_latest_bhavcopy, sync_recent_hourly
+from .fundamentals import FUNDAMENTALS_SCHEMA_VERSION, sync_fundamentals
 from .indicators import high_52w_metrics, volume_metrics
 from .storage import (
     DEFAULT_DB_DIR,
@@ -607,6 +608,41 @@ def _build_bootstrap_payload(
     }
 
 
+def _build_fundamentals_payload(
+    store: MarketDataStore,
+    *,
+    generated_at: str,
+) -> dict[str, Any]:
+    records = store.get_all_fundamentals(apply_daily_price_scale=True)
+    return {
+        "version": FUNDAMENTALS_SCHEMA_VERSION,
+        "generated_at": generated_at,
+        "fundamentals_last_sync": store.get_fundamentals_last_sync(),
+        "count": len(records),
+        "items": {sym: rec.to_public_dict() for sym, rec in records.items()},
+    }
+
+
+def _parse_cli_target_date(raw_date: date | str | None) -> date | None:
+    """Parse an optional YYYY-MM-DD target date (empty strings count as omitted)."""
+    if raw_date is None:
+        return None
+    if isinstance(raw_date, datetime):
+        return raw_date.date()
+    if isinstance(raw_date, date):
+        return raw_date
+
+    cleaned = raw_date.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) != 10:
+        raise ValueError(f"Invalid --target-date {raw_date!r}; expected YYYY-MM-DD.")
+    try:
+        return datetime.strptime(cleaned, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise ValueError(f"Invalid --target-date {raw_date!r}; expected valid YYYY-MM-DD.") from exc
+
+
 def export_static_bundle(
     out_dir: Path | str,
     db_dir: Path | str | None = None,
@@ -616,19 +652,40 @@ def export_static_bundle(
     bars_1d: int = DEFAULT_BAR_LIMITS["1D"],
     bars_1w: int = DEFAULT_BAR_LIMITS["1W"],
     bars_1h: int = DEFAULT_BAR_LIMITS["1H"],
+    target_date: date | str | None = None,
+    force_bhavcopy: bool = False,
+    wait_bhavcopy_seconds: int = 0,
+    poll_interval_seconds: int = 45,
+    allow_yfinance_fallback: bool = True,
+    skip_hourly_during_market: bool = False,
+    skip_export_if_unchanged: bool = False,
+    refresh_fundamentals: bool = False,
 ) -> dict[str, Any]:
     """Export static market data and precomputed features into `out_dir`."""
     t0 = time.perf_counter()
-    target_out = Path(out_dir)
-    target_out.mkdir(parents=True, exist_ok=True)
+    resolved_target_date = _parse_cli_target_date(target_date)
+    if wait_bhavcopy_seconds < 0:
+        raise ValueError(f"wait_bhavcopy_seconds must be >= 0 (got {wait_bhavcopy_seconds}).")
+    if poll_interval_seconds < 1:
+        raise ValueError(f"poll_interval_seconds must be >= 1 (got {poll_interval_seconds}).")
 
+    target_out = Path(out_dir)
     store = MarketDataStore(db_dir=db_dir if db_dir is not None else DEFAULT_DB_DIR)
     bhavcopy_summary: dict[str, Any] | None = None
     hourly_summary: dict[str, Any] | None = None
+    fundamentals_summary: dict[str, Any] | None = None
 
     if refresh_bhavcopy:
         try:
-            bhavcopy_summary = sync_latest_bhavcopy(store=store, max_lookback_days=14)
+            bhavcopy_summary = sync_latest_bhavcopy(
+                store=store,
+                target_date=resolved_target_date,
+                max_lookback_days=14,
+                force=force_bhavcopy,
+                allow_yfinance_fallback=allow_yfinance_fallback,
+                wait_seconds=wait_bhavcopy_seconds,
+                poll_interval_seconds=poll_interval_seconds,
+            )
             if bhavcopy_summary.get("status") == "error":
                 logger.warning(
                     "Bhavcopy refresh did not update data (continuing with existing DB): %s",
@@ -647,12 +704,17 @@ def export_static_bundle(
                 "updated_symbols": 0,
                 "rows_upserted": 0,
                 "latest_date": store.get_health_summary().get("latest_date"),
+                "official_bhavcopy_latest_date": store.get_meta(OFFICIAL_BHAVCOPY_META_KEY),
                 "message": str(exc),
             }
 
     if refresh_hourly:
         try:
-            hourly_summary = sync_recent_hourly(store=store, period="5d")
+            hourly_summary = sync_recent_hourly(
+                store=store,
+                period="5d",
+                skip_during_market_hours=skip_hourly_during_market,
+            )
             logger.info("Hourly refresh: %s", hourly_summary.get("message"))
         except (OSError, RuntimeError, ValueError, KeyError, TimeoutError) as exc:
             logger.warning("Hourly refresh failed (continuing with existing 1H cache): %s", exc)
@@ -663,13 +725,77 @@ def export_static_bundle(
                 "message": str(exc),
             }
 
+    if refresh_fundamentals:
+        try:
+            fundamentals_summary = sync_fundamentals(store=store)
+            logger.info(
+                "Fundamentals refresh: status=%s updated=%d",
+                fundamentals_summary.get("status"),
+                int(fundamentals_summary.get("updated_symbols", 0)),
+            )
+        except (OSError, RuntimeError, ValueError, KeyError, TimeoutError) as exc:
+            logger.warning(
+                "Fundamentals refresh failed (continuing with existing DB): %s", exc
+            )
+            fundamentals_summary = {
+                "status": "skipped_on_error",
+                "updated_symbols": 0,
+                "fundamentals_last_sync": store.get_fundamentals_last_sync(),
+                "message": str(exc),
+            }
+
+    bhavcopy_updated = (
+        int((bhavcopy_summary or {}).get("rows_upserted", 0)) > 0
+        or int((bhavcopy_summary or {}).get("updated_symbols", 0)) > 0
+    )
+    hourly_updated = (
+        int((hourly_summary or {}).get("new_bars", 0)) > 0
+        or int((hourly_summary or {}).get("updated_symbols", 0)) > 0
+    )
+    fundamentals_updated = int((fundamentals_summary or {}).get("updated_symbols", 0)) > 0
+    db_updated = bhavcopy_updated or hourly_updated or fundamentals_updated
+
+    health_raw = store.get_health_summary()
+    official_bhavcopy_latest = store.get_meta(OFFICIAL_BHAVCOPY_META_KEY)
+
+    if skip_export_if_unchanged and not db_updated:
+        elapsed = round(time.perf_counter() - t0, 2)
+        summary: dict[str, Any] = {
+            "out_dir": str(target_out),
+            "elapsed_seconds": elapsed,
+            "db_updated": False,
+            "export_skipped": True,
+            "latest_date": health_raw["latest_date"],
+            "official_bhavcopy_latest_date": official_bhavcopy_latest,
+            "updated_symbols": int((bhavcopy_summary or {}).get("updated_symbols", 0)),
+            "already_up_to_date": bool((bhavcopy_summary or {}).get("already_up_to_date", False)),
+            "bhavcopy": bhavcopy_summary,
+            "hourly": hourly_summary,
+            "fundamentals": fundamentals_summary,
+            "timeframes": {},
+            "files": {},
+            "bootstrap_bytes": 0,
+            "bootstrap_gzip_bytes": 0,
+            "fundamentals_bytes": 0,
+            "fundamentals_gzip_bytes": 0,
+            "total_raw_bytes": 0,
+            "total_gzip_bytes": 0,
+            "total_raw_mb": 0.0,
+            "total_gzip_mb": 0.0,
+        }
+        if summary_json is not None:
+            summary_path = Path(summary_json)
+            summary_bytes = json.dumps(summary, indent=2, ensure_ascii=False).encode("utf-8")
+            _write_bytes_atomic(summary_path, summary_bytes)
+        return summary
+
+    target_out.mkdir(parents=True, exist_ok=True)
     engine = _import_engine_components()
     factor_keys: list[str] = engine["factor_keys"]
     factor_labels: dict[str, str] = engine["factor_labels"]
     extract_base_features = engine["extract_base_features"]
     generated_at = datetime.now(UTC).isoformat()
 
-    health_raw = store.get_health_summary()
     health_payload: dict[str, Any] = {
         "status": health_raw["status"],
         "universe_size": health_raw["universe_size"],
@@ -767,24 +893,44 @@ def export_static_bundle(
         "gzip_bytes": bootstrap_gzip_bytes,
     }
 
+    fundamentals_payload = _build_fundamentals_payload(store, generated_at=generated_at)
+    fundamentals_bytes = json.dumps(
+        fundamentals_payload,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    fundamentals_gzip_bytes = len(gzip.compress(fundamentals_bytes, compresslevel=6))
+    _write_bytes_atomic(target_out / "fundamentals.json", fundamentals_bytes)
+    file_stats["fundamentals.json"] = {
+        "raw_bytes": len(fundamentals_bytes),
+        "gzip_bytes": fundamentals_gzip_bytes,
+    }
+
     total_raw = sum(v["raw_bytes"] for v in file_stats.values())
     total_gzip = sum(
         v["gzip_bytes"] for name, v in file_stats.items() if not name.endswith(".gz")
     )
     elapsed = round(time.perf_counter() - t0, 2)
 
-    summary: dict[str, Any] = {
+    summary = {
         "out_dir": str(target_out),
         "elapsed_seconds": elapsed,
+        "db_updated": db_updated,
+        "export_skipped": False,
         "latest_date": health_payload["latest_date"],
+        "official_bhavcopy_latest_date": official_bhavcopy_latest,
         "updated_symbols": int((bhavcopy_summary or {}).get("updated_symbols", 0)),
         "already_up_to_date": bool((bhavcopy_summary or {}).get("already_up_to_date", False)),
         "bhavcopy": bhavcopy_summary,
         "hourly": hourly_summary,
+        "fundamentals": fundamentals_summary,
         "timeframes": tf_summaries,
         "files": file_stats,
         "bootstrap_bytes": len(bootstrap_bytes),
         "bootstrap_gzip_bytes": bootstrap_gzip_bytes,
+        "fundamentals_bytes": len(fundamentals_bytes),
+        "fundamentals_gzip_bytes": fundamentals_gzip_bytes,
         "total_raw_bytes": total_raw,
         "total_gzip_bytes": total_gzip,
         "total_raw_mb": round(total_raw / (1024 * 1024), 3),
@@ -799,7 +945,7 @@ def export_static_bundle(
     return summary
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -828,6 +974,57 @@ def main() -> None:
         help="Attempt recent 1H bar refresh before exporting (non-fatal on rate limits).",
     )
     parser.add_argument(
+        "--refresh-fundamentals",
+        action="store_true",
+        help=(
+            "Attempt Yahoo Finance fundamentals refresh before exporting "
+            "(disabled by default during weekday Bhavcopy runs)."
+        ),
+    )
+    parser.add_argument(
+        "--target-date",
+        default=None,
+        help=(
+            "Optional YYYY-MM-DD date override for Bhavcopy sync "
+            "(bypasses holiday and weekend checks for backfills or special sessions)."
+        ),
+    )
+    parser.add_argument(
+        "--force-bhavcopy",
+        action="store_true",
+        help="Force Bhavcopy re-sync even if the database appears up to date.",
+    )
+    parser.add_argument(
+        "--wait-bhavcopy-seconds",
+        type=int,
+        default=0,
+        help="Maximum seconds to poll NSE Bhavcopy when HTTP 404/403 occurs (default: 0).",
+    )
+    parser.add_argument(
+        "--poll-interval-seconds",
+        type=int,
+        default=45,
+        help="Base poll interval in seconds for Bhavcopy polling with jitter (default: 45).",
+    )
+    parser.add_argument(
+        "--no-yfinance-fallback",
+        action="store_true",
+        help="Disable yfinance equity fallback when official NSE Bhavcopy is unavailable.",
+    )
+    parser.add_argument(
+        "--skip-hourly-during-market",
+        action="store_true",
+        help="Skip 1H yfinance refresh during live NSE market hours (09:15-15:35 IST).",
+    )
+    parser.add_argument(
+        "--skip-export-if-unchanged",
+        action="store_true",
+        help=(
+            "Skip writing static bundles if neither Bhavcopy nor hourly sync updated "
+            "backend/db (still writes --summary-json with db_updated=false)."
+        ),
+    )
+    parser.add_argument(
         "--summary-json",
         default=None,
         help="Optional path to write a structured JSON export and sync summary.",
@@ -835,7 +1032,7 @@ def main() -> None:
     parser.add_argument("--bars-1d", type=int, default=DEFAULT_BAR_LIMITS["1D"])
     parser.add_argument("--bars-1w", type=int, default=DEFAULT_BAR_LIMITS["1W"])
     parser.add_argument("--bars-1h", type=int, default=DEFAULT_BAR_LIMITS["1H"])
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     summary = export_static_bundle(
         out_dir=args.out,
@@ -846,7 +1043,23 @@ def main() -> None:
         bars_1d=args.bars_1d,
         bars_1w=args.bars_1w,
         bars_1h=args.bars_1h,
+        target_date=args.target_date,
+        force_bhavcopy=args.force_bhavcopy,
+        wait_bhavcopy_seconds=args.wait_bhavcopy_seconds,
+        poll_interval_seconds=args.poll_interval_seconds,
+        allow_yfinance_fallback=not args.no_yfinance_fallback,
+        skip_hourly_during_market=args.skip_hourly_during_market,
+        skip_export_if_unchanged=args.skip_export_if_unchanged,
+        refresh_fundamentals=args.refresh_fundamentals,
     )
+    if summary.get("export_skipped"):
+        logger.info(
+            "Skipped static bundle export in %.2fs (no DB updates; latest_date=%s).",
+            summary["elapsed_seconds"],
+            summary["latest_date"],
+        )
+        return
+
     logger.info(
         "Exported static bundles to %s in %.2fs | raw=%.3f MB | gzip=%.3f MB",
         summary["out_dir"],
@@ -856,7 +1069,7 @@ def main() -> None:
     )
     for fname, sizes in summary["files"].items():
         logger.info(
-            "  %-16s raw=%7.1f KB  gzip=%7.1f KB",
+            "  %-18s raw=%7.1f KB  gzip=%7.1f KB",
             fname,
             sizes["raw_bytes"] / 1024.0,
             sizes["gzip_bytes"] / 1024.0,

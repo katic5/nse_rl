@@ -18,6 +18,10 @@ from fastapi.testclient import TestClient
 from backend.api.db import AppStateDB
 from backend.api.main import create_app, next_bhavcopy_sync_ist
 from backend.api.routes_charts import MarketRuntime
+from backend.api.schemas import FundamentalRecord as ApiFundamentalRecord
+from backend.api.schemas import FundamentalsBundleResponse
+from backend.data.fundamentals import FundamentalRecord as StoreFundamentalRecord
+from backend.data.storage import MarketDataStore
 
 
 def _make_ohlcv_df(
@@ -93,9 +97,11 @@ def client(tmp_path: Path, shared_runtime: MarketRuntime) -> TestClient:
     runtime = MarketRuntime(db=db, storage=shared_runtime._storage)
     runtime.universe_meta = dict(shared_runtime.universe_meta)
     runtime.ohlcv_cache = dict(shared_runtime.ohlcv_cache)
+    runtime.fundamentals_cache = dict(shared_runtime.fundamentals_cache)
     runtime.feature_cache = shared_runtime.feature_cache
     runtime.latest_date = shared_runtime.latest_date
     runtime.bhavcopy_last_sync = shared_runtime.bhavcopy_last_sync
+    runtime.fundamentals_last_sync = shared_runtime.fundamentals_last_sync
     runtime.cache_ready = shared_runtime.cache_ready
 
     app = create_app(db=db, runtime=runtime, warm_on_startup=False)
@@ -120,6 +126,10 @@ def test_health_endpoint(client: TestClient) -> None:
         assert idx in data["indices_loaded"]
     assert data["latest_date"] is not None
     assert set(data["timeframes_available"]) >= {"1D", "1W", "1H"}
+    assert "fundamentals_last_sync" in data
+    assert data["fundamentals_last_sync"] is None or isinstance(
+        data["fundamentals_last_sync"], str
+    )
 
 
 def test_universe_search_and_filters(client: TestClient) -> None:
@@ -927,3 +937,350 @@ def test_next_bhavcopy_sync_ist_schedule() -> None:
     # UTC input converts accurately to IST (Wed 13:00 UTC == Wed 18:30 IST)
     wed_utc = datetime(2026, 12, 16, 13, 0, tzinfo=UTC)
     assert next_bhavcopy_sync_ist(wed_utc) == datetime(2026, 12, 16, 19, 30, tzinfo=ist)
+
+
+# ---------------------------------------------------------------------------
+# Fundamentals Endpoints & Health Sync Metadata
+# ---------------------------------------------------------------------------
+
+
+def test_fundamentals_endpoints_full_universe_and_aliases(client: TestClient) -> None:
+    """Verify GET /api/fundamentals and GET /api/fundamentals/{symbol:path} on the 512-symbol universe."""
+    # 1. Full bundle returns all universe symbols with valid schema and zero ref_price leakage
+    r_all = client.get("/api/fundamentals")
+    assert r_all.status_code == 200
+    raw_bundle = r_all.json()
+    bundle = FundamentalsBundleResponse.model_validate(raw_bundle)
+    assert bundle.version == 1
+    assert bundle.count == len(bundle.items)
+    assert bundle.count >= 512
+    assert all("ref_price" not in item for item in raw_bundle["items"].values())
+
+    # 2. Comma-separated filter with URL-encoded ampersand (?symbols=RELIANCE,M%26M)
+    r_filtered = client.get("/api/fundamentals?symbols=RELIANCE,M%26M")
+    assert r_filtered.status_code == 200
+    filtered = FundamentalsBundleResponse.model_validate(r_filtered.json())
+    assert filtered.count == 2
+    assert set(filtered.items.keys()) == {"RELIANCE", "M&M"}
+    assert filtered.items["M&M"].symbol == "M&M"
+
+    # 3. Filter normalizes aliases/.NS/.BO suffixes, deduplicates, and ignores unknown symbols
+    r_norm = client.get(
+        "/api/fundamentals?symbols=reliance.ns,RELIANCE.BO,NIFTY50,UNKNOWN_TICKER_XYZ"
+    )
+    assert r_norm.status_code == 200
+    norm_bundle = FundamentalsBundleResponse.model_validate(r_norm.json())
+    assert norm_bundle.count == 2
+    assert set(norm_bundle.items.keys()) == {"RELIANCE", "NIFTY 50"}
+
+    # 4. Single-symbol lookups: standard, ampersand, hyphen, ETF, index, REIT, and aliases
+    r_rel = client.get("/api/fundamentals/RELIANCE")
+    assert r_rel.status_code == 200
+    assert "ref_price" not in r_rel.json()
+    rel = ApiFundamentalRecord.model_validate(r_rel.json())
+    assert rel.symbol == "RELIANCE"
+    assert rel.instrument_type == "equity"
+
+    for path_sym in ("M&M", "M%26M", "M%26M.NS"):
+        r_mm = client.get(f"/api/fundamentals/{path_sym}")
+        assert r_mm.status_code == 200
+        mm = ApiFundamentalRecord.model_validate(r_mm.json())
+        assert mm.symbol == "M&M"
+        assert mm.instrument_type == "equity"
+
+    r_bajaj = client.get("/api/fundamentals/BAJAJ-AUTO")
+    assert r_bajaj.status_code == 200
+    bajaj = ApiFundamentalRecord.model_validate(r_bajaj.json())
+    assert bajaj.symbol == "BAJAJ-AUTO"
+    assert bajaj.instrument_type == "equity"
+
+    r_gold = client.get("/api/fundamentals/GOLDBEES")
+    assert r_gold.status_code == 200
+    gold = ApiFundamentalRecord.model_validate(r_gold.json())
+    assert gold.symbol == "GOLDBEES"
+    assert gold.instrument_type == "etf"
+    assert gold.source == "metadata_only"
+    assert gold.market_cap_cr is None
+    assert gold.pe_ratio is None
+
+    for idx_path in ("NIFTY 50", "NIFTY%2050", "NIFTY50", "^NSEI"):
+        r_idx = client.get(f"/api/fundamentals/{idx_path}")
+        assert r_idx.status_code == 200
+        idx = ApiFundamentalRecord.model_validate(r_idx.json())
+        assert idx.symbol == "NIFTY 50"
+        assert idx.instrument_type == "index"
+        assert idx.market_cap_cr is None
+        assert idx.roe_pct is None
+        assert idx.debt_to_equity is None
+
+    for alias_path, expected in (
+        ("RELIANCE.NS", "RELIANCE"),
+        ("RELIANCE.BO", "RELIANCE"),
+        ("EMBASSY.BO", "EMBASSY"),
+        ("GOLDBEES.NS", "GOLDBEES"),
+    ):
+        r_alias = client.get(f"/api/fundamentals/{alias_path}")
+        assert r_alias.status_code == 200
+        alias_rec = ApiFundamentalRecord.model_validate(r_alias.json())
+        assert alias_rec.symbol == expected
+        if expected == "EMBASSY":
+            assert alias_rec.instrument_type == "reit"
+
+    # 5. Unknown ticker returns HTTP 404
+    r_404 = client.get("/api/fundamentals/NONEXISTENT_TICKER_XYZ")
+    assert r_404.status_code == 404
+
+
+def test_fundamentals_endpoints_isolated_store_scaling_and_health_sync(
+    tmp_path: Path,
+) -> None:
+    """Verify populated fundamentals, daily Bhavcopy scaling, and /api/health sync timestamp."""
+    store = MarketDataStore(db_dir=tmp_path / "market_db")
+    store.save_universe_symbols(
+        [
+            {
+                "symbol": "NIFTY 50",
+                "name": "Nifty 50",
+                "sector": "Benchmark Index",
+                "industry": "Benchmark Index",
+                "asset_type": "index",
+                "isin": "",
+                "yf_ticker": "^NSEI",
+            },
+            {
+                "symbol": "GOLDBEES",
+                "name": "Nippon India ETF Gold BeES",
+                "sector": "Gold ETF",
+                "industry": "Gold ETF",
+                "asset_type": "stock",
+                "isin": "INF204KB17I5",
+                "yf_ticker": "GOLDBEES.NS",
+            },
+            {
+                "symbol": "RELIANCE",
+                "name": "Reliance Industries Ltd.",
+                "sector": "Oil Gas & Consumable Fuels",
+                "industry": "Oil Gas & Consumable Fuels",
+                "asset_type": "stock",
+                "isin": "INE002A01018",
+                "yf_ticker": "RELIANCE.NS",
+            },
+            {
+                "symbol": "M&M",
+                "name": "Mahindra & Mahindra Ltd.",
+                "sector": "Automobile and Auto Components",
+                "industry": "Automobile and Auto Components",
+                "asset_type": "stock",
+                "isin": "INE101A01026",
+                "yf_ticker": "M&M.NS",
+            },
+            {
+                "symbol": "BAJAJ-AUTO",
+                "name": "Bajaj Auto Ltd.",
+                "sector": "Automobile and Auto Components",
+                "industry": "Automobile and Auto Components",
+                "asset_type": "stock",
+                "isin": "INE917I01010",
+                "yf_ticker": "BAJAJ-AUTO.NS",
+            },
+            {
+                "symbol": "HDFCBANK",
+                "name": "HDFC Bank Ltd.",
+                "sector": "Financial Services",
+                "industry": "Financial Services",
+                "asset_type": "stock",
+                "isin": "INE040A01034",
+                "yf_ticker": "HDFCBANK.NS",
+            },
+            {
+                "symbol": "EMBASSY",
+                "name": "Embassy Office Parks REIT",
+                "sector": "Realty",
+                "industry": "Realty",
+                "asset_type": "stock",
+                "isin": "INE041025011",
+                "yf_ticker": "EMBASSY.NS",
+            },
+        ]
+    )
+
+    def _series_ending(final_close: float) -> pd.DataFrame:
+        closes = [final_close * 0.95 + (final_close * 0.05) * (i / 59.0) for i in range(60)]
+        closes[-1] = final_close
+        return _make_ohlcv_df(closes, start="2026-09-25")
+
+    store.save_daily_dataset(
+        {
+            "NIFTY 50": _series_ending(25000.0),
+            "GOLDBEES": _series_ending(76.0),
+            "RELIANCE": _series_ending(1320.0),  # 1320 / 1200 = 1.10 -> scales daily
+            "M&M": _series_ending(3000.0),
+            "BAJAJ-AUTO": _series_ending(9000.0),
+            "HDFCBANK": _series_ending(800.0),  # 800 / 1600 = 0.50 -> split guard skips
+            "EMBASSY": _series_ending(410.0),
+        }
+    )
+    latest_date = store.get_symbol_info("RELIANCE").latest_date
+
+    # Before fundamentals sync: /api/health reports fundamentals_last_sync as None
+    db_empty = AppStateDB(db_path=tmp_path / "state_empty.db")
+    rt_empty = MarketRuntime(db=db_empty, storage=store)
+    rt_empty.warm_caches()
+    with TestClient(create_app(db=db_empty, runtime=rt_empty, warm_on_startup=False)) as tc_empty:
+        h_empty = tc_empty.get("/api/health").json()
+        assert h_empty["fundamentals_last_sync"] is None
+        r_meta = tc_empty.get("/api/fundamentals/RELIANCE")
+        assert r_meta.status_code == 200
+        assert r_meta.json()["source"] == "metadata_only"
+
+    # Save populated fundamentals rows and reload store
+    store.save_fundamentals(
+        [
+            StoreFundamentalRecord(
+                symbol="RELIANCE",
+                name="Reliance Industries Ltd.",
+                instrument_type="equity",
+                sector="Oil Gas & Consumable Fuels",
+                industry="Oil & Gas Refining & Marketing",
+                summary="Reliance Industries operates refining, retail, and telecom.",
+                headquarters="Mumbai, India",
+                website="https://www.ril.com",
+                market_cap_cr=1_600_000.0,
+                pe_ratio=20.0,
+                pb_ratio=1.80,
+                roe_pct=8.8,
+                debt_to_equity=0.44,
+                dividend_yield_pct=0.55,
+                eps_ttm=60.0,
+                profit_margin_pct=6.9,
+                ref_price=1200.0,
+                source="yfinance",
+                updated_at="2026-12-20T02:40:00Z",
+            ),
+            StoreFundamentalRecord(
+                symbol="M&M",
+                name="Mahindra & Mahindra Ltd.",
+                instrument_type="equity",
+                sector="Automobile and Auto Components",
+                industry="Auto Manufacturers",
+                summary="Mahindra & Mahindra manufactures SUVs, tractors, and farm equipment.",
+                headquarters="Mumbai, India",
+                website="https://www.mahindra.com",
+                market_cap_cr=418_417.6,
+                pe_ratio=20.36,
+                pb_ratio=3.98,
+                roe_pct=20.07,
+                debt_to_equity=1.33,
+                dividend_yield_pct=0.94,
+                eps_ttm=171.15,
+                profit_margin_pct=8.56,
+                ref_price=3000.0,
+                source="yfinance",
+                updated_at="2026-12-20T02:40:00Z",
+            ),
+            StoreFundamentalRecord(
+                symbol="HDFCBANK",
+                name="HDFC Bank Ltd.",
+                instrument_type="equity",
+                sector="Financial Services",
+                industry="Banks - Regional",
+                summary="HDFC Bank provides retail and corporate banking across India.",
+                headquarters="Mumbai, India",
+                website="https://www.hdfcbank.com",
+                market_cap_cr=1_300_000.0,
+                pe_ratio=19.0,
+                pb_ratio=2.20,
+                roe_pct=11.0,
+                debt_to_equity=None,
+                dividend_yield_pct=1.48,
+                eps_ttm=45.7,
+                profit_margin_pct=26.5,
+                ref_price=1600.0,
+                source="yfinance",
+                updated_at="2026-12-20T02:40:00Z",
+            ),
+            StoreFundamentalRecord(
+                symbol="EMBASSY",
+                name="Embassy Office Parks REIT",
+                instrument_type="reit",
+                sector="Realty",
+                industry="REIT - Office",
+                summary="Embassy Office Parks REIT owns and operates business parks.",
+                headquarters="Bengaluru, India",
+                website="https://www.embassyofficeparks.com",
+                market_cap_cr=40_035.2,
+                pe_ratio=41.25,
+                pb_ratio=1.94,
+                roe_pct=4.58,
+                debt_to_equity=1.19,
+                dividend_yield_pct=6.20,
+                eps_ttm=10.24,
+                profit_margin_pct=19.49,
+                ref_price=410.0,
+                source="yfinance_bo",
+                updated_at="2026-12-20T02:40:00Z",
+            ),
+        ],
+        update_sync_meta=True,
+    )
+    expected_sync = store.get_fundamentals_last_sync()
+    assert expected_sync is not None
+
+    db_pop = AppStateDB(db_path=tmp_path / "state_pop.db")
+    rt_pop = MarketRuntime(db=db_pop, storage=store)
+    rt_pop.warm_caches()
+    with TestClient(create_app(db=db_pop, runtime=rt_pop, warm_on_startup=False)) as tc:
+        # Health exposes exact fundamentals_last_sync timestamp
+        health = tc.get("/api/health").json()
+        assert health["fundamentals_last_sync"] == expected_sync
+
+        # Bundle returns all 7 symbols with expected sync metadata
+        all_resp = tc.get("/api/fundamentals")
+        assert all_resp.status_code == 200
+        bundle = all_resp.json()
+        assert bundle["count"] == 7
+        assert bundle["fundamentals_last_sync"] == expected_sync
+        assert all("ref_price" not in rec for rec in bundle["items"].values())
+
+        # RELIANCE scaled by 1.10x from daily Bhavcopy close
+        rel = tc.get("/api/fundamentals/RELIANCE.NS").json()
+        assert rel["symbol"] == "RELIANCE"
+        assert rel["market_cap_cr"] == pytest.approx(1_760_000.0)
+        assert rel["pe_ratio"] == pytest.approx(22.0)
+        assert rel["pb_ratio"] == pytest.approx(1.98)
+        assert rel["dividend_yield_pct"] == pytest.approx(0.5)
+        assert rel["price_adjusted_date"] == latest_date
+
+        # HDFCBANK split guard (scale=0.50) keeps raw metrics and preserves bank null D/E
+        hdfc = tc.get("/api/fundamentals/HDFCBANK").json()
+        assert hdfc["market_cap_cr"] == pytest.approx(1_300_000.0)
+        assert hdfc["pe_ratio"] == pytest.approx(19.0)
+        assert hdfc["debt_to_equity"] is None
+        assert hdfc["price_adjusted_date"] is None
+
+        # Filtered query with M%26M + RELIANCE
+        filt = tc.get("/api/fundamentals?symbols=RELIANCE,M%26M").json()
+        assert filt["count"] == 2
+        assert set(filt["items"].keys()) == {"RELIANCE", "M&M"}
+        assert filt["items"]["M&M"]["pe_ratio"] == pytest.approx(20.36)
+
+        # REIT via .BO alias, hyphenated symbol fallback, ETF, Index, and 404
+        emb = tc.get("/api/fundamentals/EMBASSY.BO").json()
+        assert emb["symbol"] == "EMBASSY"
+        assert emb["instrument_type"] == "reit"
+        assert emb["source"] == "yfinance_bo"
+
+        bajaj = tc.get("/api/fundamentals/BAJAJ-AUTO").json()
+        assert bajaj["symbol"] == "BAJAJ-AUTO"
+        assert bajaj["source"] == "metadata_only"
+
+        gold = tc.get("/api/fundamentals/GOLDBEES").json()
+        assert gold["instrument_type"] == "etf"
+        assert gold["source"] == "metadata_only"
+
+        nifty = tc.get("/api/fundamentals/NIFTY%2050").json()
+        assert nifty["symbol"] == "NIFTY 50"
+        assert nifty["instrument_type"] == "index"
+        assert nifty["source"] == "metadata_only"
+
+        assert tc.get("/api/fundamentals/UNKNOWN_SYMBOL_404").status_code == 404

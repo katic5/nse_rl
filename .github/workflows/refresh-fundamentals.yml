@@ -1,0 +1,272 @@
+name: Refresh Weekly NSE Fundamentals
+
+on:
+  schedule:
+    # Weekly Sunday off-peak slot: 02:37 UTC = 08:07 IST (avoids :00/:15/:30/:45 cron spikes).
+    - cron: '37 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force fundamentals refresh even if symbols were updated within stale_days.'
+        required: false
+        type: boolean
+        default: false
+      symbols:
+        description: 'Optional comma-separated NSE symbols to refresh (for example: RELIANCE,INFY,M&M). Leave empty for full universe.'
+        required: false
+        type: string
+        default: ''
+      deploy_pages:
+        description: 'Trigger GitHub Pages deploy after committing updated fundamentals.'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: fundamentals-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      db_changed: ${{ steps.sync.outputs.db_changed }}
+      commit_sha: ${{ steps.sync.outputs.commit_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Configure Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install Python dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Refresh NSE fundamentals and persist SQLite updates
+        id: sync
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_FORCE: ${{ inputs.force }}
+          INPUT_SYMBOLS: ${{ inputs.symbols }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          SUMMARY_FILE="/tmp/fundamentals_summary.json"
+          rm -f "$SUMMARY_FILE"
+
+          ARGS=(
+            --refresh
+            --summary-json "$SUMMARY_FILE"
+          )
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$INPUT_FORCE" == "true" ]]; then
+              ARGS+=(--force)
+            fi
+
+            NORMALIZED_SYMBOLS="$(python - "$INPUT_SYMBOLS" <<'PY'
+          import re
+          import sys
+
+          raw = (sys.argv[1] or "").strip()
+          if not raw:
+              print("")
+              raise SystemExit(0)
+
+          tokens = [re.sub(r"\s+", " ", part.strip()) for part in raw.split(",")]
+          tokens = [tok for tok in tokens if tok]
+          if not tokens:
+              print("::error::Invalid symbols input: no valid symbols found.", file=sys.stderr)
+              raise SystemExit(1)
+
+          if len(tokens) > 600:
+              print(f"::error::Too many symbols ({len(tokens)}). Maximum allowed is 600.", file=sys.stderr)
+              raise SystemExit(1)
+
+          pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 &.-]{0,31}$")
+          cleaned = []
+          for tok in tokens:
+              if not pattern.fullmatch(tok):
+                  print(
+                      f"::error::Invalid symbol token '{tok}'. Allowed characters: A-Z, 0-9, space, &, ., -.",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+              cleaned.append(tok.upper())
+
+          print(",".join(cleaned))
+          PY
+          )"
+
+            if [[ -n "$NORMALIZED_SYMBOLS" ]]; then
+              ARGS+=(--symbols "$NORMALIZED_SYMBOLS")
+            fi
+          fi
+
+          python -m backend.data.fundamentals "${ARGS[@]}"
+
+          if [[ -f "$SUMMARY_FILE" ]]; then
+            echo "=== Fundamentals Summary ==="
+            cat "$SUMMARY_FILE"
+            echo ""
+          fi
+
+          DB_CHANGED="false"
+          if ! git diff --quiet -- backend/db/market_meta.sqlite; then
+            if [[ "$REF_TYPE" == "branch" && "$TARGET_BRANCH" == "main" ]]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add -- backend/db/market_meta.sqlite
+              if ! git diff --cached --quiet -- backend/db/market_meta.sqlite; then
+                git commit -m "chore(data): weekly NSE fundamentals refresh [skip ci]"
+                git pull --rebase origin main
+                git push origin HEAD:main
+                DB_CHANGED="true"
+              fi
+            else
+              echo "::warning::Skipping DB commit and push because ref '${TARGET_BRANCH}' (${REF_TYPE}) is not branch 'main'."
+            fi
+          else
+            echo "No changes in backend/db/market_meta.sqlite (fundamentals already fresh or unchanged)."
+          fi
+
+          COMMIT_SHA="$(git rev-parse HEAD)"
+
+          python - "$SUMMARY_FILE" "$DB_CHANGED" "$COMMIT_SHA" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import sys
+
+          summary_file, db_changed, commit_sha, github_output = sys.argv[1:5]
+          try:
+              with open(summary_file, encoding="utf-8") as fh:
+                  data = json.load(fh)
+          except Exception:
+              data = {}
+
+          def clean(val, default=""):
+              s = default if val is None else str(val)
+              return s.replace("\r", " ").replace("\n", " ").strip()
+
+          def first_present(keys, default="n/a"):
+              for key in keys:
+                  if key in data and data[key] is not None:
+                      val = data[key]
+                      if isinstance(val, (list, dict)):
+                          return str(len(val))
+                      return clean(val, default)
+              return default
+
+          outputs = {
+              "db_changed": clean(db_changed, "false"),
+              "commit_sha": clean(commit_sha, ""),
+              "sync_status": first_present(("status",), "completed" if data else "unknown"),
+              "updated_count": first_present(("updated_symbols", "updated", "saved"), "0"),
+              "yfinance_primary_count": first_present(("yfinance_primary_count",), "0"),
+              "bo_fallback_count": first_present(("yfinance_bo_fallback_count", "bo_fallback"), "0"),
+              "index_archive_count": first_present(("nse_index_archive_count",), "0"),
+              "skipped_count": first_present(("skipped_fresh_count", "skipped"), "0"),
+              "preserved_count": first_present(("preserved_existing_count",), "0"),
+              "failed_count": first_present(("failed_count", "failed"), "0"),
+              "aborted_early": clean(str(bool(data.get("aborted_early"))).lower(), "false"),
+              "elapsed_seconds": first_present(("elapsed_seconds",), "n/a"),
+              "last_sync": first_present(("fundamentals_last_sync", "updated_at"), ""),
+          }
+
+          with open(github_output, "a", encoding="utf-8") as fh:
+              for key, value in outputs.items():
+                  fh.write(f"{key}={value}\n")
+          PY
+
+      - name: Write job summary
+        if: always()
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          JOB_STATUS: ${{ job.status }}
+          INPUT_FORCE: ${{ inputs.force }}
+          INPUT_SYMBOLS: ${{ inputs.symbols }}
+          INPUT_DEPLOY_PAGES: ${{ inputs.deploy_pages }}
+          SYNC_STATUS: ${{ steps.sync.outputs.sync_status }}
+          UPDATED_COUNT: ${{ steps.sync.outputs.updated_count }}
+          YF_PRIMARY_COUNT: ${{ steps.sync.outputs.yfinance_primary_count }}
+          BO_FALLBACK_COUNT: ${{ steps.sync.outputs.bo_fallback_count }}
+          INDEX_ARCHIVE_COUNT: ${{ steps.sync.outputs.index_archive_count }}
+          SKIPPED_COUNT: ${{ steps.sync.outputs.skipped_count }}
+          PRESERVED_COUNT: ${{ steps.sync.outputs.preserved_count }}
+          FAILED_COUNT: ${{ steps.sync.outputs.failed_count }}
+          ABORTED_EARLY: ${{ steps.sync.outputs.aborted_early }}
+          ELAPSED_SECONDS: ${{ steps.sync.outputs.elapsed_seconds }}
+          LAST_SYNC: ${{ steps.sync.outputs.last_sync }}
+          DB_CHANGED: ${{ steps.sync.outputs.db_changed }}
+          COMMIT_SHA: ${{ steps.sync.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+
+          WILL_DEPLOY="false"
+          if [[ "${DB_CHANGED:-false}" == "true" ]]; then
+            if [[ "$EVENT_NAME" != "workflow_dispatch" || "$INPUT_DEPLOY_PAGES" == "true" ]]; then
+              WILL_DEPLOY="true"
+            fi
+          fi
+
+          SYMBOLS_DISPLAY="$(python3 - "$INPUT_SYMBOLS" <<'PY'
+          import sys
+          val = " ".join((sys.argv[1] or "").split()).replace(chr(96), "'").replace("|", "/")
+          if not val:
+              print("all")
+          elif len(val) > 120:
+              print(val[:120] + "...")
+          else:
+              print(val)
+          PY
+          )"
+
+          {
+            echo "### Weekly NSE Fundamentals Refresh Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Trigger | \`${EVENT_NAME}\` |"
+            echo "| Schedule (UTC) | \`${EVENT_SCHEDULE:-n/a}\` |"
+            echo "| Job status | \`${JOB_STATUS}\` |"
+            echo "| Force refresh | \`${INPUT_FORCE:-false}\` |"
+            echo "| Target symbols | \`${SYMBOLS_DISPLAY}\` |"
+            echo "| Sync status | \`${SYNC_STATUS:-unknown}\` |"
+            echo "| Rows updated | \`${UPDATED_COUNT:-n/a}\` (yfinance: \`${YF_PRIMARY_COUNT:-0}\`, .BO fallback: \`${BO_FALLBACK_COUNT:-0}\`, NSE index CSV: \`${INDEX_ARCHIVE_COUNT:-0}\`) |"
+            echo "| Rows skipped (fresh) | \`${SKIPPED_COUNT:-n/a}\` |"
+            echo "| Rows preserved (prior) | \`${PRESERVED_COUNT:-n/a}\` |"
+            echo "| Failures | \`${FAILED_COUNT:-n/a}\` (aborted early: \`${ABORTED_EARLY:-false}\`) |"
+            echo "| Elapsed seconds | \`${ELAPSED_SECONDS:-n/a}\` |"
+            echo "| Last sync (UTC) | \`${LAST_SYNC:-n/a}\` |"
+            echo "| DB committed | \`${DB_CHANGED:-false}\` |"
+            echo "| Commit SHA | \`${COMMIT_SHA:-n/a}\` |"
+            echo "| Trigger Pages deploy | \`${WILL_DEPLOY}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "${ABORTED_EARLY:-false}" == "true" ]]; then
+            echo "::warning::Fundamentals sync aborted early after consecutive network failures."
+          fi
+
+  deploy:
+    needs: refresh
+    if: needs.refresh.outputs.db_changed == 'true' && (github.event_name != 'workflow_dispatch' || inputs.deploy_pages == true)
+    uses: ./.github/workflows/deploy-pages.yml
+    with:
+      ref: ${{ needs.refresh.outputs.commit_sha }}
+    secrets: inherit

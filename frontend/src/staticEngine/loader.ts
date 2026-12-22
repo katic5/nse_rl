@@ -2,6 +2,8 @@ import type {
   AssetType,
   CandleBar,
   ChartResponse,
+  FundamentalRecord,
+  FundamentalsBundleResponse,
   HealthResponse,
   SimilarResponse,
   Timeframe,
@@ -216,6 +218,9 @@ const SYMBOL_ALIASES: Record<string, string> = {
 let bootstrapPromise: Promise<StaticBootstrapPayload | null> | null = null;
 let metaPromise: Promise<StaticMetaJson> | null = null;
 let metaBySymbolCache: Map<string, StaticUniverseMeta> | null = null;
+let fundamentalsPromise: Promise<FundamentalsBundleResponse> | null = null;
+let fundamentalsBundleCache: FundamentalsBundleResponse | null = null;
+let fundamentalsBySymbolCache: Map<string, FundamentalRecord> | null = null;
 const tfPromises = new Map<Timeframe, Promise<LoadedTimeframeBundle>>();
 
 type PriorityRequestInit = RequestInit & { priority?: FetchPriority };
@@ -459,7 +464,10 @@ function expandTimeRuns(
 export function resolveSymbolName(raw: string): string {
   const trimmed = raw.trim().toUpperCase();
   if (SYMBOL_ALIASES[trimmed]) return SYMBOL_ALIASES[trimmed];
-  if (trimmed.endsWith('.NS')) return trimmed.slice(0, -3);
+  if (trimmed.endsWith('.NS') || trimmed.endsWith('.BO')) {
+    const stripped = trimmed.slice(0, -3);
+    return SYMBOL_ALIASES[stripped] ?? stripped;
+  }
   return trimmed;
 }
 
@@ -499,6 +507,62 @@ export async function getMetaBySymbol(): Promise<Map<string, StaticUniverseMeta>
     await loadMeta();
   }
   return metaBySymbolCache ?? new Map();
+}
+
+export async function loadFundamentals(
+  options?: StaticFetchOptions,
+): Promise<FundamentalsBundleResponse> {
+  if (!fundamentalsPromise) {
+    const promise = fetchWithPriority(
+      `${staticDataBaseUrl()}/fundamentals.json`,
+      options?.priority ?? 'auto',
+    ).then(async (res) => {
+      if (!res.ok) {
+        throw new Error(`Failed to load static fundamentals (${res.status})`);
+      }
+      const data = (await res.json()) as FundamentalsBundleResponse;
+      if (!data || typeof data !== 'object' || !data.items || typeof data.items !== 'object') {
+        throw new Error('Invalid static fundamentals payload');
+      }
+      const map = new Map<string, FundamentalRecord>();
+      for (const [key, record] of Object.entries(data.items)) {
+        if (!record) continue;
+        map.set(key, record);
+        const canonical = resolveSymbolName(record.symbol || key);
+        if (!map.has(canonical)) {
+          map.set(canonical, record);
+        }
+      }
+      fundamentalsBundleCache = data;
+      fundamentalsBySymbolCache = map;
+      return data;
+    });
+    fundamentalsPromise = promise;
+    promise.catch(() => {
+      if (fundamentalsPromise === promise) {
+        fundamentalsPromise = null;
+      }
+    });
+  }
+  return fundamentalsPromise;
+}
+
+export function prefetchFundamentals(): Promise<FundamentalsBundleResponse | null> {
+  return loadFundamentals({ priority: 'low' }).catch(() => null);
+}
+
+export async function getFundamentalsBundle(): Promise<FundamentalsBundleResponse> {
+  if (fundamentalsBundleCache) {
+    return fundamentalsBundleCache;
+  }
+  return loadFundamentals();
+}
+
+export async function getFundamentalsBySymbol(): Promise<Map<string, FundamentalRecord>> {
+  if (!fundamentalsBySymbolCache) {
+    await loadFundamentals();
+  }
+  return fundamentalsBySymbolCache ?? new Map();
 }
 
 async function fetchRawOhlcvBin(

@@ -70,6 +70,7 @@ import {
   parseRouteHash,
   type ActiveTab,
   type AppRouteState,
+  type FeedViewMode,
 } from './lib/historyRoute';
 import { shareChartSetup } from './lib/shareChart';
 
@@ -101,6 +102,7 @@ const DEFAULT_ROUTE: AppRouteState = {
   symbol: DEFAULT_SYMBOL,
   timeframe: DEFAULT_TIMEFRAME,
   feedTimeframe: DEFAULT_TIMEFRAME,
+  feedView: 'technical',
 };
 
 function getInitialRoute(): AppRouteState {
@@ -166,6 +168,7 @@ export function App() {
 
   // Feed state (full-universe paginated stocks-only ranking; defaults to pure candlesticks with 0 indicators)
   const [forYouTimeframe, setForYouTimeframe] = useState<Timeframe>(initialRoute.feedTimeframe);
+  const [feedView, setFeedView] = useState<FeedViewMode>(initialRoute.feedView);
   const [feedIndicators, setFeedIndicators] = useState<IndicatorConfig[]>([]);
   const [forYouData, setForYouData] = useState<ForYouResponse | null>(null);
   const [forYouLoading, setForYouLoading] = useState(false);
@@ -289,6 +292,7 @@ export function App() {
       if (next.symbol !== prev.symbol) setSymbol(next.symbol);
       if (next.timeframe !== prev.timeframe) setTimeframe(next.timeframe);
       if (next.feedTimeframe !== prev.feedTimeframe) setForYouTimeframe(next.feedTimeframe);
+      if (next.feedView !== prev.feedView) setFeedView(next.feedView);
 
       if (historyMode !== 'none') {
         const nextHash = buildRouteHash(next);
@@ -339,8 +343,27 @@ export function App() {
       navigate(restored, 'none');
     };
 
+    const onHashChange = () => {
+      const parsed = parseRouteHash(window.location.hash, routeRef.current);
+      const cur = routeRef.current;
+      if (
+        parsed.tab === cur.tab &&
+        parsed.symbol === cur.symbol &&
+        parsed.timeframe === cur.timeframe &&
+        parsed.feedTimeframe === cur.feedTimeframe &&
+        parsed.feedView === cur.feedView
+      ) {
+        return;
+      }
+      navigate(parsed, 'none');
+    };
+
     window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+    window.addEventListener('hashchange', onHashChange);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('hashchange', onHashChange);
+    };
   }, [navigate]);
 
   // Update document title for accessibility (SPA title management)
@@ -348,11 +371,12 @@ export function App() {
     if (activeTab === 'chart') {
       document.title = `${symbol} (${timeframe}) | NiftyPulse`;
     } else if (activeTab === 'for-you') {
-      document.title = 'Feed | NiftyPulse';
+      document.title =
+        feedView === 'fundamental' ? 'Feed · Fundamental | NiftyPulse' : 'Feed | NiftyPulse';
     } else {
       document.title = 'Watchlist | NiftyPulse';
     }
-  }, [activeTab, symbol, timeframe]);
+  }, [activeTab, symbol, timeframe, feedView]);
 
   // Global keyboard shortcut: "/" opens Symbol Search
   useEffect(() => {
@@ -1127,6 +1151,16 @@ export function App() {
     [navigate],
   );
 
+  const handleFeedViewChange = useCallback(
+    (nextView: FeedViewMode) => {
+      if (nextView === routeRef.current.feedView && routeRef.current.tab === 'for-you') {
+        return;
+      }
+      navigate({ tab: 'for-you', feedView: nextView }, 'push');
+    },
+    [navigate],
+  );
+
   const handleSyncBhavcopy = useCallback(async () => {
     setSyncingBhavcopy(true);
     try {
@@ -1806,9 +1840,11 @@ export function App() {
                 dirty={forYouDirty}
                 error={forYouError}
                 timeframe={forYouTimeframe}
+                feedView={feedView}
                 activeIndicators={feedIndicators}
                 theme={resolvedTheme}
                 onChangeTimeframe={handleFeedTimeframeChange}
+                onFeedViewChange={handleFeedViewChange}
                 onToggleIndicatorPreset={handleToggleFeedIndicatorPreset}
                 onAddCustomIndicator={handleAddCustomFeedIndicator}
                 onRefresh={() => setForYouRefreshNonce((n) => n + 1)}

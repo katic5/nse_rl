@@ -7,6 +7,8 @@ export type RecommendationType = 'exploit' | 'explore' | 'cold_start';
 export type ForYouMode = 'all' | 'exploit' | 'explore';
 export type LearningStage = 'cold_start' | 'warming_up' | 'personalized' | 'multi_modal';
 export type FactorStatus = 'liked' | 'disliked' | 'exploring' | 'neutral';
+export type InstrumentType = 'equity' | 'reit' | 'etf' | 'index';
+export type FundamentalSource = 'yfinance' | 'yfinance_bo' | 'nse_index_archive' | 'metadata_only';
 
 export interface IndicatorConfig {
   id?: string;
@@ -73,6 +75,7 @@ export interface HealthResponse {
   latest_date: string | null;
   timeframes_available: Timeframe[];
   bhavcopy_last_sync: string | null;
+  fundamentals_last_sync?: string | null;
   cache_ready: boolean;
 }
 
@@ -337,4 +340,34 @@ export interface RefreshBhavcopyResponse {
   latest_date: string | null;
   message: string;
   synced_at: string;
+}
+
+export interface FundamentalRecord {
+  symbol: string;
+  name: string;
+  instrument_type: InstrumentType;
+  sector: string;
+  industry: string | null;
+  summary: string | null;
+  headquarters: string | null;
+  website: string | null;
+  market_cap_cr: number | null;
+  pe_ratio: number | null;
+  pb_ratio: number | null;
+  roe_pct: number | null;
+  debt_to_equity: number | null;
+  dividend_yield_pct: number | null;
+  eps_ttm: number | null;
+  profit_margin_pct: number | null;
+  source: FundamentalSource;
+  updated_at: string | null;
+  price_adjusted_date: string | null;
+}
+
+export interface FundamentalsBundleResponse {
+  version: number;
+  generated_at: string;
+  fundamentals_last_sync: string | null;
+  count: number;
+  items: Record<string, FundamentalRecord>;
 }
