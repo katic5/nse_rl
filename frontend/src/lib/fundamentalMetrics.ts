@@ -27,10 +27,10 @@ export function safeWebsiteUrl(raw: string | null | undefined): string | null {
   }
 }
 
-export function buildSubindustryText(
+export function buildSubindustryTags(
   fallbackSector: string,
   record: FundamentalRecord | null | undefined,
-): string {
+): string[] {
   const displaySector = (record?.sector || fallbackSector || '').trim();
   const displayIndustry = (record?.industry ?? '').trim();
   const parts: string[] = [];
@@ -48,7 +48,14 @@ export function buildSubindustryText(
     parts.push('REIT');
   }
 
-  return parts.join(' · ');
+  return parts;
+}
+
+export function buildSubindustryText(
+  fallbackSector: string,
+  record: FundamentalRecord | null | undefined,
+): string {
+  return buildSubindustryTags(fallbackSector, record).join(' · ');
 }
 
 export function buildEquityMetrics(record: FundamentalRecord): MetricCell[] {

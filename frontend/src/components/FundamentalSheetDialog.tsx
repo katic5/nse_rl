@@ -11,7 +11,7 @@ import {
 import {
   buildEquityMetrics,
   buildIndexMetrics,
-  buildSubindustryText,
+  buildSubindustryTags,
   hasAnyEquityMetric,
   hasAnyIndexMetric,
   safeWebsiteUrl,
@@ -113,7 +113,7 @@ export function FundamentalSheetDialog({
     };
   }, []);
 
-  const subindustryText = buildSubindustryText(sector, record);
+  const subindustryTags = buildSubindustryTags(sector, record);
   const summary = record?.summary?.trim() || null;
   const websiteUrl = safeWebsiteUrl(record?.website);
   const headquarters = record?.headquarters?.trim() || null;
@@ -171,22 +171,24 @@ export function FundamentalSheetDialog({
   }
 
   const renderMetricGrid = (cells: MetricCell[], isIndexGrid = false) => (
-    <dl className={`fund-metrics-grid${isIndexGrid ? ' is-index' : ''}`}>
-      {cells.map((cell) => {
-        const isMissing = cell.formatted === '—' || cell.formatted === '--';
-        return (
-          <div key={cell.key} className="fund-metric-cell">
-            <dt className="fund-metric-label">{cell.label}</dt>
-            <dd
-              className={`fund-metric-val num${isMissing ? ' is-missing' : ''}`}
-              aria-label={isMissing ? 'Not available' : undefined}
-            >
-              {isMissing ? '—' : cell.formatted}
-            </dd>
-          </div>
-        );
-      })}
-    </dl>
+    <div className="fund-metrics-frame">
+      <dl className={`fund-metrics-grid${isIndexGrid ? ' is-index' : ''}`}>
+        {cells.map((cell) => {
+          const isMissing = cell.formatted === '—' || cell.formatted === '--';
+          return (
+            <div key={cell.key} className="fund-metric-cell">
+              <dt className="fund-metric-label">{cell.label}</dt>
+              <dd
+                className={`fund-metric-val num${isMissing ? ' is-missing' : ''}`}
+                aria-label={isMissing ? 'Not available' : undefined}
+              >
+                {isMissing ? '—' : cell.formatted}
+              </dd>
+            </div>
+          );
+        })}
+      </dl>
+    </div>
   );
 
   const renderCompanyMetaAndRange = () => (
@@ -317,28 +319,39 @@ export function FundamentalSheetDialog({
     return (
       <>
         {summary && (
-          <div className="fund-sheet-section">
-            <h2 className="fund-sheet-section-title">Company overview</h2>
-            <p className="fund-overview">{summary}</p>
-          </div>
+          <section className="fund-about-box" aria-label="About Company">
+            <h2 className="fund-compartment-eyebrow">About Company</h2>
+            <p className="fund-about-text">{summary}</p>
+          </section>
         )}
 
         {renderCompanyMetaAndRange()}
 
-        <div className="fund-sheet-section">
-          <h2 className="fund-sheet-section-title">Key fundamentals</h2>
+        <section className="fund-section-compartment is-snapshot">
+          <div className="fund-section-head">
+            <h2 className="fund-section-heading">Financial Snapshot</h2>
+          </div>
           {renderMetricGrid(buildEquityMetrics(record))}
-        </div>
+        </section>
 
-        <div className="fund-sheet-section">
-          <h2 className="fund-sheet-section-title">Financial statements</h2>
+        <section className="fund-section-compartment is-statements">
+          <div className="fund-section-head">
+            <h2 className="fund-section-heading">Financial Statements</h2>
+            {resolvedStatements && (
+              <span className="fund-section-sub">
+                {resolvedStatements.basis === 'standalone' ? 'Standalone' : 'Consolidated'} ·{' '}
+                {resolvedStatements.unit || '₹ Cr'}
+              </span>
+            )}
+          </div>
           <FinancialStatementsSection
             symbol={symbol}
             statements={resolvedStatements}
             loading={statementsLoading}
             variant="dialog"
+            headingLevel="h3"
           />
-        </div>
+        </section>
       </>
     );
   };
@@ -383,8 +396,14 @@ export function FundamentalSheetDialog({
               )}
             </div>
           )}
-          {subindustryText && (
-            <div className="fund-subindustry">{subindustryText}</div>
+          {subindustryTags.length > 0 && (
+            <div className="fund-tags-row is-sheet-header" aria-label="Sector and industry classification">
+              {subindustryTags.map((tag) => (
+                <span key={tag} className="fund-tag-chip">
+                  {tag}
+                </span>
+              ))}
+            </div>
           )}
         </div>
 

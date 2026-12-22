@@ -19,6 +19,7 @@ export interface FinancialStatementsSectionProps {
   statements: FinancialStatementsRecord | null | undefined;
   loading?: boolean;
   variant?: 'card' | 'dialog';
+  headingLevel?: 'h3' | 'h4';
 }
 
 interface StatementSectionSpec {
@@ -32,6 +33,7 @@ interface StatementTableBlockProps {
   sectionKey: StatementSectionSpec['key'];
   title: string;
   headingId: string;
+  headingLevel: 'h3' | 'h4';
   basisLabel: string;
   unitLabel: string;
   years: string[];
@@ -57,8 +59,9 @@ function hasAnyFiniteValue(row: FinancialStatementRow, colCount: number): boolea
   return false;
 }
 
-function renderSkeletonTables(variant: 'card' | 'dialog') {
+function renderSkeletonTables(variant: 'card' | 'dialog', headingLevel: 'h3' | 'h4') {
   const sections = ['Profit & Loss', 'Balance Sheet', 'Cash Flows'] as const;
+  const HeadingTag = headingLevel;
   return (
     <div
       className={`fin-statements is-${variant}`}
@@ -68,7 +71,7 @@ function renderSkeletonTables(variant: 'card' | 'dialog') {
       {sections.map((title) => (
         <section key={title} className="fin-stmt-block">
           <div className="fin-stmt-header">
-            <h3 className="fin-stmt-title">{title}</h3>
+            <HeadingTag className="fin-stmt-title">{title}</HeadingTag>
             <span className="skeleton-bar" style={{ inlineSize: '96px', blockSize: '10px' }} />
           </div>
           <div className="fin-stmt-skeleton" aria-hidden="true">
@@ -87,6 +90,7 @@ const StatementTableBlock = memo(function StatementTableBlock({
   sectionKey,
   title,
   headingId,
+  headingLevel,
   basisLabel,
   unitLabel,
   years,
@@ -100,6 +104,7 @@ const StatementTableBlock = memo(function StatementTableBlock({
   const yearsKey = years.join('|');
   const resetKey = `${symbol}::${yearsKey}`;
   const hasData = years.length > 0 && rows.length > 0;
+  const HeadingTag = headingLevel;
 
   const syncScrollState = useCallback((el: HTMLDivElement) => {
     const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
@@ -177,42 +182,15 @@ const StatementTableBlock = memo(function StatementTableBlock({
     syncScrollState(el);
   }, [syncScrollState]);
 
-  const handleScrollEarlier = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    userScrolledRef.current = true;
-    programmaticScrollLeftRef.current = null;
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const step = Math.max(140, Math.round(el.clientWidth * 0.55));
-    el.scrollTo({
-      left: Math.max(0, el.scrollLeft - step),
-      behavior: prefersReducedMotion ? 'auto' : 'smooth',
-    });
-  }, []);
-
   return (
     <section className="fin-stmt-block" aria-labelledby={headingId}>
       <div className="fin-stmt-header">
-        <h3 id={headingId} className="fin-stmt-title">
+        <HeadingTag id={headingId} className="fin-stmt-title">
           {title}
-        </h3>
-        <div className="fin-stmt-header-meta">
-          {canScrollLeft && (
-            <button
-              type="button"
-              className="fin-scroll-cue"
-              aria-label={`Scroll ${title} left to earlier years`}
-              onClick={handleScrollEarlier}
-            >
-              ← Earlier
-            </button>
-          )}
-          <span className="fin-stmt-badge">
-            {basisLabel} · {unitLabel}
-          </span>
-        </div>
+        </HeadingTag>
+        <span className="fin-stmt-badge">
+          {basisLabel} · {unitLabel}
+        </span>
       </div>
 
       {!hasData ? (
@@ -298,11 +276,12 @@ export const FinancialStatementsSection = memo(function FinancialStatementsSecti
   statements,
   loading = false,
   variant = 'card',
+  headingLevel = 'h4',
 }: FinancialStatementsSectionProps) {
   const baseId = useId();
 
   if (loading && !statements) {
-    return renderSkeletonTables(variant);
+    return renderSkeletonTables(variant, headingLevel);
   }
 
   const sections: StatementSectionSpec[] = [
@@ -321,7 +300,7 @@ export const FinancialStatementsSection = memo(function FinancialStatementsSecti
   if (!hasAnyTable) {
     return (
       <div className={`fin-statements is-${variant}`}>
-        <p className="fin-stmt-empty">
+        <p className="fin-stmt-empty is-standalone">
           5-year consolidated financial statements unavailable for this stock.
         </p>
       </div>
@@ -346,6 +325,7 @@ export const FinancialStatementsSection = memo(function FinancialStatementsSecti
             sectionKey={section.key}
             title={section.title}
             headingId={`${baseId}-${section.key}`}
+            headingLevel={headingLevel}
             basisLabel={basisLabel}
             unitLabel={unitLabel}
             years={years}

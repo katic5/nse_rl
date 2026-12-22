@@ -4,7 +4,7 @@ import { formatAsOfDate } from '../lib/format';
 import {
   buildEquityMetrics,
   buildIndexMetrics,
-  buildSubindustryText,
+  buildSubindustryTags,
   hasAnyEquityMetric,
   hasAnyIndexMetric,
   type MetricCell,
@@ -73,7 +73,7 @@ export const FundamentalCardBody = memo(function FundamentalCardBody({
     );
   }
 
-  const subindustryText = buildSubindustryText(sector, record);
+  const subindustryTags = buildSubindustryTags(sector, record);
   const resolvedStatements = statements ?? record?.statements ?? null;
 
   const rawAsOf = record
@@ -82,23 +82,38 @@ export const FundamentalCardBody = memo(function FundamentalCardBody({
   const asOfText =
     rawAsOf && rawAsOf !== '--' && rawAsOf !== '—' ? rawAsOf : null;
 
+  const renderTagsRow = () => {
+    if (subindustryTags.length === 0) return null;
+    return (
+      <div className="fund-tags-row" aria-label="Sector and industry classification">
+        {subindustryTags.map((tag) => (
+          <span key={tag} className="fund-tag-chip">
+            {tag}
+          </span>
+        ))}
+      </div>
+    );
+  };
+
   const renderMetricGrid = (cells: MetricCell[], isIndexGrid = false) => (
-    <dl className={`fund-metrics-grid${isIndexGrid ? ' is-index' : ''}`}>
-      {cells.map((cell) => {
-        const isMissing = cell.formatted === '—' || cell.formatted === '--';
-        return (
-          <div key={cell.key} className="fund-metric-cell">
-            <dt className="fund-metric-label">{cell.label}</dt>
-            <dd
-              className={`fund-metric-val num${isMissing ? ' is-missing' : ''}`}
-              aria-label={isMissing ? 'Not available' : undefined}
-            >
-              {isMissing ? '—' : cell.formatted}
-            </dd>
-          </div>
-        );
-      })}
-    </dl>
+    <div className="fund-metrics-frame">
+      <dl className={`fund-metrics-grid${isIndexGrid ? ' is-index' : ''}`}>
+        {cells.map((cell) => {
+          const isMissing = cell.formatted === '—' || cell.formatted === '--';
+          return (
+            <div key={cell.key} className="fund-metric-cell">
+              <dt className="fund-metric-label">{cell.label}</dt>
+              <dd
+                className={`fund-metric-val num${isMissing ? ' is-missing' : ''}`}
+                aria-label={isMissing ? 'Not available' : undefined}
+              >
+                {isMissing ? '—' : cell.formatted}
+              </dd>
+            </div>
+          );
+        })}
+      </dl>
+    </div>
   );
 
   const renderMetaRow = (items: Array<{ key: string; node: ReactNode }>) => {
@@ -127,9 +142,7 @@ export const FundamentalCardBody = memo(function FundamentalCardBody({
   if (record?.instrument_type === 'etf') {
     return (
       <div className={rootClassName}>
-        {subindustryText && (
-          <div className="fund-subindustry">{subindustryText}</div>
-        )}
+        {renderTagsRow()}
         <div className="fund-empty">
           <p className="fund-empty-title">
             {name || symbol} · {record.sector || sector || 'ETF'}
@@ -146,10 +159,13 @@ export const FundamentalCardBody = memo(function FundamentalCardBody({
     if (record.source === 'nse_index_archive' && hasAnyIndexMetric(record)) {
       return (
         <div className={rootClassName}>
-          {subindustryText && (
-            <div className="fund-subindustry">{subindustryText}</div>
-          )}
-          {renderMetricGrid(buildIndexMetrics(record), true)}
+          {renderTagsRow()}
+          <section className="fund-section-compartment is-snapshot">
+            <div className="fund-section-head">
+              <h3 className="fund-section-heading">Index Valuation</h3>
+            </div>
+            {renderMetricGrid(buildIndexMetrics(record), true)}
+          </section>
           {renderMetaRow(dateOnlyMeta)}
         </div>
       );
@@ -157,9 +173,7 @@ export const FundamentalCardBody = memo(function FundamentalCardBody({
 
     return (
       <div className={rootClassName}>
-        {subindustryText && (
-          <div className="fund-subindustry">{subindustryText}</div>
-        )}
+        {renderTagsRow()}
         <div className="fund-empty">
           <p className="fund-empty-title">{name || symbol}</p>
           <p>Benchmark index. Company fundamentals apply to individual NSE equities.</p>
@@ -181,9 +195,7 @@ export const FundamentalCardBody = memo(function FundamentalCardBody({
   ) {
     return (
       <div className={rootClassName}>
-        {subindustryText && (
-          <div className="fund-subindustry">{subindustryText}</div>
-        )}
+        {renderTagsRow()}
         <div className="fund-empty">
           <p>Fundamental snapshot unavailable for this stock.</p>
         </div>
@@ -211,19 +223,23 @@ export const FundamentalCardBody = memo(function FundamentalCardBody({
   }
 
   const canInlineExpand = summary !== null && summary.length > SUMMARY_CLAMP_THRESHOLD;
+  const statementsBasisSubtitle = resolvedStatements
+    ? `${resolvedStatements.basis === 'standalone' ? 'Standalone' : 'Consolidated'} · ${
+        resolvedStatements.unit || '₹ Cr'
+      }`
+    : null;
 
   return (
     <div className={rootClassName}>
-      {subindustryText && (
-        <div className="fund-subindustry">{subindustryText}</div>
-      )}
+      {renderTagsRow()}
 
       {(summary || onOpenDetail) && (
-        <div className="fund-overview-wrap">
+        <section className="fund-about-box" aria-label="About Company">
+          <h3 className="fund-compartment-eyebrow">About Company</h3>
           {summary && (
             <p
               className={
-                isInlineExpanded ? 'fund-overview' : 'fund-overview is-clamped'
+                isInlineExpanded ? 'fund-about-text' : 'fund-about-text is-clamped'
               }
             >
               {summary}
@@ -265,17 +281,31 @@ export const FundamentalCardBody = memo(function FundamentalCardBody({
               </button>
             )
           )}
-        </div>
+        </section>
       )}
 
-      {renderMetricGrid(buildEquityMetrics(record))}
+      <section className="fund-section-compartment is-snapshot">
+        <div className="fund-section-head">
+          <h3 className="fund-section-heading">Financial Snapshot</h3>
+        </div>
+        {renderMetricGrid(buildEquityMetrics(record))}
+      </section>
 
-      <FinancialStatementsSection
-        symbol={symbol}
-        statements={resolvedStatements}
-        loading={statementsLoading}
-        variant="card"
-      />
+      <section className="fund-section-compartment is-statements">
+        <div className="fund-section-head">
+          <h3 className="fund-section-heading">Financial Statements</h3>
+          {statementsBasisSubtitle && (
+            <span className="fund-section-sub">{statementsBasisSubtitle}</span>
+          )}
+        </div>
+        <FinancialStatementsSection
+          symbol={symbol}
+          statements={resolvedStatements}
+          loading={statementsLoading}
+          variant="card"
+          headingLevel="h4"
+        />
+      </section>
 
       {renderMetaRow(dateOnlyMeta)}
     </div>

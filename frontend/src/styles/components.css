@@ -2809,62 +2809,104 @@
     padding: 0 11px;
   }
 
-  /* Minimalist Fundamental Card Presenter */
+  /* Minimalist Fundamental Card Presenter & Compartments */
   .fund-body {
     container-type: inline-size;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 16px;
     min-inline-size: 0;
   }
 
   .fund-body.is-compact {
+    gap: 14px;
+  }
+
+  .fund-tags-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 6px;
+    min-inline-size: 0;
   }
 
-  .fund-body.is-compact .fund-overview {
-    line-height: 1.45;
+  .fund-tags-row.is-sheet-header {
+    margin-block-start: 4px;
   }
 
-  .fund-subindustry {
-    font-size: var(--text-sm);
+  .fund-tag-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background-color: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    font-size: 0.75rem;
+    font-weight: 500;
     color: var(--text-muted);
-    line-height: 1.35;
+    line-height: 1.3;
+    max-inline-size: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .fund-overview-wrap {
+  .fund-about-box {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 2px;
+    gap: 6px;
+    padding: 12px 14px;
+    background-color: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    border-inline-start: 3px solid var(--accent-primary);
+    border-radius: var(--radius-md);
     min-inline-size: 0;
   }
 
-  .fund-overview {
-    font-size: var(--text-sm);
-    color: var(--text-secondary);
-    line-height: 1.55;
-    max-inline-size: 65ch;
+  .fund-body.is-compact .fund-about-box {
+    padding: 10px 12px;
+    gap: 5px;
   }
 
-  .fund-overview.is-clamped {
+  .fund-compartment-eyebrow {
+    margin: 0;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--accent-primary);
+    line-height: 1.2;
+  }
+
+  .fund-about-text {
+    margin: 0;
+    font-size: var(--text-body);
+    color: var(--text-primary);
+    line-height: 1.55;
+    max-inline-size: 72ch;
+  }
+
+  .fund-body.is-compact .fund-about-text {
+    font-size: var(--text-sm);
+    line-height: 1.5;
+  }
+
+  .fund-about-text.is-clamped {
     display: -webkit-box;
-    -webkit-line-clamp: 2;
+    -webkit-line-clamp: 3;
     -webkit-box-orient: vertical;
-    line-clamp: 2;
+    line-clamp: 3;
     overflow: hidden;
   }
 
   .fund-read-more {
     display: inline-flex;
     align-items: center;
-    min-block-size: 28px;
+    min-block-size: 26px;
     padding: 0;
     font-size: var(--text-sm);
-    font-weight: 500;
+    font-weight: 600;
     color: var(--accent-primary);
     transition: color var(--dur-fast) var(--ease-out);
   }
@@ -2874,13 +2916,71 @@
     text-underline-offset: 3px;
   }
 
+  /* Clear Section Compartments: Financial Snapshot -> Divider -> Financial Statements */
+  .fund-section-compartment {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-inline-size: 0;
+  }
+
+  .fund-section-compartment.is-statements {
+    margin-block-start: 6px;
+    padding-block-start: 20px;
+    border-block-start: 1px solid var(--border-strong);
+    gap: 12px;
+  }
+
+  .fund-body.is-compact .fund-section-compartment.is-statements {
+    margin-block-start: 4px;
+    padding-block-start: 18px;
+  }
+
+  .fund-section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    min-inline-size: 0;
+  }
+
+  .fund-section-heading {
+    margin: 0;
+    font-size: 0.78125rem;
+    font-weight: 700;
+    letter-spacing: 0.055em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+    line-height: 1.25;
+  }
+
+  .fund-section-sub {
+    flex-shrink: 0;
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .fund-metrics-frame {
+    box-sizing: border-box;
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-lg);
+    background-color: var(--bg-surface);
+    padding: 4px 16px;
+    overflow: clip;
+  }
+
+  .fund-body.is-compact .fund-metrics-frame {
+    padding: 2px 12px;
+  }
+
   .fund-metrics-grid {
     box-sizing: border-box;
     margin: 0;
     padding: 0;
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    border-block: 1px solid var(--border-hairline);
   }
 
   .fund-metrics-grid.is-index {
@@ -2893,7 +2993,7 @@
     flex-direction: column;
     gap: 2px;
     min-inline-size: 0;
-    padding: 9px 8px 9px 0;
+    padding: 10px 10px 10px 0;
   }
 
   .fund-metrics-grid:not(.is-index) .fund-metric-cell:nth-child(n + 5) {
@@ -2933,7 +3033,7 @@
   }
 
   .fund-body.is-compact .fund-metrics-grid:not(.is-index) .fund-metric-cell {
-    padding: 5px 8px 5px 0;
+    padding: 8px 8px 8px 0;
   }
 
   .fund-body.is-compact .fund-metrics-grid:not(.is-index) .fund-metric-cell:nth-child(n + 3) {
@@ -2968,61 +3068,38 @@
     }
   }
 
-  /* Consolidated 5-Year Financial Statement Tables */
+  /* Consolidated 5-Year Financial Statement Tables (Individual Framed Compartments) */
   .fin-statements {
     display: flex;
     flex-direction: column;
     gap: 16px;
-    margin-block-start: 4px;
     min-inline-size: 0;
   }
 
   .fin-statements.is-dialog {
-    gap: 22px;
-    margin-block-start: 2px;
+    gap: 18px;
   }
 
   .fin-stmt-block {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 0;
     min-inline-size: 0;
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-lg);
+    background-color: var(--bg-surface);
+    overflow: clip;
   }
 
   .fin-stmt-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
+    padding: 10px 14px;
+    background-color: var(--bg-subtle);
+    border-block-end: 1px solid var(--border-hairline);
     min-inline-size: 0;
-  }
-
-  .fin-stmt-header-meta {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-
-  .fin-scroll-cue {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 7px;
-    border-radius: 999px;
-    font-size: 0.75rem;
-    font-weight: 500;
-    line-height: 1.35;
-    color: var(--accent-primary);
-    background-color: var(--accent-primary-bg);
-    border: 1px solid var(--accent-primary-border);
-    white-space: nowrap;
-    transition: background-color var(--dur-fast) var(--ease-out),
-      border-color var(--dur-fast) var(--ease-out);
-  }
-
-  .fin-scroll-cue:hover {
-    background-color: var(--bg-hover);
-    border-color: var(--accent-primary);
   }
 
   .fin-stmt-title {
@@ -3039,7 +3116,7 @@
     font-size: 0.75rem;
     font-weight: 500;
     color: var(--text-muted);
-    background-color: var(--bg-subtle);
+    background-color: var(--bg-surface);
     border: 1px solid var(--border-hairline);
     border-radius: 999px;
     padding: 2px 9px;
@@ -3049,18 +3126,22 @@
 
   .fin-stmt-empty {
     margin: 0;
-    padding: 8px 0;
+    padding: 12px 14px;
     font-size: var(--text-sm);
     color: var(--text-muted);
-    border-block: 1px solid var(--border-hairline);
+  }
+
+  .fin-stmt-empty.is-standalone {
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-lg);
+    background-color: var(--bg-surface);
   }
 
   .fin-stmt-skeleton {
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    padding: 8px 0;
-    border-block: 1px solid var(--border-hairline);
+    gap: 8px;
+    padding: 12px 14px;
   }
 
   .fin-table-scroll {
@@ -3069,8 +3150,6 @@
     overflow-y: visible;
     overscroll-behavior-x: contain;
     touch-action: pan-x pan-y;
-    border: 1px solid var(--border-hairline);
-    border-radius: var(--radius-md);
     background-color: var(--bg-surface);
     scrollbar-width: thin;
     scrollbar-color: var(--scrollbar-thumb) transparent;
@@ -3095,8 +3174,8 @@
     font-size: 0.78125rem;
     font-weight: 600;
     color: var(--text-muted);
-    background-color: var(--bg-subtle);
-    border-block-end: 1px solid var(--border-hairline);
+    background-color: var(--bg-surface);
+    border-block-end: 1px solid var(--border-strong);
     white-space: nowrap;
   }
 
@@ -4901,8 +4980,7 @@
     .fund-rail-item,
     .fund-detail-header,
     .feed-mobile-fund-header,
-    .fund-switch-technical-btn,
-    .fin-scroll-cue {
+    .fund-switch-technical-btn {
       transition: none;
     }
 
@@ -4980,8 +5058,7 @@
     .feed-mobile-fund-open-btn:focus-visible,
     .fund-sheet-close:focus-visible,
     .fund-rail-item:focus-visible,
-    .fund-switch-technical-btn:focus-visible,
-    .fin-scroll-cue:focus-visible {
+    .fund-switch-technical-btn:focus-visible {
       outline: 2px solid Highlight;
     }
 
@@ -4989,8 +5066,12 @@
       border-block-end-color: Highlight;
     }
 
+    .fund-metrics-frame,
     .fund-metrics-grid,
     .fund-metric-cell,
+    .fund-tag-chip,
+    .fund-about-box,
+    .fund-section-compartment.is-statements,
     .fund-empty,
     .feed-mobile-fund-header,
     .feed-mobile-fund-footer,
@@ -5000,14 +5081,19 @@
     .fund-detail-header,
     .fund-stock-pager,
     .stock-logo-chip,
+    .fin-stmt-block,
+    .fin-stmt-header,
     .fin-stmt-badge,
-    .fin-scroll-cue,
     .fin-stmt-empty,
     .fin-table-scroll,
     .fin-table thead th,
     .fin-table tbody th,
     .fin-table tbody td {
       border-color: CanvasText;
+    }
+
+    .fund-about-box {
+      border-inline-start-color: Highlight;
     }
 
     .fund-rail-item.is-active {
