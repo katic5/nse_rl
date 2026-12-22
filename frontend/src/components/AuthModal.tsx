@@ -15,6 +15,7 @@ import {
 } from '../firebase/auth';
 import { useAuth, type AuthPromptReason } from '../firebase/useAuth';
 import type { ResolvedTheme } from '../lib/theme';
+import '../styles/auth-modal.css';
 
 interface AuthModalProps {
   theme: ResolvedTheme;

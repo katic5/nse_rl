@@ -13,6 +13,7 @@ export interface FundamentalStockRailProps {
   watchlistedSymbols: ReadonlySet<string>;
   onSelectIndex: (idx: number) => void;
   onLoadMore: () => void;
+  onPrefetchSymbol?: (symbol: string) => void;
 }
 
 export const FundamentalStockRail = memo(function FundamentalStockRail({
@@ -24,6 +25,7 @@ export const FundamentalStockRail = memo(function FundamentalStockRail({
   watchlistedSymbols,
   onSelectIndex,
   onLoadMore,
+  onPrefetchSymbol,
 }: FundamentalStockRailProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -92,13 +94,15 @@ export const FundamentalStockRail = memo(function FundamentalStockRail({
                     type="button"
                     className={`fund-rail-item${isSelected ? ' is-active' : ''}`}
                     aria-current={isSelected ? 'true' : undefined}
+                    onPointerEnter={() => onPrefetchSymbol?.(item.symbol)}
+                    onFocus={() => onPrefetchSymbol?.(item.symbol)}
                     onClick={() => onSelectIndex(idx)}
                   >
                     <span className="fund-rail-item-top">
                       <span className="fund-rail-symbol-row">
                         <span className="fund-rail-symbol">{item.symbol}</span>
                         {item.asset_type === 'stock' && (
-                          <StockLogo symbol={item.symbol} size="sm" eager={idx < 12} />
+                          <StockLogo symbol={item.symbol} size="sm" eager={idx < 6} />
                         )}
                       </span>
                       <span className="fund-rail-price mono">{formatPrice(item.last_close)}</span>

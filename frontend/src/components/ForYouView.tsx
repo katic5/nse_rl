@@ -1,12 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Bookmark,
-  ChevronLeft,
-  ChevronRight,
   ChevronsUp,
   Compass,
-  Maximize2,
   RefreshCw,
   Send,
   ThumbsDown,
@@ -30,21 +27,33 @@ import {
   formatPrice,
   formatScore,
 } from '../lib/format';
-import { useFundamentals } from '../lib/useFundamentals';
+import {
+  prefetchFinancialsSymbol,
+  prefetchFundamentalTabData,
+  useFundamentals,
+} from '../lib/useFundamentals';
 import { prefetchStockLogos } from '../lib/useStockLogos';
 import { ChartCanvasActions } from './ChartCanvasActions';
-import { FeedTradingViewChart, DesktopFeedChartSlot } from './FeedTradingViewChart';
 import { FeedViewTabs } from './FeedViewTabs';
-import { FundamentalCardBody } from './FundamentalCardBody';
-import { FundamentalSheetDialog } from './FundamentalSheetDialog';
-import { FundamentalStockRail } from './FundamentalStockRail';
 import { IndicatorsPopover } from './IndicatorsPopover';
 import { StockLogo } from './StockLogo';
+import '../styles/feed.css';
+
+const FeedTradingViewChart = lazy(() =>
+  import('./FeedTradingViewChart').then((m) => ({ default: m.FeedTradingViewChart })),
+);
+const DesktopFeedChartSlot = lazy(() =>
+  import('./FeedTradingViewChart').then((m) => ({ default: m.DesktopFeedChartSlot })),
+);
+const FundamentalFeedWorkspace = lazy(() =>
+  import('./FundamentalFeedWorkspace').then((m) => ({ default: m.FundamentalFeedWorkspace })),
+);
 
 interface ForYouViewProps {
   isActive: boolean;
   data: ForYouResponse | null;
   universeBySymbol?: ReadonlyMap<string, UniverseItem>;
+  onEnsureUniverse?: () => void;
   loading: boolean;
   loadingMore: boolean;
   hasMore: boolean;
@@ -104,14 +113,32 @@ function useIsMobileFeed(): boolean {
   return isMobile;
 }
 
-function stopMobileGesture(e: SyntheticEvent): void {
-  e.stopPropagation();
+function isCellularOrSaveData(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const conn = (
+    navigator as Navigator & {
+      connection?: {
+        saveData?: boolean;
+        effectiveType?: string;
+        downlink?: number;
+        rtt?: number;
+      };
+    }
+  ).connection;
+  if (!conn) return false;
+  if (conn.saveData) return true;
+  const eff = (conn.effectiveType ?? '').toLowerCase();
+  if (eff === 'slow-2g' || eff === '2g' || eff === '3g') return true;
+  if (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 3) return true;
+  if (typeof conn.rtt === 'number' && conn.rtt >= 120) return true;
+  return false;
 }
 
 export function ForYouView({
   isActive,
   data,
   universeBySymbol,
+  onEnsureUniverse,
   loading,
   loadingMore,
   hasMore,
@@ -148,6 +175,26 @@ export function ForYouView({
   const [detailItem, setDetailItem] = useState<ForYouItem | null>(null);
   const effectiveDetailItem = isActive && isFundamentalView ? detailItem : null;
 
+  const loadedItems = useMemo(() => data?.items ?? [], [data]);
+  const effectiveTotal = Math.max(totalEligible, loadedItems.length);
+
+  const safeSlideIdx =
+    loadedItems.length > 0 ? Math.min(activeSlideIndex, loadedItems.length - 1) : 0;
+  const activeFundamentalItem = loadedItems[safeSlideIdx] ?? null;
+
+  const activeFundamentalSymbol = isFundamentalView
+    ? (activeFundamentalItem?.symbol ?? null)
+    : null;
+  const neighborPrefetchSymbols = useMemo(() => {
+    if (!isFundamentalView || loadedItems.length === 0) return [];
+    const nextSym = loadedItems[safeSlideIdx + 1]?.symbol;
+    const prevSym = loadedItems[safeSlideIdx - 1]?.symbol;
+    const list: string[] = [];
+    if (nextSym) list.push(nextSym);
+    if (prevSym) list.push(prevSym);
+    return list;
+  }, [isFundamentalView, loadedItems, safeSlideIdx]);
+
   const {
     bySymbol: fundamentalsBySymbol,
     financialsBySymbol,
@@ -156,13 +203,59 @@ export function ForYouView({
     error: fundamentalsError,
     lastSync: fundamentalsLastSync,
     retry: retryFundamentals,
-  } = useFundamentals(isActive && isFundamentalView);
+  } = useFundamentals(
+    isActive && isFundamentalView,
+    activeFundamentalSymbol,
+    neighborPrefetchSymbols,
+  );
 
   useEffect(() => {
     if (isActive) {
       prefetchStockLogos();
     }
   }, [isActive]);
+
+  const idleFundamentalPrefetchedRef = useRef(false);
+  useEffect(() => {
+    if (
+      !isActive ||
+      isFundamentalView ||
+      loading ||
+      loadedItems.length === 0 ||
+      idleFundamentalPrefetchedRef.current ||
+      isCellularOrSaveData()
+    ) {
+      return;
+    }
+
+    const topSymbol = loadedItems[safeSlideIdx]?.symbol ?? loadedItems[0]?.symbol ?? null;
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    let idleId: number | null = null;
+    let timerId: number | null = null;
+
+    const run = () => {
+      idleFundamentalPrefetchedRef.current = true;
+      prefetchFundamentalTabData(topSymbol);
+    };
+
+    if (typeof win.requestIdleCallback === 'function') {
+      idleId = win.requestIdleCallback(run, { timeout: 2500 });
+    } else {
+      timerId = window.setTimeout(run, 1200);
+    }
+
+    return () => {
+      if (idleId !== null && typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleId);
+      }
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [isActive, isFundamentalView, loading, loadedItems, safeSlideIdx]);
 
   const desktopGridRef = useRef<HTMLDivElement | null>(null);
   const desktopReportRef = useRef<HTMLElement | null>(null);
@@ -180,9 +273,6 @@ export function ForYouView({
   const suppressMobileScrollSyncRef = useRef<boolean>(false);
   const pendingAdvanceRef = useRef<boolean>(false);
 
-  const loadedItems = useMemo(() => data?.items ?? [], [data]);
-  const effectiveTotal = Math.max(totalEligible, loadedItems.length);
-
   const fundamentalsAsOf = useMemo(() => {
     if (!isFundamentalView) return null;
     for (const item of loadedItems) {
@@ -195,9 +285,49 @@ export function ForYouView({
     return formatAsOfDate(fundamentalsLastSync);
   }, [isFundamentalView, loadedItems, fundamentalsBySymbol, fundamentalsLastSync]);
 
-  const safeSlideIdx =
-    loadedItems.length > 0 ? Math.min(activeSlideIndex, loadedItems.length - 1) : 0;
-  const activeFundamentalItem = loadedItems[safeSlideIdx] ?? null;
+  const handlePrefetchFundamental = useCallback(() => {
+    if (isFundamentalView) return;
+    let targetSymbol: string | null = null;
+    if (isMobile) {
+      targetSymbol = (loadedItems[safeSlideIdx] ?? loadedItems[0])?.symbol ?? null;
+    } else if (loadedItems.length > 0) {
+      const grid = desktopGridRef.current;
+      if (window.scrollY >= 40 && grid) {
+        const cards = grid.querySelectorAll<HTMLElement>('.feed-card[data-symbol]');
+        let bestScore = Infinity;
+        for (const card of cards) {
+          const rect = card.getBoundingClientRect();
+          if (rect.bottom <= 84 || rect.top >= window.innerHeight) continue;
+          const dist = Math.abs(rect.top - 88);
+          if (dist < bestScore) {
+            bestScore = dist;
+            targetSymbol = card.dataset.symbol ?? null;
+          }
+        }
+      }
+      if (!targetSymbol) {
+        targetSymbol = loadedItems[0]?.symbol ?? null;
+      }
+    }
+    prefetchFundamentalTabData(targetSymbol);
+    void import('./FundamentalFeedWorkspace');
+  }, [isFundamentalView, isMobile, loadedItems, safeSlideIdx]);
+
+  const handleOpenDetail = useCallback(
+    (item: ForYouItem) => {
+      onEnsureUniverse?.();
+      setDetailItem(item);
+    },
+    [onEnsureUniverse],
+  );
+
+  const handleCloseDetail = useCallback(() => {
+    setDetailItem(null);
+  }, []);
+
+  const handleCancelSwipeHint = useCallback(() => {
+    cancelSwipeHintRef.current?.();
+  }, []);
 
   const safeSlideIdxRef = useRef(safeSlideIdx);
   useEffect(() => {
@@ -712,38 +842,6 @@ export function ForYouView({
     });
   };
 
-  const detailMeta = effectiveDetailItem
-    ? universeBySymbol?.get(effectiveDetailItem.symbol)
-    : undefined;
-
-  const detailDialog = (
-    <FundamentalSheetDialog
-      open={effectiveDetailItem !== null}
-      onClose={() => setDetailItem(null)}
-      symbol={effectiveDetailItem?.symbol ?? ''}
-      name={effectiveDetailItem?.name ?? ''}
-      sector={effectiveDetailItem?.sector ?? ''}
-      lastClose={effectiveDetailItem?.last_close ?? null}
-      changePct={effectiveDetailItem?.change_pct ?? null}
-      high52w={detailMeta?.high_52w ?? null}
-      low52w={detailMeta?.low_52w ?? null}
-      near52wHighPct={effectiveDetailItem?.near_52w_high_pct ?? null}
-      record={effectiveDetailItem ? fundamentalsBySymbol[effectiveDetailItem.symbol] : null}
-      statements={effectiveDetailItem ? financialsBySymbol[effectiveDetailItem.symbol] : null}
-      loading={fundamentalsLoading}
-      statementsLoading={financialsLoading}
-      onOpenChart={
-        effectiveDetailItem
-          ? () => {
-              const target = effectiveDetailItem;
-              setDetailItem(null);
-              onOpenAndFindSimilar(target);
-            }
-          : undefined
-      }
-    />
-  );
-
   // -------------------------------------------------------------------------
   // Mobile View (<= 768px): Full-Bleed Vertical Snap Feed (Technical / Fundamental)
   // -------------------------------------------------------------------------
@@ -762,6 +860,7 @@ export function ForYouView({
               onChange={handleFeedViewChange}
               compact
               onInteract={() => cancelSwipeHintRef.current?.()}
+              onPrefetchFundamental={handlePrefetchFundamental}
             />
 
             <div className="feed-mobile-topbar-right">
@@ -856,31 +955,7 @@ export function ForYouView({
             </div>
           )}
 
-          {loading && loadedItems.length === 0 ? (
-            isFundamentalView ? (
-              <div
-                className="feed-snap-scroller is-fundamental"
-                role="progressbar"
-                aria-label="Loading Fundamentals"
-              >
-                <div className="feed-mobile-fund-content">
-                  <div className="skeleton-bar" style={{ inlineSize: '42%', blockSize: '18px' }} />
-                  <div className="skeleton-bar" style={{ inlineSize: '88%' }} />
-                  <div className="skeleton-chart" style={{ blockSize: '160px' }} />
-                </div>
-              </div>
-            ) : (
-              <div className="feed-snap-scroller" role="progressbar" aria-label="Loading Feed">
-                <div className="feed-snap-inner">
-                  <div className="feed-snap-slide">
-                    <div className="mobile-tv-stage is-placeholder" data-theme={theme}>
-                      <div className="skeleton-chart" style={{ flex: 1, borderRadius: 0 }} />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )
-          ) : loadedItems.length === 0 ? (
+          {!loading && loadedItems.length === 0 ? (
             <div className="feed-mobile-empty">
               <h2 className="section-heading">No setups available</h2>
               <p>Refresh to browse ranked Nifty 500 setups.</p>
@@ -888,173 +963,68 @@ export function ForYouView({
                 Refresh feed
               </button>
             </div>
-          ) : isFundamentalView && activeFundamentalItem ? (
-            (() => {
-              const item = activeFundamentalItem;
-              const liked = item.current_feedback?.action === 'like';
-              const disliked = item.current_feedback?.action === 'dislike';
-              const busy = pendingFeedbackKey === `${item.symbol}:${item.timeframe}`;
-              const watchlisted = watchlistedSymbols.has(item.symbol);
-              const watchlistBusy = pendingWatchlistSymbol === item.symbol;
-              const isUp = item.change_pct >= 0;
-              const prevItem = safeSlideIdx > 0 ? loadedItems[safeSlideIdx - 1] : null;
-              const nextItem =
-                safeSlideIdx + 1 < loadedItems.length ? loadedItems[safeSlideIdx + 1] : null;
-
-              return (
+          ) : isFundamentalView ? (
+            <Suspense
+              fallback={
                 <div
-                  ref={mobileScrollerRef}
                   className="feed-snap-scroller is-fundamental"
-                  onScroll={handleMobileScroll}
-                  aria-label={`${item.symbol} fundamentals`}
+                  role="progressbar"
+                  aria-label="Loading Fundamentals"
                 >
-                  <section
-                    key={`${item.symbol}-${item.timeframe}-${item.window_end}`}
-                    className="feed-mobile-fund-single"
-                    data-symbol={item.symbol}
-                    aria-label={`${item.symbol} fundamentals ${safeSlideIdx + 1} of ${displayTotal}`}
-                  >
-                    <div className="fund-mobile-sticky-wrap">
-                      <div className="feed-mobile-fund-header is-sticky">
-                        <div className="feed-mobile-fund-identity">
-                          <span className="feed-mobile-fund-symbol-row">
-                            <span className="feed-mobile-fund-symbol">{item.symbol}</span>
-                            {item.asset_type === 'stock' && (
-                              <StockLogo symbol={item.symbol} size="md" eager />
-                            )}
-                          </span>
-                          <span className="feed-mobile-fund-name">{item.name}</span>
-                        </div>
-
-                        <div className="feed-mobile-fund-right">
-                          <div className="feed-mobile-fund-price">
-                            <span
-                              className="mono"
-                              style={{ fontSize: 'var(--text-body)', fontWeight: 600 }}
-                            >
-                              {formatPrice(item.last_close)}
-                            </span>
-                            <span
-                              className={`mono ${isUp ? 'text-bull' : 'text-bear'}`}
-                              style={{ fontSize: 'var(--text-sm)' }}
-                            >
-                              {formatPct(item.change_pct)}
-                            </span>
-                          </div>
-
-                          <button
-                            type="button"
-                            className="feed-mobile-fund-open-btn"
-                            aria-label={`Open full ${item.symbol} chart`}
-                            title={`Open full ${item.symbol} chart`}
-                            onPointerDown={stopMobileGesture}
-                            onTouchStart={stopMobileGesture}
-                            onDoubleClick={stopMobileGesture}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              cancelSwipeHintRef.current?.();
-                              onOpenAndFindSimilar(item);
-                            }}
-                          >
-                            <Maximize2 size={14} aria-hidden="true" />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="feed-mobile-fund-content">
-                      <FundamentalCardBody
-                        symbol={item.symbol}
-                        name={item.name}
-                        sector={item.sector}
-                        record={fundamentalsBySymbol[item.symbol]}
-                        statements={financialsBySymbol[item.symbol]}
-                        loading={fundamentalsLoading}
-                        statementsLoading={financialsLoading}
-                        compact
-                        onOpenDetail={() => setDetailItem(item)}
-                        onInteract={() => cancelSwipeHintRef.current?.()}
-                      />
-
-                      <div className="feed-mobile-fund-footer">
-                        <ChartCanvasActions
-                          className="is-docked"
-                          symbol={item.symbol}
-                          liked={liked}
-                          disliked={disliked}
-                          watchlisted={watchlisted}
-                          feedbackBusy={busy}
-                          watchlistBusy={watchlistBusy}
-                          onLike={() => handleMobileFeedback(item, 'like', safeSlideIdx)}
-                          onDislike={() => handleMobileFeedback(item, 'dislike', safeSlideIdx)}
-                          onToggleWatchlist={() => {
-                            cancelSwipeHintRef.current?.();
-                            onToggleWatchlist(toWatchlistPayload(item));
-                          }}
-                          onShare={() => {
-                            cancelSwipeHintRef.current?.();
-                            onShare(item);
-                          }}
-                        />
-                      </div>
-
-                      <nav
-                        className="fund-stock-pager is-mobile"
-                        aria-label="Switch stock"
-                      >
-                        <button
-                          type="button"
-                          className="btn-subtle fund-pager-btn"
-                          disabled={!prevItem}
-                          aria-label={
-                            prevItem ? `Previous stock: ${prevItem.symbol}` : 'No previous stock'
-                          }
-                          onClick={() => selectFundamentalIndex(safeSlideIdx - 1)}
-                        >
-                          <ChevronLeft size={15} aria-hidden="true" />
-                          <span className="fund-pager-label">
-                            {prevItem ? prevItem.symbol : 'Prev'}
-                          </span>
-                        </button>
-
-                        <span className="fund-pager-status num">
-                          {safeSlideIdx + 1} / {displayTotal}
-                        </span>
-
-                        <button
-                          type="button"
-                          className="btn-subtle fund-pager-btn"
-                          disabled={!nextItem && (!hasMore || loadingMore)}
-                          aria-label={
-                            nextItem
-                              ? `Next stock: ${nextItem.symbol}`
-                              : hasMore
-                                ? 'Load next stock'
-                                : 'No next stock'
-                          }
-                          onClick={handleFundamentalNext}
-                        >
-                          <span className="fund-pager-label">
-                            {nextItem ? nextItem.symbol : loadingMore ? 'Loading...' : 'Next'}
-                          </span>
-                          <ChevronRight size={15} aria-hidden="true" />
-                        </button>
-                      </nav>
-
-                      <div className="fund-switch-technical-wrap">
-                        <button
-                          type="button"
-                          className="fund-switch-technical-btn"
-                          onClick={() => handleFeedViewChange('technical')}
-                        >
-                          Browse stocks in Technical tab
-                        </button>
-                      </div>
-                    </div>
-                  </section>
+                  <div style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                    <div className="skeleton-bar" style={{ inlineSize: '42%', blockSize: '18px' }} />
+                    <div className="skeleton-bar" style={{ inlineSize: '88%' }} />
+                    <div className="skeleton-chart" style={{ blockSize: '160px' }} />
+                  </div>
                 </div>
-              );
-            })()
+              }
+            >
+              <FundamentalFeedWorkspace
+                isMobile
+                loading={loading}
+                loadingMore={loadingMore}
+                hasMore={hasMore}
+                effectiveTotal={displayTotal}
+                loadedItems={loadedItems}
+                safeSlideIdx={safeSlideIdx}
+                activeItem={activeFundamentalItem}
+                detailItem={effectiveDetailItem}
+                universeBySymbol={universeBySymbol}
+                fundamentalsBySymbol={fundamentalsBySymbol}
+                financialsBySymbol={financialsBySymbol}
+                fundamentalsLoading={fundamentalsLoading}
+                financialsLoading={financialsLoading}
+                watchlistedSymbols={watchlistedSymbols}
+                pendingFeedbackKey={pendingFeedbackKey}
+                pendingWatchlistSymbol={pendingWatchlistSymbol}
+                mobileScrollerRef={mobileScrollerRef}
+                desktopReportRef={desktopReportRef}
+                onMobileScroll={handleMobileScroll}
+                onSelectIndex={selectFundamentalIndex}
+                onNext={handleFundamentalNext}
+                onLoadMore={onLoadMore}
+                onOpenAndFindSimilar={onOpenAndFindSimilar}
+                onFeedback={onFeedback}
+                onMobileFeedback={handleMobileFeedback}
+                onToggleWatchlist={onToggleWatchlist}
+                onShare={onShare}
+                onSwitchToTechnical={() => handleFeedViewChange('technical')}
+                onOpenDetail={handleOpenDetail}
+                onCloseDetail={handleCloseDetail}
+                onPrefetchSymbol={prefetchFinancialsSymbol}
+                onCancelSwipeHint={handleCancelSwipeHint}
+              />
+            </Suspense>
+          ) : loading && loadedItems.length === 0 ? (
+            <div className="feed-snap-scroller" role="progressbar" aria-label="Loading Feed">
+              <div className="feed-snap-inner">
+                <div className="feed-snap-slide">
+                  <div className="mobile-tv-stage is-placeholder" data-theme={theme}>
+                    <div className="skeleton-chart" style={{ flex: 1, borderRadius: 0 }} />
+                  </div>
+                </div>
+              </div>
+            </div>
           ) : (
             <div
               ref={mobileScrollerRef}
@@ -1076,6 +1046,24 @@ export function ForYouView({
                     item.asset_type === 'index' ? 'INDICES' : item.sector || 'NSE'
                   ).toUpperCase();
 
+                  const mobilePlaceholder = (
+                    <div className="mobile-tv-stage is-placeholder" data-theme={theme}>
+                      <div className="mobile-tv-corner">
+                        <div className="mobile-tv-symbol-line">
+                          <span>
+                            {item.symbol} · {item.timeframe} · {sectorTag}
+                          </span>
+                        </div>
+                        <div
+                          className={`mobile-tv-price-line num ${isUp ? 'is-bull' : 'is-bear'}`}
+                        >
+                          <span>{formatPrice(item.last_close)}</span>
+                          <span>({formatPct(item.change_pct)})</span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+
                   return (
                     <section
                       key={`${item.symbol}-${item.timeframe}-${item.window_end}`}
@@ -1084,60 +1072,48 @@ export function ForYouView({
                       aria-label={`${item.symbol} setup ${idx + 1} of ${displayTotal}`}
                     >
                       {shouldMountChart ? (
-                        <FeedTradingViewChart
-                          variant="mobile"
-                          symbol={item.symbol}
-                          timeframe={item.timeframe}
-                          sector={item.sector}
-                          assetType={item.asset_type}
-                          lastClose={item.last_close}
-                          changePct={item.change_pct}
-                          candles={item.mini_candles}
-                          activeIndicators={activeIndicators}
-                          theme={theme}
-                          onOpenChart={() => onOpenAndFindSimilar(item)}
-                          onDoubleTapLike={() => {
-                            if (!liked) {
-                              handleMobileFeedback(item, 'like', idx);
+                        <Suspense fallback={mobilePlaceholder}>
+                          <FeedTradingViewChart
+                            variant="mobile"
+                            symbol={item.symbol}
+                            timeframe={item.timeframe}
+                            sector={item.sector}
+                            assetType={item.asset_type}
+                            lastClose={item.last_close}
+                            changePct={item.change_pct}
+                            candles={item.mini_candles}
+                            activeIndicators={activeIndicators}
+                            theme={theme}
+                            onOpenChart={() => onOpenAndFindSimilar(item)}
+                            onDoubleTapLike={() => {
+                              if (!liked) {
+                                handleMobileFeedback(item, 'like', idx);
+                              }
+                            }}
+                            overlayActions={
+                              <ChartCanvasActions
+                                symbol={item.symbol}
+                                liked={liked}
+                                disliked={disliked}
+                                watchlisted={watchlisted}
+                                feedbackBusy={busy}
+                                watchlistBusy={watchlistBusy}
+                                onLike={() => handleMobileFeedback(item, 'like', idx)}
+                                onDislike={() => handleMobileFeedback(item, 'dislike', idx)}
+                                onToggleWatchlist={() => {
+                                  cancelSwipeHintRef.current?.();
+                                  onToggleWatchlist(toWatchlistPayload(item));
+                                }}
+                                onShare={() => {
+                                  cancelSwipeHintRef.current?.();
+                                  onShare(item);
+                                }}
+                              />
                             }
-                          }}
-                          overlayActions={
-                            <ChartCanvasActions
-                              symbol={item.symbol}
-                              liked={liked}
-                              disliked={disliked}
-                              watchlisted={watchlisted}
-                              feedbackBusy={busy}
-                              watchlistBusy={watchlistBusy}
-                              onLike={() => handleMobileFeedback(item, 'like', idx)}
-                              onDislike={() => handleMobileFeedback(item, 'dislike', idx)}
-                              onToggleWatchlist={() => {
-                                cancelSwipeHintRef.current?.();
-                                onToggleWatchlist(toWatchlistPayload(item));
-                              }}
-                              onShare={() => {
-                                cancelSwipeHintRef.current?.();
-                                onShare(item);
-                              }}
-                            />
-                          }
-                        />
+                          />
+                        </Suspense>
                       ) : (
-                        <div className="mobile-tv-stage is-placeholder" data-theme={theme}>
-                          <div className="mobile-tv-corner">
-                            <div className="mobile-tv-symbol-line">
-                              <span>
-                                {item.symbol} · {item.timeframe} · {sectorTag}
-                              </span>
-                            </div>
-                            <div
-                              className={`mobile-tv-price-line num ${isUp ? 'is-bull' : 'is-bear'}`}
-                            >
-                              <span>{formatPrice(item.last_close)}</span>
-                              <span>({formatPct(item.change_pct)})</span>
-                            </div>
-                          </div>
-                        </div>
+                        mobilePlaceholder
                       )}
                     </section>
                   );
@@ -1154,8 +1130,6 @@ export function ForYouView({
             </div>
           )}
         </div>
-
-        {detailDialog}
 
         {/* Minimal animated upward double-chevron swipe indicator active only during the 2.4s drag-peek */}
         <div className="feed-swipe-cue" aria-hidden="true">
@@ -1184,7 +1158,11 @@ export function ForYouView({
         </div>
 
         <div className="view-controls">
-          <FeedViewTabs value={activeFeedView} onChange={handleFeedViewChange} />
+          <FeedViewTabs
+            value={activeFeedView}
+            onChange={handleFeedViewChange}
+            onPrefetchFundamental={handlePrefetchFundamental}
+          />
 
           {!isFundamentalView && (
             <>
@@ -1231,13 +1209,17 @@ export function ForYouView({
         role="tabpanel"
         aria-labelledby={desktopActiveTabId}
       >
-        {data && (
+        {(data || loading) && (
           <div className="feed-status-bar">
-            <span className="num">
-              {isFundamentalView
-                ? `Stock ${loadedItems.length > 0 ? safeSlideIdx + 1 : 0} of ${effectiveTotal}`
-                : `Showing ${loadedItems.length} of ${effectiveTotal} stocks`}
-            </span>
+            {data ? (
+              <span className="num">
+                {isFundamentalView
+                  ? `Stock ${loadedItems.length > 0 ? safeSlideIdx + 1 : 0} of ${effectiveTotal}`
+                  : `Showing ${loadedItems.length} of ${effectiveTotal} stocks`}
+              </span>
+            ) : (
+              <span className="skeleton-bar" style={{ inlineSize: '148px' }} aria-hidden="true" />
+            )}
 
             {dirty && (
               <div className="feed-dirty-banner">
@@ -1280,43 +1262,6 @@ export function ForYouView({
           </div>
         )}
 
-        {loading && loadedItems.length === 0 && (
-          isFundamentalView ? (
-            <div
-              className="fund-workspace"
-              role="progressbar"
-              aria-label="Loading Fundamental workspace"
-            >
-              <div className="fund-stock-rail" aria-hidden="true">
-                <div className="fund-rail-header">
-                  <div className="skeleton-bar" style={{ inlineSize: '52%' }} />
-                </div>
-                <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                  {[0, 1, 2, 3, 4, 5].map((idx) => (
-                    <div key={idx} className="skeleton-bar" style={{ inlineSize: `${72 + (idx % 3) * 8}%`, blockSize: '28px' }} />
-                  ))}
-                </div>
-              </div>
-              <div className="feed-card is-fundamental is-single-stock" aria-hidden="true">
-                <div className="skeleton-bar" style={{ inlineSize: '36%', blockSize: '20px' }} />
-                <div className="skeleton-bar" style={{ inlineSize: '84%' }} />
-                <div className="skeleton-chart" style={{ blockSize: '220px' }} />
-              </div>
-            </div>
-          ) : (
-            <div className="card-grid feed-grid" role="progressbar" aria-label="Loading Feed setups">
-              {[0, 1, 2, 3, 4, 5].map((idx) => (
-                <div key={idx} className="feed-card">
-                  <div className="skeleton-bar" style={{ inlineSize: '55%' }} />
-                  <div className="skeleton-chart" style={{ blockSize: '224px' }} />
-                  <div className="skeleton-bar" style={{ inlineSize: '82%' }} />
-                  <div className="skeleton-bar" style={{ inlineSize: '44%' }} />
-                </div>
-              ))}
-            </div>
-          )
-        )}
-
         {!loading && data && loadedItems.length === 0 && (
           <div className="empty-state">
             <h2 className="section-heading">No setups available</h2>
@@ -1344,10 +1289,73 @@ export function ForYouView({
           </div>
         )}
 
-        {loadedItems.length > 0 &&
-          (isFundamentalView && activeFundamentalItem ? (
-            (() => {
-              const item = activeFundamentalItem;
+        {isFundamentalView ? (
+          (loadedItems.length > 0 || loading) && (
+            <Suspense
+              fallback={
+                <div
+                  className="feed-card"
+                  role="progressbar"
+                  aria-label="Loading Fundamental workspace"
+                  style={{ maxInlineSize: '940px' }}
+                >
+                  <div className="skeleton-bar" style={{ inlineSize: '36%', blockSize: '20px' }} />
+                  <div className="skeleton-bar" style={{ inlineSize: '84%' }} />
+                  <div className="skeleton-chart" style={{ blockSize: '220px' }} />
+                </div>
+              }
+            >
+              <FundamentalFeedWorkspace
+                isMobile={false}
+                loading={loading}
+                loadingMore={loadingMore}
+                hasMore={hasMore}
+                effectiveTotal={effectiveTotal}
+                loadedItems={loadedItems}
+                safeSlideIdx={safeSlideIdx}
+                activeItem={activeFundamentalItem}
+                detailItem={effectiveDetailItem}
+                universeBySymbol={universeBySymbol}
+                fundamentalsBySymbol={fundamentalsBySymbol}
+                financialsBySymbol={financialsBySymbol}
+                fundamentalsLoading={fundamentalsLoading}
+                financialsLoading={financialsLoading}
+                watchlistedSymbols={watchlistedSymbols}
+                pendingFeedbackKey={pendingFeedbackKey}
+                pendingWatchlistSymbol={pendingWatchlistSymbol}
+                mobileScrollerRef={mobileScrollerRef}
+                desktopReportRef={desktopReportRef}
+                onMobileScroll={handleMobileScroll}
+                onSelectIndex={selectFundamentalIndex}
+                onNext={handleFundamentalNext}
+                onLoadMore={onLoadMore}
+                onOpenAndFindSimilar={onOpenAndFindSimilar}
+                onFeedback={onFeedback}
+                onMobileFeedback={handleMobileFeedback}
+                onToggleWatchlist={onToggleWatchlist}
+                onShare={onShare}
+                onSwitchToTechnical={() => handleFeedViewChange('technical')}
+                onOpenDetail={handleOpenDetail}
+                onCloseDetail={handleCloseDetail}
+                onPrefetchSymbol={prefetchFinancialsSymbol}
+                onCancelSwipeHint={handleCancelSwipeHint}
+              />
+            </Suspense>
+          )
+        ) : loading && loadedItems.length === 0 ? (
+          <div className="card-grid feed-grid" role="progressbar" aria-label="Loading Feed setups">
+            {[0, 1, 2, 3, 4, 5].map((idx) => (
+              <div key={idx} className="feed-card">
+                <div className="skeleton-bar" style={{ inlineSize: '55%' }} />
+                <div className="skeleton-chart" style={{ blockSize: '224px' }} />
+                <div className="skeleton-bar" style={{ inlineSize: '82%' }} />
+                <div className="skeleton-bar" style={{ inlineSize: '44%' }} />
+              </div>
+            ))}
+          </div>
+        ) : loadedItems.length > 0 ? (
+          <div ref={desktopGridRef} className="card-grid feed-grid">
+            {loadedItems.map((item, idx) => {
               const isUp = item.change_pct >= 0;
               const isExplore = item.recommendation_type === 'explore';
               const isCold = item.recommendation_type === 'cold_start';
@@ -1356,311 +1364,89 @@ export function ForYouView({
               const busy = pendingFeedbackKey === `${item.symbol}:${item.timeframe}`;
               const watchlisted = watchlistedSymbols.has(item.symbol);
               const watchlistBusy = pendingWatchlistSymbol === item.symbol;
-              const prevItem = safeSlideIdx > 0 ? loadedItems[safeSlideIdx - 1] : null;
-              const nextItem =
-                safeSlideIdx + 1 < loadedItems.length ? loadedItems[safeSlideIdx + 1] : null;
 
               return (
-                <div className="fund-workspace">
-                  <FundamentalStockRail
-                    items={loadedItems}
-                    activeIndex={safeSlideIdx}
-                    totalEligible={effectiveTotal}
-                    hasMore={hasMore}
-                    loadingMore={loadingMore}
-                    watchlistedSymbols={watchlistedSymbols}
-                    onSelectIndex={selectFundamentalIndex}
-                    onLoadMore={onLoadMore}
-                  />
-
-                  <article
-                    ref={desktopReportRef}
-                    key={`${item.symbol}-${item.timeframe}-${item.window_end}`}
-                    className={`feed-card is-fundamental is-single-stock${
-                      isExplore ? ' is-explore' : ''
-                    }`}
-                    data-symbol={item.symbol}
-                    aria-label={`${item.symbol} fundamental report`}
-                  >
-                    <div className="feed-card-signal">
-                      {isExplore ? (
-                        <span
-                          className="signal-explore"
-                          style={{ display: 'inline-flex', alignItems: 'flex-start', gap: '6px' }}
-                        >
-                          <Compass
-                            size={14}
-                            aria-hidden="true"
-                            style={{ flexShrink: 0, marginBlockStart: '3px' }}
-                          />
-                          <span>
-                            Exploring:{' '}
-                            {(item.probe_hypothesis ?? 'Testing structural factor').replace(
-                              /^Exploring:\s*/i,
-                              '',
-                            )}
-                          </span>
-                        </span>
-                      ) : isCold ? (
-                        <span className="signal-cold">
-                          {item.cluster_label ?? 'Nifty 500 archetype'}
-                        </span>
-                      ) : (
-                        <span className="signal-exploit">
-                          {item.cluster_label ?? 'Matches liked style'}
-                        </span>
-                      )}
-
-                      <span className="num text-muted" style={{ flexShrink: 0, fontWeight: 600 }}>
-                        {formatScore(item.affinity_score)}
-                      </span>
-                    </div>
-
-                    <div className="fund-detail-sticky-wrap">
-                      <div className="feed-card-header fund-detail-header">
-                        <button
-                          type="button"
-                          className="setup-open-btn"
-                          title={`Open ${item.symbol} chart and find similar setups`}
-                          onClick={() => onOpenAndFindSimilar(item)}
-                        >
-                          <span className="setup-symbol-row">
-                            <span className="setup-symbol is-report">{item.symbol}</span>
-                            {item.asset_type === 'stock' && (
-                              <StockLogo symbol={item.symbol} size="md" eager />
-                            )}
-                          </span>
-                          <span className="setup-sector">{item.name}</span>
-                        </button>
-
-                        <div className="fund-detail-header-right">
-                          <div className="setup-price-block">
-                            <span className="mono fund-detail-price">
-                              {formatPrice(item.last_close)}
-                            </span>
-                            <span
-                              className={`mono ${isUp ? 'text-bull' : 'text-bear'}`}
-                              style={{ fontSize: 'var(--text-sm)' }}
-                            >
-                              {formatPct(item.change_pct)}
-                            </span>
-                          </div>
-
-                          <div className="setup-actions fund-detail-actions">
-                            <button
-                              type="button"
-                              className="feedback-btn like"
-                              aria-pressed={liked}
-                              aria-label={`Like ${item.symbol}`}
-                              title={`Like ${item.symbol} setup`}
-                              disabled={busy}
-                              onClick={() => onFeedback(item, 'like')}
-                            >
-                              <ThumbsUp
-                                size={14}
-                                strokeWidth={1.85}
-                                aria-hidden="true"
-                                fill={liked ? 'currentColor' : 'none'}
-                              />
-                              <span>{liked ? 'Liked' : 'Like'}</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="feedback-btn dislike"
-                              aria-pressed={disliked}
-                              aria-label={`Dislike ${item.symbol}`}
-                              title={`Dislike ${item.symbol} setup`}
-                              disabled={busy}
-                              onClick={() => onFeedback(item, 'dislike')}
-                            >
-                              <ThumbsDown
-                                size={14}
-                                strokeWidth={1.85}
-                                aria-hidden="true"
-                                fill={disliked ? 'currentColor' : 'none'}
-                              />
-                              <span>{disliked ? 'Disliked' : 'Dislike'}</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="watchlist-btn compact"
-                              aria-pressed={watchlisted}
-                              aria-label={`Watchlist ${item.symbol}`}
-                              title={
-                                watchlisted
-                                  ? `Remove ${item.symbol} from Watchlist`
-                                  : `Add ${item.symbol} to Watchlist`
-                              }
-                              disabled={watchlistBusy}
-                              onClick={() => onToggleWatchlist(toWatchlistPayload(item))}
-                            >
-                              <Bookmark
-                                size={17}
-                                strokeWidth={1.85}
-                                aria-hidden="true"
-                                fill={watchlisted ? 'currentColor' : 'none'}
-                              />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-subtle feed-share-btn"
-                              aria-label={`Share ${item.symbol} chart`}
-                              title={`Share ${item.symbol} chart link`}
-                              onClick={() => onShare(item)}
-                            >
-                              <Send size={15} strokeWidth={1.85} aria-hidden="true" />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-subtle"
-                              title={`Open ${item.symbol} in the Chart workspace`}
-                              onClick={() => onOpenAndFindSimilar(item)}
-                            >
-                              <span>Open chart</span>
-                              <ArrowUpRight size={14} aria-hidden="true" />
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <FundamentalCardBody
-                      symbol={item.symbol}
-                      name={item.name}
-                      sector={item.sector}
-                      record={fundamentalsBySymbol[item.symbol]}
-                      statements={financialsBySymbol[item.symbol]}
-                      loading={fundamentalsLoading}
-                      statementsLoading={financialsLoading}
-                      onOpenDetail={() => setDetailItem(item)}
-                    />
-
-                    <nav className="fund-stock-pager" aria-label="Switch stock">
-                      <button
-                        type="button"
-                        className="btn-subtle fund-pager-btn"
-                        disabled={!prevItem}
-                        aria-label={
-                          prevItem ? `Previous stock: ${prevItem.symbol}` : 'No previous stock'
-                        }
-                        onClick={() => selectFundamentalIndex(safeSlideIdx - 1)}
+                <article
+                  key={`${item.symbol}-${item.timeframe}-${item.window_end}`}
+                  className={`feed-card${isExplore ? ' is-explore' : ''}`}
+                  data-symbol={item.symbol}
+                >
+                  <div className="feed-card-signal">
+                    {isExplore ? (
+                      <span
+                        className="signal-explore"
+                        style={{ display: 'inline-flex', alignItems: 'flex-start', gap: '6px' }}
                       >
-                        <ChevronLeft size={15} aria-hidden="true" />
-                        <span className="fund-pager-label">
-                          {prevItem ? `Prev: ${prevItem.symbol}` : 'Prev'}
-                        </span>
-                      </button>
-
-                      <span className="fund-pager-status num">
-                        {safeSlideIdx + 1} / {effectiveTotal}
-                      </span>
-
-                      <button
-                        type="button"
-                        className="btn-subtle fund-pager-btn"
-                        disabled={!nextItem && (!hasMore || loadingMore)}
-                        aria-label={
-                          nextItem ? `Next stock: ${nextItem.symbol}` : 'Load next stock'
-                        }
-                        onClick={handleFundamentalNext}
-                      >
-                        <span className="fund-pager-label">
-                          {nextItem
-                            ? `Next: ${nextItem.symbol}`
-                            : loadingMore
-                              ? 'Loading...'
-                              : 'Next'}
-                        </span>
-                        <ChevronRight size={15} aria-hidden="true" />
-                      </button>
-                    </nav>
-                  </article>
-                </div>
-              );
-            })()
-          ) : (
-            <div ref={desktopGridRef} className="card-grid feed-grid">
-              {loadedItems.map((item, idx) => {
-                const isUp = item.change_pct >= 0;
-                const isExplore = item.recommendation_type === 'explore';
-                const isCold = item.recommendation_type === 'cold_start';
-                const liked = item.current_feedback?.action === 'like';
-                const disliked = item.current_feedback?.action === 'dislike';
-                const busy = pendingFeedbackKey === `${item.symbol}:${item.timeframe}`;
-                const watchlisted = watchlistedSymbols.has(item.symbol);
-                const watchlistBusy = pendingWatchlistSymbol === item.symbol;
-
-                return (
-                  <article
-                    key={`${item.symbol}-${item.timeframe}-${item.window_end}`}
-                    className={`feed-card${isExplore ? ' is-explore' : ''}`}
-                    data-symbol={item.symbol}
-                  >
-                    <div className="feed-card-signal">
-                      {isExplore ? (
-                        <span
-                          className="signal-explore"
-                          style={{ display: 'inline-flex', alignItems: 'flex-start', gap: '6px' }}
-                        >
-                          <Compass
-                            size={14}
-                            aria-hidden="true"
-                            style={{ flexShrink: 0, marginBlockStart: '3px' }}
-                          />
-                          <span>
-                            Exploring:{' '}
-                            {(item.probe_hypothesis ?? 'Testing structural factor').replace(
-                              /^Exploring:\s*/i,
-                              '',
-                            )}
-                          </span>
-                        </span>
-                      ) : isCold ? (
-                        <span className="signal-cold">
-                          {item.cluster_label ?? 'Nifty 500 archetype'}
-                        </span>
-                      ) : (
-                        <span className="signal-exploit">
-                          {item.cluster_label ?? 'Matches liked style'}
-                        </span>
-                      )}
-
-                      <span className="num text-muted" style={{ flexShrink: 0, fontWeight: 600 }}>
-                        {formatScore(item.affinity_score)}
-                      </span>
-                    </div>
-
-                    <div className="feed-card-header">
-                      <button
-                        type="button"
-                        className="setup-open-btn"
-                        title={`Open ${item.symbol} chart and find similar setups`}
-                        onClick={() => onOpenAndFindSimilar(item)}
-                      >
-                        <span className="setup-symbol-row">
-                          <span className="setup-symbol">{item.symbol}</span>
-                          {item.asset_type === 'stock' && (
-                            <StockLogo symbol={item.symbol} size="sm" eager={idx < 6} />
+                        <Compass
+                          size={14}
+                          aria-hidden="true"
+                          style={{ flexShrink: 0, marginBlockStart: '3px' }}
+                        />
+                        <span>
+                          Exploring:{' '}
+                          {(item.probe_hypothesis ?? 'Testing structural factor').replace(
+                            /^Exploring:\s*/i,
+                            '',
                           )}
                         </span>
-                        <span className="setup-sector">
-                          {`${item.name} · ${item.sector}`}
-                        </span>
-                      </button>
+                      </span>
+                    ) : isCold ? (
+                      <span className="signal-cold">
+                        {item.cluster_label ?? 'Nifty 500 archetype'}
+                      </span>
+                    ) : (
+                      <span className="signal-exploit">
+                        {item.cluster_label ?? 'Matches liked style'}
+                      </span>
+                    )}
 
-                      <div className="setup-price-block">
-                        <span className="mono" style={{ fontSize: 'var(--text-body)' }}>
-                          {formatPrice(item.last_close)}
-                        </span>
-                        <span
-                          className={`mono ${isUp ? 'text-bull' : 'text-bear'}`}
-                          style={{ fontSize: 'var(--text-sm)' }}
-                        >
-                          {formatPct(item.change_pct)}
-                        </span>
-                      </div>
+                    <span className="num text-muted" style={{ flexShrink: 0, fontWeight: 600 }}>
+                      {formatScore(item.affinity_score)}
+                    </span>
+                  </div>
+
+                  <div className="feed-card-header">
+                    <button
+                      type="button"
+                      className="setup-open-btn"
+                      title={`Open ${item.symbol} chart and find similar setups`}
+                      onClick={() => onOpenAndFindSimilar(item)}
+                    >
+                      <span className="setup-symbol-row">
+                        <span className="setup-symbol">{item.symbol}</span>
+                        {item.asset_type === 'stock' && (
+                          <StockLogo symbol={item.symbol} size="sm" eager={idx < 6} />
+                        )}
+                      </span>
+                      <span className="setup-sector">
+                        {`${item.name} · ${item.sector}`}
+                      </span>
+                    </button>
+
+                    <div className="setup-price-block">
+                      <span className="mono" style={{ fontSize: 'var(--text-body)' }}>
+                        {formatPrice(item.last_close)}
+                      </span>
+                      <span
+                        className={`mono ${isUp ? 'text-bull' : 'text-bear'}`}
+                        style={{ fontSize: 'var(--text-sm)' }}
+                      >
+                        {formatPct(item.change_pct)}
+                      </span>
                     </div>
+                  </div>
 
+                  <Suspense
+                    fallback={
+                      <div className="desktop-tv-slot">
+                        <div
+                          className="desktop-tv-stage is-placeholder"
+                          data-theme={theme}
+                          aria-label={`${item.symbol} ${item.timeframe} chart placeholder`}
+                        />
+                      </div>
+                    }
+                  >
                     <DesktopFeedChartSlot
                       isActive={isActive}
                       symbol={item.symbol}
@@ -1673,103 +1459,104 @@ export function ForYouView({
                       activeIndicators={activeIndicators}
                       theme={theme}
                     />
+                  </Suspense>
 
-                    <p className="feed-explanation">{item.explanation}</p>
+                  <p className="feed-explanation">{item.explanation}</p>
 
-                    <div className="reason-line">
-                      <span className="num">{format52wProximity(item.near_52w_high_pct)}</span>
-                      {item.reasons
-                        .filter((reason) => !/52w\s+high/i.test(reason))
-                        .slice(0, 3)
-                        .map((reason) => (
-                          <span key={reason} className="reason-item">
-                            · {reason}
-                          </span>
-                        ))}
-                    </div>
+                  <div className="reason-line">
+                    <span className="num">{format52wProximity(item.near_52w_high_pct)}</span>
+                    {item.reasons
+                      .filter((reason) => !/52w\s+high/i.test(reason))
+                      .slice(0, 3)
+                      .map((reason) => (
+                        <span key={reason} className="reason-item">
+                          · {reason}
+                        </span>
+                      ))}
+                  </div>
 
-                    <div className="feed-card-footer">
+                  <div className="feed-card-footer">
+                    <button
+                      type="button"
+                      className="btn-subtle"
+                      title={`Open ${item.symbol} in the Chart workspace`}
+                      onClick={() => onOpenAndFindSimilar(item)}
+                    >
+                      <span>Open chart</span>
+                      <ArrowUpRight size={14} aria-hidden="true" />
+                    </button>
+
+                    <div className="setup-actions">
                       <button
                         type="button"
-                        className="btn-subtle"
-                        title={`Open ${item.symbol} in the Chart workspace`}
-                        onClick={() => onOpenAndFindSimilar(item)}
+                        className="feedback-btn like"
+                        aria-pressed={liked}
+                        aria-label={`Like ${item.symbol}`}
+                        title={`Like ${item.symbol} setup`}
+                        disabled={busy}
+                        onClick={() => onFeedback(item, 'like')}
                       >
-                        <span>Open chart</span>
-                        <ArrowUpRight size={14} aria-hidden="true" />
+                        <ThumbsUp
+                          size={14}
+                          strokeWidth={1.85}
+                          aria-hidden="true"
+                          fill={liked ? 'currentColor' : 'none'}
+                        />
+                        <span>{liked ? 'Liked' : 'Like'}</span>
                       </button>
-
-                      <div className="setup-actions">
-                        <button
-                          type="button"
-                          className="feedback-btn like"
-                          aria-pressed={liked}
-                          aria-label={`Like ${item.symbol}`}
-                          title={`Like ${item.symbol} setup`}
-                          disabled={busy}
-                          onClick={() => onFeedback(item, 'like')}
-                        >
-                          <ThumbsUp
-                            size={14}
-                            strokeWidth={1.85}
-                            aria-hidden="true"
-                            fill={liked ? 'currentColor' : 'none'}
-                          />
-                          <span>{liked ? 'Liked' : 'Like'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="feedback-btn dislike"
-                          aria-pressed={disliked}
-                          aria-label={`Dislike ${item.symbol}`}
-                          title={`Dislike ${item.symbol} setup`}
-                          disabled={busy}
-                          onClick={() => onFeedback(item, 'dislike')}
-                        >
-                          <ThumbsDown
-                            size={14}
-                            strokeWidth={1.85}
-                            aria-hidden="true"
-                            fill={disliked ? 'currentColor' : 'none'}
-                          />
-                          <span>{disliked ? 'Disliked' : 'Dislike'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="watchlist-btn compact"
-                          aria-pressed={watchlisted}
-                          aria-label={`Watchlist ${item.symbol}`}
-                          title={
-                            watchlisted
-                              ? `Remove ${item.symbol} from Watchlist`
-                              : `Add ${item.symbol} to Watchlist`
-                          }
-                          disabled={watchlistBusy}
-                          onClick={() => onToggleWatchlist(toWatchlistPayload(item))}
-                        >
-                          <Bookmark
-                            size={17}
-                            strokeWidth={1.85}
-                            aria-hidden="true"
-                            fill={watchlisted ? 'currentColor' : 'none'}
-                          />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-subtle feed-share-btn"
-                          aria-label={`Share ${item.symbol} chart`}
-                          title={`Share ${item.symbol} chart link`}
-                          onClick={() => onShare(item)}
-                        >
-                          <Send size={15} strokeWidth={1.85} aria-hidden="true" />
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        className="feedback-btn dislike"
+                        aria-pressed={disliked}
+                        aria-label={`Dislike ${item.symbol}`}
+                        title={`Dislike ${item.symbol} setup`}
+                        disabled={busy}
+                        onClick={() => onFeedback(item, 'dislike')}
+                      >
+                        <ThumbsDown
+                          size={14}
+                          strokeWidth={1.85}
+                          aria-hidden="true"
+                          fill={disliked ? 'currentColor' : 'none'}
+                        />
+                        <span>{disliked ? 'Disliked' : 'Dislike'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="watchlist-btn compact"
+                        aria-pressed={watchlisted}
+                        aria-label={`Watchlist ${item.symbol}`}
+                        title={
+                          watchlisted
+                            ? `Remove ${item.symbol} from Watchlist`
+                            : `Add ${item.symbol} to Watchlist`
+                        }
+                        disabled={watchlistBusy}
+                        onClick={() => onToggleWatchlist(toWatchlistPayload(item))}
+                      >
+                        <Bookmark
+                          size={17}
+                          strokeWidth={1.85}
+                          aria-hidden="true"
+                          fill={watchlisted ? 'currentColor' : 'none'}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-subtle feed-share-btn"
+                        aria-label={`Share ${item.symbol} chart`}
+                        title={`Share ${item.symbol} chart link`}
+                        onClick={() => onShare(item)}
+                      >
+                        <Send size={15} strokeWidth={1.85} aria-hidden="true" />
+                      </button>
                     </div>
-                  </article>
-                );
-              })}
-            </div>
-          ))}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : null}
 
         {!isFundamentalView && data && loadedItems.length > 0 && (
           <div className="feed-scroll-footer">
@@ -1786,8 +1573,6 @@ export function ForYouView({
           </div>
         )}
       </div>
-
-      {detailDialog}
     </div>
   );
 }

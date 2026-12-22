@@ -68,6 +68,21 @@ export const FundamentalCardBody = memo(function FundamentalCardBody({
               </div>
             ))}
           </div>
+          <div className="fin-statements is-card" aria-hidden="true">
+            {['Profit & Loss', 'Balance Sheet', 'Cash Flows'].map((label) => (
+              <div key={label} className="fin-stmt-block">
+                <div className="fin-stmt-header">
+                  <span className="skeleton-bar" style={{ inlineSize: '112px' }} />
+                  <span className="skeleton-bar" style={{ inlineSize: '84px', blockSize: '10px' }} />
+                </div>
+                <div className="fin-stmt-skeleton">
+                  <div className="skeleton-bar" style={{ inlineSize: '100%' }} />
+                  <div className="skeleton-bar" style={{ inlineSize: '94%' }} />
+                  <div className="skeleton-bar" style={{ inlineSize: '86%' }} />
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     );

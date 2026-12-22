@@ -31,6 +31,7 @@ import type {
   SimilarResponse,
   Timeframe,
   UniverseItem,
+  UniverseResponse,
   WatchlistAddRequest,
   WatchlistItem,
 } from './types/api';
@@ -47,12 +48,8 @@ import {
   formatPrice,
 } from './lib/format';
 import { useColorScheme } from './lib/theme';
-import {
-  TradingViewChart,
-  type TradingViewChartHandle,
-} from './components/TradingViewChart';
+import type { TradingViewChartHandle } from './components/TradingViewChart';
 import { ChartCanvasActions } from './components/ChartCanvasActions';
-import { SimilarSetupsPanel } from './components/SimilarSetupsPanel';
 import { IndicatorsPopover } from './components/IndicatorsPopover';
 import { LayoutsControl } from './components/LayoutsControl';
 import { BrandLogo } from './components/BrandLogo';
@@ -82,6 +79,12 @@ interface ToastMessage {
   tone: 'info' | 'success' | 'error';
 }
 
+const TradingViewChart = lazy(() =>
+  import('./components/TradingViewChart').then((m) => ({ default: m.TradingViewChart })),
+);
+const SimilarSetupsPanel = lazy(() =>
+  import('./components/SimilarSetupsPanel').then((m) => ({ default: m.SimilarSetupsPanel })),
+);
 const ForYouView = lazy(() =>
   import('./components/ForYouView').then((m) => ({ default: m.ForYouView })),
 );
@@ -159,12 +162,12 @@ export function App() {
 
   // Main chart & Similar Setups data
   const [chartData, setChartData] = useState<ChartResponse | null>(null);
-  const [chartLoading, setChartLoading] = useState(true);
+  const [chartLoading, setChartLoading] = useState<boolean>(initialRoute.tab === 'chart');
   const [chartError, setChartError] = useState<string | null>(null);
   const [chartRefreshNonce, setChartRefreshNonce] = useState(0);
 
   const [similarData, setSimilarData] = useState<SimilarResponse | null>(null);
-  const [similarLoading, setSimilarLoading] = useState(true);
+  const [similarLoading, setSimilarLoading] = useState<boolean>(initialRoute.tab === 'chart');
   const [similarError, setSimilarError] = useState<string | null>(null);
   const [similarRefreshNonce, setSimilarRefreshNonce] = useState(0);
 
@@ -182,10 +185,12 @@ export function App() {
   const feedLoadMoreLockRef = useRef(false);
   const feedNextOffsetRef = useRef(0);
   const pendingPinnedFeedRef = useRef<{ symbol: string; template: ForYouItem | null } | null>(null);
+  const [hasVisitedChart, setHasVisitedChart] = useState<boolean>(initialRoute.tab === 'chart');
   const [hasVisitedFeed, setHasVisitedFeed] = useState<boolean>(initialRoute.tab === 'for-you');
   const [hasVisitedWatchlist, setHasVisitedWatchlist] = useState<boolean>(
     initialRoute.tab === 'watchlist',
   );
+  const hasVisitedChartRef = useRef<boolean>(initialRoute.tab === 'chart');
   const hasVisitedFeedRef = useRef<boolean>(initialRoute.tab === 'for-you');
   const hasVisitedWatchlistRef = useRef<boolean>(initialRoute.tab === 'watchlist');
   const fullUniverseLoadedRef = useRef(false);
@@ -279,6 +284,10 @@ export function App() {
         if (prev.tab === 'chart') {
           const simEl = document.querySelector('.similar-list');
           if (simEl) similarScrollTopRef.current = simEl.scrollTop;
+        }
+        if (next.tab === 'chart') {
+          hasVisitedChartRef.current = true;
+          setHasVisitedChart(true);
         }
         if (next.tab === 'for-you') {
           hasVisitedFeedRef.current = true;
@@ -424,19 +433,21 @@ export function App() {
     fullUniversePromiseRef.current = pending;
   }, []);
 
-  // Initial load: health, quick index universe, layouts, feedback snapshots, watchlist
+  // Initial load: health, quick index universe (when on Chart tab), layouts, feedback snapshots, watchlist
   const loadInitialMetadata = useCallback(async () => {
     setWatchlistLoading(true);
     try {
       const [h, u, l, fb, wl] = await Promise.all([
         api.getHealth(),
-        api.getQuickUniverse(),
+        hasVisitedChartRef.current
+          ? api.getQuickUniverse()
+          : Promise.resolve<UniverseResponse | null>(null),
         api.listLayouts(),
         api.listFeedback(),
         api.listWatchlist(),
       ]);
       setHealth(h);
-      if (!fullUniverseLoadedRef.current) {
+      if (u && !fullUniverseLoadedRef.current) {
         setUniverse(u.items);
       }
       setLayouts(l.items);
@@ -454,16 +465,43 @@ export function App() {
     void loadInitialMetadata();
   }, [loadInitialMetadata]);
 
-  // Immediately fetch full 600-symbol universe when Search, Feed, or Watchlist needs it
+  // Immediately fetch full 600-symbol universe when Search or Watchlist needs it
+  // (Feed defers meta.json until after initial paint or until "Read more" dialog opens)
   useEffect(() => {
-    if (searchOpen || activeTab === 'for-you' || activeTab === 'watchlist') {
+    if (searchOpen || activeTab === 'watchlist') {
       ensureFullUniverse();
     }
   }, [searchOpen, activeTab, ensureFullUniverse]);
 
-  // Lazily warm full universe & static market bundles after initial chart paints
+  // Fetch quick index strip if user navigates from Feed/Watchlist to Chart before full universe warmed
   useEffect(() => {
-    if (chartLoading || similarLoading) return;
+    if (activeTab !== 'chart' || fullUniverseLoadedRef.current || universe.length > 0) return;
+    let cancelled = false;
+    void api
+      .getQuickUniverse()
+      .then((u) => {
+        if (!cancelled && !fullUniverseLoadedRef.current) {
+          setUniverse(u.items);
+        }
+      })
+      .catch(() => {
+        // non-fatal; ensureFullUniverse will fill on idle
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, universe.length]);
+
+  const activeInitialViewReady =
+    activeTab === 'chart'
+      ? !chartLoading && !similarLoading
+      : activeTab === 'for-you'
+        ? !forYouLoading && forYouData !== null
+        : !watchlistLoading;
+
+  // Lazily warm full universe & static market bundles after active initial view paints
+  useEffect(() => {
+    if (!activeInitialViewReady) return;
     if (fullUniverseLoadedRef.current && backgroundPrefetchedRef.current) return;
 
     let cancelled = false;
@@ -472,11 +510,14 @@ export function App() {
     let idleHandle: number | null = null;
     let timeoutHandle: number | null = null;
 
+    const isFundamentalLanding = activeTab === 'for-you' && feedView === 'fundamental';
+    const warmupTf = activeTab === 'for-you' ? forYouTimeframe : timeframe;
+
     const runWarmup = () => {
       if (cancelled) return;
-      if (!backgroundPrefetchedRef.current) {
+      if (!backgroundPrefetchedRef.current && !isFundamentalLanding) {
         backgroundPrefetchedRef.current = true;
-        api.prefetchBackgroundData(timeframe);
+        api.prefetchBackgroundData(warmupTf);
       }
       ensureFullUniverse();
     };
@@ -520,7 +561,7 @@ export function App() {
         window.clearTimeout(timeoutHandle);
       }
     };
-  }, [chartLoading, similarLoading, timeframe, ensureFullUniverse]);
+  }, [activeInitialViewReady, activeTab, feedView, timeframe, forYouTimeframe, ensureFullUniverse]);
 
   // Refresh user-scoped layouts, snapshots, watchlist, and recommendations whenever auth state changes
   useEffect(() => {
@@ -545,8 +586,12 @@ export function App() {
     };
   }, [authRevision]);
 
+  // Gate Home chart & Similar Setups until user visits the Home tab (avoids hidden canvases/fetches on /#feed/*)
+  const chartEnabled = activeTab === 'chart' || hasVisitedChart;
+
   // Fetch main chart whenever symbol, timeframe, or activeIndicators change
   useEffect(() => {
+    if (!chartEnabled) return;
     const controller = new AbortController();
     setChartLoading(true);
     setChartError(null);
@@ -564,10 +609,11 @@ export function App() {
       });
 
     return () => controller.abort();
-  }, [symbol, timeframe, activeIndicators, chartRefreshNonce]);
+  }, [chartEnabled, symbol, timeframe, activeIndicators, chartRefreshNonce]);
 
   // Fetch Similar Setups whenever symbol, timeframe, activeIndicators, or manual refresh changes
   useEffect(() => {
+    if (!chartEnabled) return;
     const controller = new AbortController();
     setSimilarLoading(true);
     setSimilarError(null);
@@ -593,7 +639,7 @@ export function App() {
       });
 
     return () => controller.abort();
-  }, [symbol, timeframe, activeIndicators, similarRefreshNonce]);
+  }, [chartEnabled, symbol, timeframe, activeIndicators, similarRefreshNonce]);
 
   // Defer Feed ranking until user visits the Feed tab (avoids contending with initial Home chart)
   const feedEnabled = activeTab === 'for-you' || hasVisitedFeed;
@@ -1466,69 +1512,74 @@ export function App() {
           aria-labelledby="tab-chart"
           hidden={activeTab !== 'chart'}
         >
-            {showOnboarding && (
-              <div className="onboarding-strip">
-                <p className="onboarding-copy">
-                  <strong>Quick start:</strong>
-                  <span>
-                    Inspect a chart, compare Similar setups on the right, then click Like or Dislike
-                    to train your personalized Feed.
-                  </span>
-                </p>
-                <button
-                  type="button"
-                  className="pill-remove"
-                  aria-label="Dismiss quick start hint"
-                  title="Dismiss quick start hint"
-                  onClick={dismissGuide}
-                >
-                  <X size={15} aria-hidden="true" />
-                </button>
-              </div>
-            )}
+          {chartEnabled && (
+            <>
+              {showOnboarding && (
+                <div className="onboarding-strip">
+                  <p className="onboarding-copy">
+                    <strong>Quick start:</strong>
+                    <span>
+                      Inspect a chart, compare Similar setups on the right, then click Like or
+                      Dislike to train your personalized Feed.
+                    </span>
+                  </p>
+                  <button
+                    type="button"
+                    className="pill-remove"
+                    aria-label="Dismiss quick start hint"
+                    title="Dismiss quick start hint"
+                    onClick={dismissGuide}
+                  >
+                    <X size={15} aria-hidden="true" />
+                  </button>
+                </div>
+              )}
 
-            {/* Full-Width Single-Row Looping Index & ETF Strip */}
-            <div className="index-marquee-bar" aria-label="Market indices and ETFs">
-              <div className="index-marquee-viewport">
-                <div className="index-marquee-track">
-                  {[0, 1].map((copyIdx) => (
-                    <div
-                      key={copyIdx}
-                      className="index-marquee-group"
-                      role={copyIdx === 0 ? 'group' : undefined}
-                      aria-label={copyIdx === 0 ? 'Benchmark indices and ETFs' : undefined}
-                      aria-hidden={copyIdx === 1 ? 'true' : undefined}
-                    >
-                      {QUICK_INDICES.map((idx) => {
-                        const info = universeBySymbol.get(idx.symbol);
-                        const isSelected = symbol === idx.symbol;
-                        const up = (info?.change_pct ?? 0) >= 0;
-                        return (
-                          <button
-                            key={`${copyIdx}-${idx.symbol}`}
-                            type="button"
-                            className={`index-chip${isSelected ? ' is-active' : ''}`}
-                            aria-current={copyIdx === 0 && isSelected ? 'true' : undefined}
-                            tabIndex={copyIdx === 1 ? -1 : undefined}
-                            title={`Load ${idx.symbol} chart`}
-                            onClick={() => navigate({ symbol: idx.symbol }, 'push')}
-                          >
-                            <span>{idx.shortLabel}</span>
-                            {info && (
-                              <span className={`num ${up ? 'text-bull' : 'text-bear'}`}>
-                                {formatPct(info.change_pct)}
+              {/* Full-Width Single-Row Looping Index & ETF Strip */}
+              <div className="index-marquee-bar" aria-label="Market indices and ETFs">
+                <div className="index-marquee-viewport">
+                  <div className="index-marquee-track">
+                    {[0, 1].map((copyIdx) => (
+                      <div
+                        key={copyIdx}
+                        className="index-marquee-group"
+                        role={copyIdx === 0 ? 'group' : undefined}
+                        aria-label={copyIdx === 0 ? 'Benchmark indices and ETFs' : undefined}
+                        aria-hidden={copyIdx === 1 ? 'true' : undefined}
+                      >
+                        {QUICK_INDICES.map((idx) => {
+                          const info = universeBySymbol.get(idx.symbol);
+                          const isSelected = symbol === idx.symbol;
+                          const up = (info?.change_pct ?? 0) >= 0;
+                          return (
+                            <button
+                              key={`${copyIdx}-${idx.symbol}`}
+                              type="button"
+                              className={`index-chip${isSelected ? ' is-active' : ''}`}
+                              aria-current={copyIdx === 0 && isSelected ? 'true' : undefined}
+                              tabIndex={copyIdx === 1 ? -1 : undefined}
+                              title={`Load ${idx.symbol} chart`}
+                              onClick={() => navigate({ symbol: idx.symbol }, 'push')}
+                            >
+                              <span>{idx.shortLabel}</span>
+                              <span
+                                className={`index-chip-pct num${
+                                  info ? (up ? ' text-bull' : ' text-bear') : ''
+                                }`}
+                                aria-hidden={info ? undefined : true}
+                              >
+                                {info ? formatPct(info.change_pct) : '\u00A0'}
                               </span>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ))}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="desk-layout">
+              <div className="desk-layout">
               <section className="chart-column" aria-label="Interactive chart workspace">
                 {/* Chart Header + Actions */}
                 <div className="chart-header">
@@ -1790,48 +1841,85 @@ export function App() {
                 )}
 
                 {/* Hero TradingView Candlestick Chart */}
-                <TradingViewChart
-                  ref={chartHandleRef}
-                  symbol={chartData?.symbol ?? symbol}
-                  timeframe={timeframe}
-                  candles={chartData?.candles ?? []}
-                  indicators={chartData?.indicators ?? []}
-                  theme={resolvedTheme}
-                  loading={chartLoading}
-                  overlayActions={
-                    <ChartCanvasActions
-                      className="chart-stage-mobile-actions"
-                      symbol={mainSymbol}
-                      liked={mainLiked}
-                      disliked={mainDisliked}
-                      watchlisted={mainWatchlisted}
-                      feedbackBusy={mainFeedbackBusy}
-                      watchlistBusy={mainWatchlistBusy}
-                      disabled={!chartData}
-                      onLike={() => handleMainFeedback('like')}
-                      onDislike={() => handleMainFeedback('dislike')}
-                      onToggleWatchlist={handleMainWatchlistToggle}
-                      onShare={handleMainShare}
-                    />
+                <Suspense
+                  fallback={
+                    <div className="chart-stage" data-theme={resolvedTheme}>
+                      <div className="tv-chart-host" aria-label="Loading interactive chart">
+                        <div className="chart-loading-overlay">
+                          <div
+                            className="skeleton-chart"
+                            style={{ inlineSize: '100%', blockSize: '100%' }}
+                          />
+                        </div>
+                      </div>
+                    </div>
                   }
-                />
+                >
+                  <TradingViewChart
+                    ref={chartHandleRef}
+                    symbol={chartData?.symbol ?? symbol}
+                    timeframe={timeframe}
+                    candles={chartData?.candles ?? []}
+                    indicators={chartData?.indicators ?? []}
+                    theme={resolvedTheme}
+                    loading={chartLoading}
+                    overlayActions={
+                      <ChartCanvasActions
+                        className="chart-stage-mobile-actions"
+                        symbol={mainSymbol}
+                        liked={mainLiked}
+                        disliked={mainDisliked}
+                        watchlisted={mainWatchlisted}
+                        feedbackBusy={mainFeedbackBusy}
+                        watchlistBusy={mainWatchlistBusy}
+                        disabled={!chartData}
+                        onLike={() => handleMainFeedback('like')}
+                        onDislike={() => handleMainFeedback('dislike')}
+                        onToggleWatchlist={handleMainWatchlistToggle}
+                        onShare={handleMainShare}
+                      />
+                    }
+                  />
+                </Suspense>
               </section>
 
               {/* Right Rail: Similar Setups */}
               <div className="similar-rail-wrap">
-                <SimilarSetupsPanel
-                  querySymbol={symbol}
-                  data={similarData}
-                  loading={similarLoading}
-                  error={similarError}
-                  theme={resolvedTheme}
-                  onRefresh={() => setSimilarRefreshNonce((n) => n + 1)}
-                  onSelectSymbol={handleSelectSimilarSymbol}
-                  onFeedback={handleSimilarFeedback}
-                  pendingFeedbackKey={pendingFeedbackKey}
-                />
+                <Suspense
+                  fallback={
+                    <aside className="similar-rail" aria-label="Loading similar setups">
+                      <div className="rail-header">
+                        <div className="rail-title-row">
+                          <h2 className="section-heading">Similar setups</h2>
+                        </div>
+                      </div>
+                      <div className="similar-list">
+                        {[0, 1, 2, 3].map((idx) => (
+                          <div key={idx} className="skeleton-card">
+                            <div className="skeleton-bar" style={{ inlineSize: '46%' }} />
+                            <div className="skeleton-chart" />
+                          </div>
+                        ))}
+                      </div>
+                    </aside>
+                  }
+                >
+                  <SimilarSetupsPanel
+                    querySymbol={symbol}
+                    data={similarData}
+                    loading={similarLoading}
+                    error={similarError}
+                    theme={resolvedTheme}
+                    onRefresh={() => setSimilarRefreshNonce((n) => n + 1)}
+                    onSelectSymbol={handleSelectSimilarSymbol}
+                    onFeedback={handleSimilarFeedback}
+                    pendingFeedbackKey={pendingFeedbackKey}
+                  />
+                </Suspense>
               </div>
             </div>
+            </>
+          )}
         </div>
 
         <div
@@ -1865,6 +1953,7 @@ export function App() {
                 isActive={activeTab === 'for-you'}
                 data={forYouData}
                 universeBySymbol={universeBySymbol}
+                onEnsureUniverse={ensureFullUniverse}
                 loading={forYouLoading}
                 loadingMore={forYouLoadingMore}
                 hasMore={feedHasMore}

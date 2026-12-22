@@ -7,6 +7,7 @@ export interface StockLogoProps {
   symbol: string | null | undefined;
   size?: StockLogoSize;
   eager?: boolean;
+  fetchPriority?: 'high' | 'low' | 'auto';
   className?: string;
 }
 
@@ -20,6 +21,7 @@ export const StockLogo = memo(function StockLogo({
   symbol,
   size = 'sm',
   eager = false,
+  fetchPriority,
   className,
 }: StockLogoProps) {
   const url = useStockLogoUrl(symbol);
@@ -36,6 +38,7 @@ export const StockLogo = memo(function StockLogo({
         width={px}
         height={px}
         loading={eager ? undefined : 'lazy'}
+        fetchPriority={fetchPriority}
         decoding="async"
         className="stock-logo-img"
         onError={() => markStockLogoFailed(symbol)}

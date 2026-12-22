@@ -1195,6 +1195,40 @@ interface DesktopFeedChartSlotProps {
   theme: ResolvedTheme;
 }
 
+// Stagger desktop TradingView mounts (max 2 charts per frame) so simultaneous
+// IntersectionObserver callbacks never cause a >50ms main-thread Long Task.
+const MAX_CHARTS_PER_FRAME = 2;
+const pendingChartMounts: Array<() => void> = [];
+let mountDrainRaf: number | null = null;
+
+function drainChartMountQueue(): void {
+  mountDrainRaf = null;
+  let remaining = MAX_CHARTS_PER_FRAME;
+  while (remaining > 0 && pendingChartMounts.length > 0) {
+    const task = pendingChartMounts.shift();
+    if (task) {
+      task();
+      remaining -= 1;
+    }
+  }
+  if (pendingChartMounts.length > 0) {
+    mountDrainRaf = requestAnimationFrame(drainChartMountQueue);
+  }
+}
+
+function enqueueChartMount(task: () => void): () => void {
+  pendingChartMounts.push(task);
+  if (mountDrainRaf === null) {
+    mountDrainRaf = requestAnimationFrame(drainChartMountQueue);
+  }
+  return () => {
+    const idx = pendingChartMounts.indexOf(task);
+    if (idx !== -1) {
+      pendingChartMounts.splice(idx, 1);
+    }
+  };
+}
+
 export function DesktopFeedChartSlot({
   isActive,
   symbol,
@@ -1214,16 +1248,37 @@ export function DesktopFeedChartSlot({
     const node = slotRef.current;
     if (!node || !isActive) return;
 
+    let cancelQueuedMount: (() => void) | null = null;
+
     const observer = new IntersectionObserver(
       (entries) => {
         const visible = entries.some((entry) => entry.isIntersecting);
-        setInView(visible);
+        if (visible) {
+          if (!cancelQueuedMount) {
+            cancelQueuedMount = enqueueChartMount(() => {
+              cancelQueuedMount = null;
+              setInView(true);
+            });
+          }
+        } else {
+          if (cancelQueuedMount) {
+            cancelQueuedMount();
+            cancelQueuedMount = null;
+          }
+          setInView(false);
+        }
       },
-      { rootMargin: '400px 0px' },
+      { rootMargin: '160px 0px' },
     );
 
     observer.observe(node);
-    return () => observer.disconnect();
+    return () => {
+      if (cancelQueuedMount) {
+        cancelQueuedMount();
+        cancelQueuedMount = null;
+      }
+      observer.disconnect();
+    };
   }, [isActive]);
 
   const shouldMount = isActive && inView;

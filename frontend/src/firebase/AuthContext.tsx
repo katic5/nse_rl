@@ -32,9 +32,44 @@ import {
 const IS_STATIC_MODE = import.meta.env.VITE_STATIC_MODE === 'true';
 const GUIDE_STORAGE_KEY = 'niftypulse-guide-dismissed';
 const AUTH_PROMPT_SEEN_KEY = 'niftypulse-auth-prompt-seen';
+const AUTH_HINT_STORAGE_KEY = 'niftypulse_auth_hint_v1';
 const ENGAGEMENT_PROMPT_DELAY_MS = 120_000;
 
 let memoryPromptSeen = false;
+
+function readAuthHint(): string | null {
+  try {
+    return window.localStorage.getItem(AUTH_HINT_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeAuthHint(value: '1' | '0' | null): void {
+  try {
+    if (value === null) {
+      window.localStorage.removeItem(AUTH_HINT_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(AUTH_HINT_STORAGE_KEY, value);
+    }
+  } catch {
+    // ignore storage failure
+  }
+}
+
+type IndexedDbProbeResult = 'present' | 'absent' | 'unknown';
+
+async function probeFirebaseIndexedDb(): Promise<IndexedDbProbeResult> {
+  try {
+    if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') {
+      return 'unknown';
+    }
+    const dbs = await indexedDB.databases();
+    return dbs.some((db) => db.name === 'firebaseLocalStorageDb') ? 'present' : 'absent';
+  } catch {
+    return 'unknown';
+  }
+}
 
 function readGuideDismissed(): boolean {
   try {
@@ -140,6 +175,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const userRef = useRef<User | null>(null);
   const authModalOpenRef = useRef(false);
   const watchlistUnsubRef = useRef<(() => void) | null>(null);
+  const authListenerStartedRef = useRef(false);
+  const startAuthListenerRef = useRef<((interactive?: boolean) => void) | null>(null);
+  const interactiveSignInPendingRef = useRef(false);
 
   const stopWatchlistListener = useCallback(() => {
     if (watchlistUnsubRef.current) {
@@ -239,10 +277,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let initialResolved = false;
     let rafId: number | null = null;
     let timerId: number | null = null;
+    let idleId: number | null = null;
+    let idleTimerId: number | null = null;
     let unsubscribe: (() => void) | null = null;
+    authListenerStartedRef.current = false;
 
-    const startAuthListener = () => {
+    const clearDeferredIdle = () => {
+      const win = window as Window & { cancelIdleCallback?: (id: number) => void };
+      if (idleId !== null && typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleId);
+        idleId = null;
+      }
+      if (idleTimerId !== null) {
+        window.clearTimeout(idleTimerId);
+        idleTimerId = null;
+      }
+    };
+
+    const startAuthListener = (interactive = false) => {
       if (!active) return;
+      clearDeferredIdle();
+      if (interactive) {
+        interactiveSignInPendingRef.current = true;
+      }
+      if (authListenerStartedRef.current) return;
+      authListenerStartedRef.current = true;
+
       void import('./auth')
         .then(({ subscribeAuthState }) => {
           if (!active) return;
@@ -257,11 +317,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             setAuthReady(true);
 
             if (nextUser) {
+              writeAuthHint('1');
               markAuthPromptSeen();
               setAuthPromptReason(null);
-              const isNewInteractiveSignIn = initialResolved && previousUid !== nextUser.uid;
+              const isNewInteractiveSignIn =
+                (initialResolved || interactiveSignInPendingRef.current) &&
+                previousUid !== nextUser.uid;
+              interactiveSignInPendingRef.current = false;
               void hydrateForUser(nextUser, isNewInteractiveSignIn, isNewInteractiveSignIn);
             } else {
+              writeAuthHint('0');
               runCounterRef.current += 1;
               stopWatchlistListener();
               clearCloudSession();
@@ -278,10 +343,65 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         })
         .catch(() => {
           if (!active) return;
+          authListenerStartedRef.current = false;
           authReadyRef.current = true;
           setAuthReady(true);
           setSyncState('guest');
         });
+    };
+
+    startAuthListenerRef.current = startAuthListener;
+
+    const finishAsGuest = () => {
+      if (!active || authListenerStartedRef.current) return;
+      authReadyRef.current = true;
+      setAuthReady(true);
+      setSyncState('guest');
+    };
+
+    const scheduleBootCheck = () => {
+      if (!active) return;
+      const hint = readAuthHint();
+      if (hint === '1') {
+        startAuthListener(false);
+        return;
+      }
+      if (hint === '0') {
+        finishAsGuest();
+        return;
+      }
+      // First visit or pre-upgrade returning user: probe IDB non-blockingly before importing firebase-core
+      void probeFirebaseIndexedDb().then((probe) => {
+        if (!active || authListenerStartedRef.current) return;
+        if (probe === 'present') {
+          startAuthListener(false);
+          return;
+        }
+        if (probe === 'absent') {
+          writeAuthHint('0');
+          finishAsGuest();
+          return;
+        }
+        // Browser lacks indexedDB.databases(): run a one-time idle check so returning
+        // signed-in users never silently lose their session; result is cached in localStorage.
+        const win = window as Window & {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+        };
+        if (typeof win.requestIdleCallback === 'function') {
+          idleId = win.requestIdleCallback(
+            () => {
+              idleId = null;
+              startAuthListener(false);
+            },
+            { timeout: 2500 },
+          );
+        } else {
+          idleTimerId = window.setTimeout(() => {
+            idleTimerId = null;
+            startAuthListener(false);
+          }, 1500);
+        }
+      });
     };
 
     if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
@@ -289,18 +409,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         rafId = null;
         timerId = window.setTimeout(() => {
           timerId = null;
-          startAuthListener();
+          scheduleBootCheck();
         }, 0);
       });
     } else {
       timerId = window.setTimeout(() => {
         timerId = null;
-        startAuthListener();
+        scheduleBootCheck();
       }, 0);
     }
 
     return () => {
       active = false;
+      clearDeferredIdle();
+      startAuthListenerRef.current = null;
+      authListenerStartedRef.current = false;
       runCounterRef.current += 1;
       stopWatchlistListener();
       if (
@@ -320,6 +443,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [hydrateForUser, emitNotice, stopWatchlistListener]);
 
   const openAuthModal = useCallback(() => {
+    startAuthListenerRef.current?.(true);
     markAuthPromptSeen();
     setAuthPromptReason(null);
     authModalOpenRef.current = true;
@@ -343,6 +467,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     ) {
       return false;
     }
+    startAuthListenerRef.current?.(true);
     markAuthPromptSeen();
     authModalOpenRef.current = true;
     setAuthPromptReason(reason);
@@ -431,6 +556,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     try {
+      writeAuthHint('0');
       const { signOutUser } = await import('./auth');
       await signOutUser();
     } catch (err) {

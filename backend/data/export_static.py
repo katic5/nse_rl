@@ -7,6 +7,7 @@ import gzip
 import json
 import logging
 import os
+import struct
 import sys
 import time
 from datetime import UTC, date, datetime
@@ -37,11 +38,22 @@ logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 FINANCIALS_SCHEMA_VERSION = 1
+FINANCIALS_SHARD_VERSION = 2
+FINANCIALS_SHARD_COUNT = 16
 BOOTSTRAP_SYMBOL = DEFAULT_SYMBOL
 BOOTSTRAP_TIMEFRAME = "1D"
 BOOTSTRAP_CHART_BARS = 180
 BOOTSTRAP_SIMILAR_LIMIT = 12
 BOOTSTRAP_MINI_BARS = 45
+FEED_BOOTSTRAP_LIMIT = 24
+FEED_BOOTSTRAP_MINI_BARS = 65
+OHLCV_V2_MAGIC = b"NPV2"
+OHLCV_V2_VERSION = 2
+OHLCV_V2_ENCODING = "v2_delta_i32_shuf"
+_FIN_BASIS_LIST: tuple[str, ...] = ("consolidated", "standalone")
+_FIN_SOURCE_LIST: tuple[str, ...] = ("screener", "yfinance", "none")
+_FIN_FORMAT_LIST: tuple[str, ...] = ("cr", "pct", "eps", "ratio")
+_FIN_EMPHASIS_LIST: tuple[str, ...] = ("normal", "subtotal", "total")
 BASE_VECTOR_WEIGHTS: list[float] = [0.55, 0.25, 0.20]
 CANDLE_TAG_KEYS: list[str] = [
     "breakout",
@@ -76,6 +88,7 @@ def _import_engine_components() -> dict[str, Any]:
             UniverseFeatureCache,
             extract_base_features,
         )
+        from backend.engine.recommender import get_taste_profile, recommend_for_you
         from backend.engine.similarity import find_similar
     except ModuleNotFoundError:
         repo_root = str(Path(__file__).resolve().parents[2])
@@ -89,6 +102,7 @@ def _import_engine_components() -> dict[str, Any]:
             UniverseFeatureCache,
             extract_base_features,
         )
+        from backend.engine.recommender import get_taste_profile, recommend_for_you
         from backend.engine.similarity import find_similar
     return {
         "factor_keys": list(FACTOR_KEYS),
@@ -98,6 +112,8 @@ def _import_engine_components() -> dict[str, Any]:
         "UniverseEntry": UniverseEntry,
         "UniverseFeatureCache": UniverseFeatureCache,
         "find_similar": find_similar,
+        "get_taste_profile": get_taste_profile,
+        "recommend_for_you": recommend_for_you,
     }
 
 
@@ -141,6 +157,162 @@ def decode_time_runs(runs: list[int]) -> list[int]:
     return indices
 
 
+def financials_shard_id(symbol: str) -> str:
+    """Return deterministic 16-bucket shard ID ('0'..'f') via FNV-1a 32-bit."""
+    canonical = symbol.strip().upper()
+    h = 0x811C9DC5
+    for byte in canonical.encode("utf-8"):
+        h ^= byte
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return f"{h & 0x0F:x}"
+
+
+def _shuffle_u32_channel(arr: np.ndarray) -> bytes:
+    """Transpose 4-byte elements into 4 contiguous byte planes for higher gzip compression."""
+    n = len(arr)
+    if n == 0:
+        return b""
+    return np.ascontiguousarray(arr.view(np.uint8).reshape(n, 4).T).tobytes()
+
+
+def _unshuffle_u32_channel(buf: memoryview, n: int, dtype: str) -> np.ndarray:
+    """Invert `_shuffle_u32_channel` back into a 1D typed numpy array."""
+    if n == 0:
+        return np.empty(0, dtype=dtype)
+    planes = np.frombuffer(buf, dtype=np.uint8).reshape(4, n)
+    return np.ascontiguousarray(planes.T).view(dtype).reshape(n)
+
+
+def encode_ohlcv_v2(chunks: list[np.ndarray]) -> bytes:
+    """Encode OHLCV chunks into compact v2 delta-paise + byte-shuffled binary format.
+
+    Layout:
+      - 16-byte header: magic 'NPV2' (4B), version=2 (u32), total_bars N (u32), num_symbols S (u32)
+      - S * u32 per-symbol bar counts
+      - 4 byte-shuffled i32 delta channels (d0=O[0]/O[t]-C[t-1], d1=H-max(O,C),
+        d2=min(O,C)-L, d3=C-O) in paise (price * 100)
+      - 1 byte-shuffled f32 volume channel (avoids int32 overflow on high-volume weekly bars)
+    """
+    counts = np.asarray([int(chunk.shape[0]) for chunk in chunks], dtype="<u4")
+    num_symbols = int(len(counts))
+    total_bars = int(counts.sum()) if num_symbols else 0
+    header = struct.pack(
+        "<4sIII",
+        OHLCV_V2_MAGIC,
+        OHLCV_V2_VERSION,
+        total_bars,
+        num_symbols,
+    )
+    if total_bars == 0:
+        return header + counts.tobytes()
+
+    d0 = np.empty(total_bars, dtype="<i4")
+    d1 = np.empty(total_bars, dtype="<i4")
+    d2 = np.empty(total_bars, dtype="<i4")
+    d3 = np.empty(total_bars, dtype="<i4")
+    vol = np.empty(total_bars, dtype="<f4")
+
+    pos = 0
+    for chunk in chunks:
+        cnt = int(chunk.shape[0])
+        if cnt == 0:
+            continue
+        mat64 = np.nan_to_num(
+            np.asarray(chunk, dtype=np.float64),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        o = np.rint(mat64[:, 0] * 100.0).astype("<i4")
+        h = np.rint(mat64[:, 1] * 100.0).astype("<i4")
+        l_arr = np.rint(mat64[:, 2] * 100.0).astype("<i4")
+        cl = np.rint(mat64[:, 3] * 100.0).astype("<i4")
+
+        d0[pos] = o[0]
+        if cnt > 1:
+            d0[pos + 1 : pos + cnt] = o[1:] - cl[:-1]
+        hi_oc = np.maximum(o, cl)
+        lo_oc = np.minimum(o, cl)
+        d1[pos : pos + cnt] = h - hi_oc
+        d2[pos : pos + cnt] = lo_oc - l_arr
+        d3[pos : pos + cnt] = cl - o
+        vol[pos : pos + cnt] = mat64[:, 4].astype("<f4")
+        pos += cnt
+
+    return b"".join(
+        (
+            header,
+            counts.tobytes(),
+            _shuffle_u32_channel(d0),
+            _shuffle_u32_channel(d1),
+            _shuffle_u32_channel(d2),
+            _shuffle_u32_channel(d3),
+            _shuffle_u32_channel(vol),
+        )
+    )
+
+
+def decode_ohlcv_v2(payload: bytes) -> np.ndarray:
+    """Decode `encode_ohlcv_v2` payload back into an (N, 5) Float32 OHLCV matrix."""
+    if len(payload) < 16:
+        raise ValueError("OHLCV v2 payload too short for header.")
+    magic, version, total_bars, num_symbols = struct.unpack_from("<4sIII", payload, 0)
+    if magic != OHLCV_V2_MAGIC or version != OHLCV_V2_VERSION:
+        raise ValueError(f"Unsupported OHLCV v2 header: magic={magic!r} version={version}")
+    counts_end = 16 + num_symbols * 4
+    expected_len = counts_end + total_bars * 20
+    if len(payload) != expected_len:
+        raise ValueError(
+            f"OHLCV v2 byte length mismatch: got {len(payload)}, expected {expected_len}"
+        )
+    if total_bars == 0:
+        return np.empty((0, 5), dtype="<f4")
+
+    view = memoryview(payload)
+    counts = np.frombuffer(view[16:counts_end], dtype="<u4")
+    if int(counts.sum()) != total_bars:
+        raise ValueError("OHLCV v2 symbol bar counts do not sum to total_bars.")
+
+    ch_bytes = total_bars * 4
+    d0 = _unshuffle_u32_channel(view[counts_end : counts_end + ch_bytes], total_bars, "<i4")
+    d1 = _unshuffle_u32_channel(
+        view[counts_end + ch_bytes : counts_end + 2 * ch_bytes], total_bars, "<i4"
+    )
+    d2 = _unshuffle_u32_channel(
+        view[counts_end + 2 * ch_bytes : counts_end + 3 * ch_bytes], total_bars, "<i4"
+    )
+    d3 = _unshuffle_u32_channel(
+        view[counts_end + 3 * ch_bytes : counts_end + 4 * ch_bytes], total_bars, "<i4"
+    )
+    vol = _unshuffle_u32_channel(
+        view[counts_end + 4 * ch_bytes : counts_end + 5 * ch_bytes], total_bars, "<f4"
+    )
+
+    out = np.empty((total_bars, 5), dtype="<f4")
+    pos = 0
+    for cnt_u32 in counts:
+        cnt = int(cnt_u32)
+        if cnt == 0:
+            continue
+        prev_c = 0
+        for k in range(cnt):
+            idx = pos + k
+            o_int = int(d0[idx]) if k == 0 else prev_c + int(d0[idx])
+            c_int = o_int + int(d3[idx])
+            hi_oc = o_int if o_int >= c_int else c_int
+            lo_oc = o_int if o_int <= c_int else c_int
+            h_int = hi_oc + int(d1[idx])
+            l_int = lo_oc - int(d2[idx])
+            prev_c = c_int
+            out[idx, 0] = o_int / 100.0
+            out[idx, 1] = h_int / 100.0
+            out[idx, 2] = l_int / 100.0
+            out[idx, 3] = c_int / 100.0
+        pos += cnt
+    out[:, 4] = vol
+    return out
+
+
 def _write_bytes_atomic(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp")
@@ -161,6 +333,7 @@ def _export_timeframe(
     tf_lower = tf_upper.lower()
     bin_name = f"ohlcv_{tf_lower}.bin"
     bin_gz_name = f"{bin_name}.gz"
+    bin_v2_gz_name = f"ohlcv_{tf_lower}_v2.bin.gz"
     json_name = f"tf_{tf_lower}.json"
 
     all_dfs = store.get_all_ohlcv(timeframe=tf_upper, bars=max_bars, min_bars=2)
@@ -183,8 +356,9 @@ def _export_timeframe(
     sorted_times: list[str | int] = sorted(unique_times)
     time_to_idx: dict[str | int, int] = {t: i for i, t in enumerate(sorted_times)}
 
-    # Second pass: pack Float32 OHLCV chunks and compute ChartBaseFeatures
+    # Second pass: pack Float32 OHLCV chunks, v2 delta-paise chunks, and compute ChartBaseFeatures
     bin_chunks: list[np.ndarray] = []
+    v2_chunks: list[np.ndarray] = []
     symbol_entries: list[dict[str, Any]] = []
     bases_by_sym: dict[str, Any] = {}
     offset = 0
@@ -202,14 +376,15 @@ def _export_timeframe(
         if retain_artifacts:
             bases_by_sym[sym] = feats
 
-        ohlcv_mat = df[OHLCV_COLUMNS[1:]].to_numpy(dtype="<f4", copy=True)
-        ohlcv_mat = np.ascontiguousarray(ohlcv_mat, dtype="<f4")
+        ohlcv_f64 = df[OHLCV_COLUMNS[1:]].to_numpy(dtype=np.float64, copy=False)
+        ohlcv_mat = np.ascontiguousarray(ohlcv_f64, dtype="<f4")
         count = int(ohlcv_mat.shape[0])
 
         time_indices = [time_to_idx[t] for t in formatted_times_by_sym[sym]]
         time_runs = encode_time_runs(time_indices)
 
         bin_chunks.append(ohlcv_mat)
+        v2_chunks.append(ohlcv_f64)
         symbol_entries.append(
             {
                 "symbol": sym,
@@ -246,11 +421,15 @@ def _export_timeframe(
         bin_bytes = b""
 
     bin_gz_bytes = gzip.compress(bin_bytes, compresslevel=9, mtime=0)
+    bin_v2_bytes = encode_ohlcv_v2(v2_chunks)
+    bin_v2_gz_bytes = gzip.compress(bin_v2_bytes, compresslevel=9, mtime=0)
 
     tf_payload: dict[str, Any] = {
         "version": SCHEMA_VERSION,
         "timeframe": tf_upper,
         "binary_file": bin_name,
+        "binary_v2_file": bin_v2_gz_name,
+        "ohlcv_encoding": OHLCV_V2_ENCODING,
         "stride": 5,
         "fields": OHLCV_COLUMNS[1:],
         "total_bars": offset,
@@ -269,9 +448,11 @@ def _export_timeframe(
 
     bin_path = out_dir / bin_name
     bin_gz_path = out_dir / bin_gz_name
+    bin_v2_gz_path = out_dir / bin_v2_gz_name
     json_path = out_dir / json_name
     _write_bytes_atomic(bin_path, bin_bytes)
     _write_bytes_atomic(bin_gz_path, bin_gz_bytes)
+    _write_bytes_atomic(bin_v2_gz_path, bin_v2_gz_bytes)
     _write_bytes_atomic(json_path, json_bytes)
 
     result: dict[str, Any] = {
@@ -291,6 +472,10 @@ def _export_timeframe(
             bin_gz_name: {
                 "raw_bytes": len(bin_gz_bytes),
                 "gzip_bytes": len(bin_gz_bytes),
+            },
+            bin_v2_gz_name: {
+                "raw_bytes": len(bin_v2_gz_bytes),
+                "gzip_bytes": len(bin_v2_gz_bytes),
             },
         },
     }
@@ -430,6 +615,83 @@ def _build_index_strip(universe_infos: list[SymbolInfo]) -> list[dict[str, Any]]
     ]
 
 
+def _build_1d_feature_index(
+    universe_infos: list[SymbolInfo],
+    artifacts_1d: dict[str, Any],
+    engine: dict[str, Any],
+) -> tuple[Any, Any] | tuple[None, None]:
+    """Build a shared 1D TimeframeFeatureIndex and PrebuiltFeatureCache for bootstrap exports."""
+    info_by_symbol = {info.symbol: info for info in universe_infos}
+    ordered_symbols: list[str] = artifacts_1d["ordered_symbols"]
+    all_dfs: dict[str, pd.DataFrame] = artifacts_1d["all_dfs"]
+    bases_by_sym: dict[str, Any] = artifacts_1d["bases_by_sym"]
+
+    factor_keys: list[str] = engine["factor_keys"]
+    TimeframeFeatureIndex = engine["TimeframeFeatureIndex"]
+    UniverseEntry = engine["UniverseEntry"]
+    UniverseFeatureCache = engine["UniverseFeatureCache"]
+
+    idx_symbols: list[str] = []
+    idx_meta: list[Any] = []
+    idx_bases: list[Any] = []
+    for sym in ordered_symbols:
+        df = all_dfs.get(sym)
+        base = bases_by_sym.get(sym)
+        if df is None or base is None or len(df) < 5:
+            continue
+        info = info_by_symbol.get(sym)
+        idx_symbols.append(sym)
+        idx_meta.append(
+            UniverseEntry(
+                symbol=sym,
+                name=info.name if info else sym,
+                sector=info.sector if info else "Other",
+                industry=info.industry if info else "Other",
+                asset_type=info.asset_type if info else "stock",
+                df=df,
+            )
+        )
+        idx_bases.append(base)
+
+    if not idx_symbols:
+        return None, None
+
+    traj_mat = np.vstack([b.traj_vector for b in idx_bases])
+    morph_mat = np.vstack([b.morph_vector for b in idx_bases])
+    regime_mat = np.vstack([b.regime_vector for b in idx_bases])
+    base_mat = np.vstack([b.base_vector for b in idx_bases])
+    factor_mat = np.asarray(
+        [[b.factor_scores[k] for k in factor_keys] for b in idx_bases],
+        dtype=np.float64,
+    )
+    closes = np.asarray([b.last_close for b in idx_bases], dtype=np.float64)
+
+    tf_index = TimeframeFeatureIndex(
+        timeframe=BOOTSTRAP_TIMEFRAME,
+        symbols=idx_symbols,
+        symbol_to_idx={s: i for i, s in enumerate(idx_symbols)},
+        meta=idx_meta,
+        bases=idx_bases,
+        traj_unit=_normalize_rows(traj_mat),
+        morph_unit=_normalize_rows(morph_mat),
+        regime_unit=_normalize_rows(regime_mat),
+        regime_raw=regime_mat,
+        base_unit=_normalize_rows(base_mat),
+        factor_matrix=factor_mat,
+        last_closes=closes,
+    )
+
+    class _PrebuiltFeatureCache(UniverseFeatureCache):
+        def __init__(self, prebuilt: Any) -> None:
+            super().__init__()
+            self._prebuilt = {prebuilt.timeframe: prebuilt}
+
+        def get_timeframe_index(self, timeframe: str) -> Any:
+            return self._prebuilt.get(timeframe)
+
+    return tf_index, _PrebuiltFeatureCache(tf_index)
+
+
 def _build_bootstrap_payload(
     *,
     generated_at: str,
@@ -437,11 +699,12 @@ def _build_bootstrap_payload(
     universe_infos: list[SymbolInfo],
     artifacts_1d: dict[str, Any],
     engine: dict[str, Any],
+    prebuilt_index: tuple[Any, Any] | None = None,
+    financials_last_sync: str | None = None,
 ) -> dict[str, Any]:
     info_by_symbol = {info.symbol: info for info in universe_infos}
     index_strip = _build_index_strip(universe_infos)
 
-    ordered_symbols: list[str] = artifacts_1d["ordered_symbols"]
     all_dfs: dict[str, pd.DataFrame] = artifacts_1d["all_dfs"]
     bases_by_sym: dict[str, Any] = artifacts_1d["bases_by_sym"]
     formatted_times_by_sym: dict[str, list[str | int]] = artifacts_1d[
@@ -476,74 +739,23 @@ def _build_bootstrap_payload(
         }
 
         if len(query_df) >= 5:
-            factor_keys: list[str] = engine["factor_keys"]
-            TimeframeFeatureIndex = engine["TimeframeFeatureIndex"]
-            UniverseEntry = engine["UniverseEntry"]
-            UniverseFeatureCache = engine["UniverseFeatureCache"]
-            find_similar = engine["find_similar"]
-
-            idx_symbols: list[str] = []
-            idx_meta: list[Any] = []
-            idx_bases: list[Any] = []
-            for sym in ordered_symbols:
-                df = all_dfs.get(sym)
-                base = bases_by_sym.get(sym)
-                if df is None or base is None or len(df) < 5:
-                    continue
-                info = info_by_symbol.get(sym)
-                idx_symbols.append(sym)
-                idx_meta.append(
-                    UniverseEntry(
-                        symbol=sym,
-                        name=info.name if info else sym,
-                        sector=info.sector if info else "Other",
-                        industry=info.industry if info else "Other",
-                        asset_type=info.asset_type if info else "stock",
-                        df=df,
-                    )
-                )
-                idx_bases.append(base)
-
-            if BOOTSTRAP_SYMBOL in idx_symbols:
-                traj_mat = np.vstack([b.traj_vector for b in idx_bases])
-                morph_mat = np.vstack([b.morph_vector for b in idx_bases])
-                regime_mat = np.vstack([b.regime_vector for b in idx_bases])
-                base_mat = np.vstack([b.base_vector for b in idx_bases])
-                factor_mat = np.asarray(
-                    [[b.factor_scores[k] for k in factor_keys] for b in idx_bases],
-                    dtype=np.float64,
-                )
-                closes = np.asarray([b.last_close for b in idx_bases], dtype=np.float64)
-
-                tf_index = TimeframeFeatureIndex(
-                    timeframe=BOOTSTRAP_TIMEFRAME,
-                    symbols=idx_symbols,
-                    symbol_to_idx={s: i for i, s in enumerate(idx_symbols)},
-                    meta=idx_meta,
-                    bases=idx_bases,
-                    traj_unit=_normalize_rows(traj_mat),
-                    morph_unit=_normalize_rows(morph_mat),
-                    regime_unit=_normalize_rows(regime_mat),
-                    regime_raw=regime_mat,
-                    base_unit=_normalize_rows(base_mat),
-                    factor_matrix=factor_mat,
-                    last_closes=closes,
-                )
-
-                class _PrebuiltFeatureCache(UniverseFeatureCache):
-                    def __init__(self, prebuilt: Any) -> None:
-                        super().__init__()
-                        self._prebuilt = {prebuilt.timeframe: prebuilt}
-
-                    def get_timeframe_index(self, timeframe: str) -> Any:
-                        return self._prebuilt.get(timeframe)
-
+            tf_index, prebuilt_cache = (
+                prebuilt_index
+                if prebuilt_index is not None
+                else _build_1d_feature_index(universe_infos, artifacts_1d, engine)
+            )
+            if (
+                tf_index is not None
+                and prebuilt_cache is not None
+                and BOOTSTRAP_SYMBOL in tf_index.symbol_to_idx
+            ):
+                find_similar = engine["find_similar"]
                 sim_res = find_similar(
                     query_symbol=BOOTSTRAP_SYMBOL,
                     timeframe=BOOTSTRAP_TIMEFRAME,
                     active_indicators=[],
                     limit=BOOTSTRAP_SIMILAR_LIMIT,
-                    cache=_PrebuiltFeatureCache(tf_index),
+                    cache=prebuilt_cache,
                 )
 
                 matches: list[dict[str, Any]] = []
@@ -606,10 +818,121 @@ def _build_bootstrap_payload(
     return {
         "version": SCHEMA_VERSION,
         "generated_at": generated_at,
+        "bhavcopy_last_sync": health_payload.get("bhavcopy_last_sync"),
+        "financials_last_sync": financials_last_sync,
         "health": health_payload,
         "index_strip": index_strip,
         "default_chart": default_chart,
         "default_similar": default_similar,
+    }
+
+
+def _build_feed_bootstrap_payload(
+    *,
+    generated_at: str,
+    health_payload: dict[str, Any],
+    universe_infos: list[SymbolInfo],
+    artifacts_1d: dict[str, Any],
+    engine: dict[str, Any],
+    prebuilt_index: tuple[Any, Any] | None = None,
+    financials_last_sync: str | None = None,
+) -> dict[str, Any]:
+    """Precompute cold-start top-24 1D Feed payload for instant `/#feed/1D` first paint."""
+    index_strip = _build_index_strip(universe_infos)
+    all_dfs: dict[str, pd.DataFrame] = artifacts_1d["all_dfs"]
+    formatted_times_by_sym: dict[str, list[str | int]] = artifacts_1d[
+        "formatted_times_by_sym"
+    ]
+
+    tf_index, prebuilt_cache = (
+        prebuilt_index
+        if prebuilt_index is not None
+        else _build_1d_feature_index(universe_infos, artifacts_1d, engine)
+    )
+
+    if tf_index is not None and prebuilt_cache is not None:
+        recommend_for_you = engine["recommend_for_you"]
+        raw_feed = recommend_for_you(
+            feedback_snapshots=[],
+            timeframe=BOOTSTRAP_TIMEFRAME,
+            limit=FEED_BOOTSTRAP_LIMIT,
+            mode="all",
+            offset=0,
+            cache=prebuilt_cache,
+        )
+        items: list[dict[str, Any]] = []
+        for raw in raw_feed.get("items", []):
+            cand_sym = str(raw["symbol"])
+            cand_df = all_dfs.get(cand_sym)
+            mini_candles = (
+                _df_to_compact_candles(
+                    cand_df,
+                    timeframe=BOOTSTRAP_TIMEFRAME,
+                    tail_bars=FEED_BOOTSTRAP_MINI_BARS,
+                    formatted_times=formatted_times_by_sym.get(cand_sym),
+                )
+                if cand_df is not None and not cand_df.empty
+                else []
+            )
+            raw_factors = raw.get("factor_scores") or {}
+            items.append(
+                {
+                    "symbol": cand_sym,
+                    "name": str(raw["name"]),
+                    "sector": str(raw["sector"]),
+                    "asset_type": str(raw["asset_type"]),
+                    "timeframe": BOOTSTRAP_TIMEFRAME,
+                    "window_end": str(raw["window_end"]),
+                    "affinity_score": _round_float(raw["affinity_score"], 1),
+                    "recommendation_type": str(raw["recommendation_type"]),
+                    "cluster_id": raw.get("cluster_id"),
+                    "cluster_label": raw.get("cluster_label"),
+                    "probe_hypothesis": raw.get("probe_hypothesis"),
+                    "explanation": str(raw["explanation"]),
+                    "reasons": [str(r) for r in raw.get("reasons", [])],
+                    "factor_scores": {
+                        str(k): _round_float(v, 4) for k, v in raw_factors.items()
+                    },
+                    "last_close": _round_float(raw["last_close"], 4),
+                    "change_pct": _round_float(raw["change_pct"], 3),
+                    "near_52w_high_pct": _round_float(raw["near_52w_high_pct"], 3),
+                    "mini_candles": mini_candles,
+                    "mini_indicators": [],
+                    "current_feedback": None,
+                }
+            )
+        feed_payload: dict[str, Any] = {
+            "timeframe": BOOTSTRAP_TIMEFRAME,
+            "mode": "all",
+            "items": items,
+            "total_eligible": int(raw_feed.get("total_eligible", len(items))),
+            "offset": 0,
+            "has_more": bool(raw_feed.get("has_more", False)),
+            "taste_profile": raw_feed["taste_profile"],
+            "compute_ms": _round_float(raw_feed.get("compute_ms", 0.0), 2),
+        }
+    else:
+        get_taste_profile = engine["get_taste_profile"]
+        feed_payload = {
+            "timeframe": BOOTSTRAP_TIMEFRAME,
+            "mode": "all",
+            "items": [],
+            "total_eligible": 0,
+            "offset": 0,
+            "has_more": False,
+            "taste_profile": get_taste_profile([]),
+            "compute_ms": 0.0,
+        }
+
+    return {
+        "version": SCHEMA_VERSION,
+        "generated_at": generated_at,
+        "bhavcopy_last_sync": health_payload.get("bhavcopy_last_sync"),
+        "financials_last_sync": financials_last_sync,
+        "financials_shards": True,
+        "health": health_payload,
+        "index_strip": index_strip,
+        "feed": feed_payload,
     }
 
 
@@ -650,6 +973,188 @@ def _build_financials_payload(
         "count": len(statements),
         "items": statements,
     }
+
+
+def _encode_enum(value: Any, table: tuple[str, ...]) -> int | str:
+    s = str(value) if value is not None else table[0]
+    try:
+        return table.index(s)
+    except ValueError:
+        return s
+
+
+def _decode_enum(code: Any, table: tuple[str, ...]) -> str:
+    if isinstance(code, int) and 0 <= code < len(table):
+        return table[code]
+    if isinstance(code, str) and code:
+        return code
+    return table[0]
+
+
+def _intern_str(val: str, tbl: list[str], mapping: dict[str, int]) -> int:
+    idx = mapping.get(val)
+    if idx is None:
+        idx = len(tbl)
+        tbl.append(val)
+        mapping[val] = idx
+    return idx
+
+
+def _build_single_financials_shard(
+    shard_id: str,
+    entries: list[tuple[str, dict[str, Any]]],
+    *,
+    generated_at: str,
+    last_sync: str | None,
+) -> dict[str, Any]:
+    """Encode a single bucket of financial statements into compact dictionary-encoded format."""
+    keys_tbl: list[str] = []
+    key_to_idx: dict[str, int] = {}
+    labels_tbl: list[str] = []
+    label_to_idx: dict[str, int] = {}
+    years_tbl: list[str] = []
+    year_to_idx: dict[str, int] = {}
+    units_tbl: list[str] = []
+    unit_to_idx: dict[str, int] = {}
+
+    def _encode_table(tbl_obj: Any) -> list[Any] | None:
+        if not isinstance(tbl_obj, dict):
+            return None
+        t_basis = _encode_enum(tbl_obj.get("basis", "consolidated"), _FIN_BASIS_LIST)
+        t_unit = _intern_str(str(tbl_obj.get("unit") or "₹ Cr"), units_tbl, unit_to_idx)
+        y_indices = [
+            _intern_str(str(yr), years_tbl, year_to_idx)
+            for yr in (tbl_obj.get("years") or [])
+        ]
+        rows_out: list[list[Any]] = []
+        for row in tbl_obj.get("rows") or []:
+            if not isinstance(row, dict):
+                continue
+            k_idx = _intern_str(str(row.get("key") or ""), keys_tbl, key_to_idx)
+            l_idx = _intern_str(str(row.get("label") or ""), labels_tbl, label_to_idx)
+            fmt_code = _encode_enum(row.get("format", "cr"), _FIN_FORMAT_LIST)
+            emph_code = _encode_enum(row.get("emphasis", "normal"), _FIN_EMPHASIS_LIST)
+            vals = [
+                None if (v is None or (isinstance(v, float) and not np.isfinite(v))) else v
+                for v in (row.get("values") or [])
+            ]
+            rows_out.append([k_idx, l_idx, fmt_code, emph_code, vals])
+        return [t_basis, t_unit, y_indices, rows_out]
+
+    compact_items: dict[str, dict[str, Any]] = {}
+    for sym, rec in entries:
+        item_out: dict[str, Any] = {
+            "b": _encode_enum(rec.get("basis", "consolidated"), _FIN_BASIS_LIST),
+            "u": _intern_str(str(rec.get("unit") or "₹ Cr"), units_tbl, unit_to_idx),
+            "s": _encode_enum(rec.get("source", "none"), _FIN_SOURCE_LIST),
+            "t": rec.get("updated_at"),
+        }
+        pl = _encode_table(rec.get("profit_loss"))
+        bs = _encode_table(rec.get("balance_sheet"))
+        cf = _encode_table(rec.get("cash_flow"))
+        if pl is not None:
+            item_out["pl"] = pl
+        if bs is not None:
+            item_out["bs"] = bs
+        if cf is not None:
+            item_out["cf"] = cf
+        compact_items[sym] = item_out
+
+    return {
+        "v": FINANCIALS_SHARD_VERSION,
+        "shard": shard_id,
+        "generated_at": generated_at,
+        "financials_last_sync": last_sync,
+        "k": keys_tbl,
+        "l": labels_tbl,
+        "y": years_tbl,
+        "u": units_tbl,
+        "items": compact_items,
+    }
+
+
+def _build_financials_shards(
+    statements: dict[str, dict[str, Any]],
+    *,
+    generated_at: str,
+    last_sync: str | None,
+) -> dict[str, dict[str, Any]]:
+    """Partition financial statements into 16 compact dictionary-encoded shards ('0'..'f')."""
+    buckets: dict[str, list[tuple[str, dict[str, Any]]]] = {
+        f"{i:x}": [] for i in range(FINANCIALS_SHARD_COUNT)
+    }
+    for sym in sorted(statements):
+        rec = statements[sym]
+        if not isinstance(rec, dict):
+            continue
+        buckets[financials_shard_id(sym)].append((sym, rec))
+
+    return {
+        shard_id: _build_single_financials_shard(
+            shard_id,
+            entries,
+            generated_at=generated_at,
+            last_sync=last_sync,
+        )
+        for shard_id, entries in buckets.items()
+    }
+
+
+def decode_financials_shard(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Expand a compact v2 financials shard back into canonical FinancialStatementsRecord dicts."""
+    keys_tbl: list[str] = payload.get("k") or []
+    labels_tbl: list[str] = payload.get("l") or []
+    years_tbl: list[str] = payload.get("y") or []
+    units_tbl: list[str] = payload.get("u") or ["₹ Cr"]
+
+    def _decode_table(raw_tbl: Any) -> dict[str, Any] | None:
+        if not isinstance(raw_tbl, list) or len(raw_tbl) < 4:
+            return None
+        t_basis = _decode_enum(raw_tbl[0], _FIN_BASIS_LIST)
+        u_idx = raw_tbl[1]
+        t_unit = (
+            units_tbl[u_idx]
+            if isinstance(u_idx, int) and 0 <= u_idx < len(units_tbl)
+            else str(u_idx or "₹ Cr")
+        )
+        years = [years_tbl[i] for i in raw_tbl[2]]
+        rows: list[dict[str, Any]] = []
+        for r in raw_tbl[3]:
+            rows.append(
+                {
+                    "key": keys_tbl[r[0]],
+                    "label": labels_tbl[r[1]],
+                    "format": _decode_enum(r[2], _FIN_FORMAT_LIST),
+                    "emphasis": _decode_enum(r[3], _FIN_EMPHASIS_LIST),
+                    "values": list(r[4]),
+                }
+            )
+        return {
+            "basis": t_basis,
+            "unit": t_unit,
+            "years": years,
+            "rows": rows,
+        }
+
+    out: dict[str, dict[str, Any]] = {}
+    for sym, rec in (payload.get("items") or {}).items():
+        u_idx = rec.get("u", 0)
+        unit = (
+            units_tbl[u_idx]
+            if isinstance(u_idx, int) and 0 <= u_idx < len(units_tbl)
+            else str(u_idx or "₹ Cr")
+        )
+        out[sym] = {
+            "symbol": sym,
+            "basis": _decode_enum(rec.get("b", 0), _FIN_BASIS_LIST),
+            "unit": unit,
+            "profit_loss": _decode_table(rec.get("pl")),
+            "balance_sheet": _decode_table(rec.get("bs")),
+            "cash_flow": _decode_table(rec.get("cf")),
+            "source": _decode_enum(rec.get("s", 2), _FIN_SOURCE_LIST),
+            "updated_at": rec.get("t"),
+        }
+    return out
 
 
 def _parse_cli_target_date(raw_date: date | str | None) -> date | None:
@@ -828,10 +1333,14 @@ def export_static_bundle(
             "files": {},
             "bootstrap_bytes": 0,
             "bootstrap_gzip_bytes": 0,
+            "feed_bootstrap_bytes": 0,
+            "feed_bootstrap_gzip_bytes": 0,
             "fundamentals_bytes": 0,
             "fundamentals_gzip_bytes": 0,
             "financials_bytes": 0,
             "financials_gzip_bytes": 0,
+            "financials_shards_bytes": 0,
+            "financials_shards_gzip_bytes": 0,
             "total_raw_bytes": 0,
             "total_gzip_bytes": 0,
             "total_raw_mb": 0.0,
@@ -849,6 +1358,11 @@ def export_static_bundle(
     factor_labels: dict[str, str] = engine["factor_labels"]
     extract_base_features = engine["extract_base_features"]
     generated_at = datetime.now(UTC).isoformat()
+    financials_last_sync = (
+        store.get_financials_last_sync()
+        if hasattr(store, "get_financials_last_sync")
+        else None
+    )
 
     health_payload: dict[str, Any] = {
         "status": health_raw["status"],
@@ -883,6 +1397,9 @@ def export_static_bundle(
     meta_payload: dict[str, Any] = {
         "version": SCHEMA_VERSION,
         "generated_at": generated_at,
+        "bhavcopy_last_sync": health_payload["bhavcopy_last_sync"],
+        "financials_last_sync": financials_last_sync,
+        "financials_shards": True,
         "health": health_payload,
         "index_strip_symbols": list(INDEX_STRIP_SYMBOLS),
         "factor_keys": factor_keys,
@@ -921,18 +1438,26 @@ def export_static_bundle(
         }
         file_stats.update(tf_res["files"])
 
+    resolved_artifacts_1d = artifacts_1d or {
+        "ordered_symbols": [],
+        "all_dfs": {},
+        "bases_by_sym": {},
+        "formatted_times_by_sym": {},
+    }
+    prebuilt_1d_index = _build_1d_feature_index(
+        universe_infos=universe_infos,
+        artifacts_1d=resolved_artifacts_1d,
+        engine=engine,
+    )
+
     bootstrap_payload = _build_bootstrap_payload(
         generated_at=generated_at,
         health_payload=health_payload,
         universe_infos=universe_infos,
-        artifacts_1d=artifacts_1d
-        or {
-            "ordered_symbols": [],
-            "all_dfs": {},
-            "bases_by_sym": {},
-            "formatted_times_by_sym": {},
-        },
+        artifacts_1d=resolved_artifacts_1d,
         engine=engine,
+        prebuilt_index=prebuilt_1d_index,
+        financials_last_sync=financials_last_sync,
     )
     bootstrap_bytes = json.dumps(
         bootstrap_payload,
@@ -945,6 +1470,28 @@ def export_static_bundle(
     file_stats["bootstrap.json"] = {
         "raw_bytes": len(bootstrap_bytes),
         "gzip_bytes": bootstrap_gzip_bytes,
+    }
+
+    feed_bootstrap_payload = _build_feed_bootstrap_payload(
+        generated_at=generated_at,
+        health_payload=health_payload,
+        universe_infos=universe_infos,
+        artifacts_1d=resolved_artifacts_1d,
+        engine=engine,
+        prebuilt_index=prebuilt_1d_index,
+        financials_last_sync=financials_last_sync,
+    )
+    feed_bootstrap_bytes = json.dumps(
+        feed_bootstrap_payload,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    feed_bootstrap_gzip_bytes = len(gzip.compress(feed_bootstrap_bytes, compresslevel=6))
+    _write_bytes_atomic(target_out / "feed_bootstrap.json", feed_bootstrap_bytes)
+    file_stats["feed_bootstrap.json"] = {
+        "raw_bytes": len(feed_bootstrap_bytes),
+        "gzip_bytes": feed_bootstrap_gzip_bytes,
     }
 
     fundamentals_payload = _build_fundamentals_payload(store, generated_at=generated_at)
@@ -975,6 +1522,30 @@ def export_static_bundle(
         "gzip_bytes": financials_gzip_bytes,
     }
 
+    financials_shards = _build_financials_shards(
+        financials_payload["items"],
+        generated_at=generated_at,
+        last_sync=financials_payload.get("financials_last_sync"),
+    )
+    financials_shards_bytes = 0
+    financials_shards_gzip_bytes = 0
+    for shard_id, shard_payload in financials_shards.items():
+        shard_bytes = json.dumps(
+            shard_payload,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        shard_gzip_bytes = len(gzip.compress(shard_bytes, compresslevel=6))
+        rel_name = f"financials/b_{shard_id}.json"
+        _write_bytes_atomic(target_out / rel_name, shard_bytes)
+        file_stats[rel_name] = {
+            "raw_bytes": len(shard_bytes),
+            "gzip_bytes": shard_gzip_bytes,
+        }
+        financials_shards_bytes += len(shard_bytes)
+        financials_shards_gzip_bytes += shard_gzip_bytes
+
     total_raw = sum(v["raw_bytes"] for v in file_stats.values())
     total_gzip = sum(
         v["gzip_bytes"] for name, v in file_stats.items() if not name.endswith(".gz")
@@ -999,10 +1570,14 @@ def export_static_bundle(
         "files": file_stats,
         "bootstrap_bytes": len(bootstrap_bytes),
         "bootstrap_gzip_bytes": bootstrap_gzip_bytes,
+        "feed_bootstrap_bytes": len(feed_bootstrap_bytes),
+        "feed_bootstrap_gzip_bytes": feed_bootstrap_gzip_bytes,
         "fundamentals_bytes": len(fundamentals_bytes),
         "fundamentals_gzip_bytes": fundamentals_gzip_bytes,
         "financials_bytes": len(financials_bytes),
         "financials_gzip_bytes": financials_gzip_bytes,
+        "financials_shards_bytes": financials_shards_bytes,
+        "financials_shards_gzip_bytes": financials_shards_gzip_bytes,
         "total_raw_bytes": total_raw,
         "total_gzip_bytes": total_gzip,
         "total_raw_mb": round(total_raw / (1024 * 1024), 3),

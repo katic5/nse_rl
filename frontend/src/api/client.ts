@@ -391,14 +391,34 @@ export const api = {
     return request<FinancialsBundleResponse>('/financials', { signal });
   },
 
-  getFinancials(
+  async getFinancials(
     symbol: string,
     signal?: AbortSignal,
   ): Promise<FinancialStatementsRecord | null> {
     if (IS_STATIC_MODE) return staticApi.getFinancials(symbol);
-    return request<FinancialStatementsRecord>(`/financials/${encodeURIComponent(symbol)}`, {
-      signal,
-    });
+    try {
+      return await request<FinancialStatementsRecord>(
+        `/financials/${encodeURIComponent(symbol)}`,
+        { signal },
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        return null;
+      }
+      throw err;
+    }
+  },
+
+  prefetchFundamentals(): void {
+    if (IS_STATIC_MODE) {
+      staticApi.prefetchFundamentals();
+    }
+  },
+
+  prefetchFinancialsForSymbol(symbol: string): void {
+    if (IS_STATIC_MODE && symbol.trim()) {
+      staticApi.prefetchFinancialsForSymbol(symbol);
+    }
   },
 
   refreshBhavcopy(): Promise<RefreshBhavcopyResponse> {

@@ -165,26 +165,61 @@ export function MiniCandleChart({
     const xAt = (idx: number) => padLeft + idx * step + step / 2;
     const yAt = (val: number) => padTop + ((paddedMax - val) / paddedSpan) * mainPlotHeight;
 
-    const candleShapes = candles.map((bar, idx) => {
+    const bullWicks: string[] = [];
+    const bearWicks: string[] = [];
+    const bullBodies: string[] = [];
+    const bearBodies: string[] = [];
+    const volUpParts: string[] = [];
+    const volDownParts: string[] = [];
+
+    const bwStr = bodyW.toFixed(1);
+    const negBwStr = (-bodyW).toFixed(1);
+    const volTop = padTop + mainPlotHeight + 4;
+    const volUsableH = volStripHeight - 4;
+    let maxVol = 1;
+    if (hasVolume) {
+      for (const c of candles) {
+        if (c.volume > maxVol) maxVol = c.volume;
+      }
+    }
+
+    for (let idx = 0; idx < n; idx += 1) {
+      const bar = candles[idx];
       const x = xAt(idx);
       const isUp = bar.close >= bar.open;
       const topY = yAt(Math.max(bar.open, bar.close));
       const botY = yAt(Math.min(bar.open, bar.close));
       const bodyH = Math.max(1.4, botY - topY);
-      return {
-        idx,
-        x,
-        wickTop: yAt(bar.high),
-        wickBot: yAt(bar.low),
-        bodyX: x - bodyW / 2,
-        bodyY: topY,
-        bodyW,
-        bodyH,
-        color: isUp ? palette.bull : palette.bear,
-        isUp,
-        volume: bar.volume,
-      };
-    });
+      const bodyX = x - bodyW / 2;
+      const wickSeg = `M${x.toFixed(1)},${yAt(bar.high).toFixed(1)}V${yAt(bar.low).toFixed(1)}`;
+      const bodySeg = `M${bodyX.toFixed(1)},${topY.toFixed(1)}h${bwStr}v${bodyH.toFixed(1)}h${negBwStr}Z`;
+
+      if (isUp) {
+        bullWicks.push(wickSeg);
+        bullBodies.push(bodySeg);
+      } else {
+        bearWicks.push(wickSeg);
+        bearBodies.push(bodySeg);
+      }
+
+      if (hasVolume) {
+        const vh = Math.max(1, ((bar.volume || 0) / maxVol) * volUsableH);
+        const vy = volTop + volUsableH - vh;
+        const volSeg = `M${bodyX.toFixed(1)},${vy.toFixed(1)}h${bwStr}v${vh.toFixed(1)}h${negBwStr}Z`;
+        if (isUp) {
+          volUpParts.push(volSeg);
+        } else {
+          volDownParts.push(volSeg);
+        }
+      }
+    }
+
+    const bullWicksPath = bullWicks.join(' ');
+    const bearWicksPath = bearWicks.join(' ');
+    const bullBodiesPath = bullBodies.join(' ');
+    const bearBodiesPath = bearBodies.join(' ');
+    const volUpPath = volUpParts.join(' ');
+    const volDownPath = volDownParts.join(' ');
 
     const overlayPaths: Array<{ id: string; d: string; color: string; dashed?: boolean }> = [];
     for (const ind of mainOverlays) {
@@ -204,24 +239,6 @@ export function MiniCandleChart({
           });
         }
       }
-    }
-
-    let volBars: Array<{ idx: number; x: number; y: number; w: number; h: number; color: string }> =
-      [];
-    if (hasVolume) {
-      const volTop = padTop + mainPlotHeight + 4;
-      const maxVol = Math.max(...candles.map((c) => c.volume || 0), 1);
-      volBars = candleShapes.map((c) => {
-        const h = Math.max(1, ((c.volume || 0) / maxVol) * (volStripHeight - 4));
-        return {
-          idx: c.idx,
-          x: c.bodyX,
-          y: volTop + (volStripHeight - 4) - h,
-          w: c.bodyW,
-          h,
-          color: c.isUp ? palette.volUp : palette.volDown,
-        };
-      });
     }
 
     let rsiPath = '';
@@ -271,9 +288,13 @@ export function MiniCandleChart({
       : [];
 
     return {
-      candleShapes,
+      bullWicksPath,
+      bearWicksPath,
+      bullBodiesPath,
+      bearBodiesPath,
+      volUpPath,
+      volDownPath,
       overlayPaths,
-      volBars,
       rsiPath,
       rsiColor,
       rsiTop,
@@ -356,26 +377,24 @@ export function MiniCandleChart({
         strokeWidth="1"
       />
 
-      {computed.candleShapes.map((c) => (
-        <g key={c.idx}>
-          <line
-            x1={c.x}
-            x2={c.x}
-            y1={c.wickTop}
-            y2={c.wickBot}
-            stroke={c.color}
-            strokeWidth={showPriceGuides ? '1.3' : '1'}
-          />
-          <rect
-            x={c.bodyX}
-            y={c.bodyY}
-            width={c.bodyW}
-            height={c.bodyH}
-            fill={c.color}
-            rx="0.7"
-          />
-        </g>
-      ))}
+      {computed.bullWicksPath && (
+        <path
+          d={computed.bullWicksPath}
+          fill="none"
+          stroke={palette.bull}
+          strokeWidth={showPriceGuides ? '1.3' : '1'}
+        />
+      )}
+      {computed.bearWicksPath && (
+        <path
+          d={computed.bearWicksPath}
+          fill="none"
+          stroke={palette.bear}
+          strokeWidth={showPriceGuides ? '1.3' : '1'}
+        />
+      )}
+      {computed.bullBodiesPath && <path d={computed.bullBodiesPath} fill={palette.bull} />}
+      {computed.bearBodiesPath && <path d={computed.bearBodiesPath} fill={palette.bear} />}
 
       {computed.overlayPaths.map((line) => (
         <path
@@ -390,16 +409,8 @@ export function MiniCandleChart({
         />
       ))}
 
-      {computed.volBars.map((bar) => (
-        <rect
-          key={`vol-${bar.idx}`}
-          x={bar.x}
-          y={bar.y}
-          width={bar.w}
-          height={bar.h}
-          fill={bar.color}
-        />
-      ))}
+      {computed.volUpPath && <path d={computed.volUpPath} fill={palette.volUp} />}
+      {computed.volDownPath && <path d={computed.volDownPath} fill={palette.volDown} />}
 
       {computed.rsiPath && (
         <g>

@@ -8,6 +8,7 @@ export interface FeedViewTabsProps {
   compact?: boolean;
   className?: string;
   onInteract?: () => void;
+  onPrefetchFundamental?: () => void;
 }
 
 export function FeedViewTabs({
@@ -16,6 +17,7 @@ export function FeedViewTabs({
   compact = false,
   className,
   onInteract,
+  onPrefetchFundamental,
 }: FeedViewTabsProps) {
   const technicalRef = useRef<HTMLButtonElement | null>(null);
   const fundamentalRef = useRef<HTMLButtonElement | null>(null);
@@ -87,6 +89,8 @@ export function FeedViewTabs({
         data-label="Fundamental"
         aria-selected={value === 'fundamental'}
         tabIndex={value === 'fundamental' ? 0 : -1}
+        onPointerEnter={onPrefetchFundamental}
+        onFocus={onPrefetchFundamental}
         onClick={() => handleSelect('fundamental')}
       >
         Fundamental

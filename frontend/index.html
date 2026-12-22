@@ -19,13 +19,31 @@
     />
     <title>NiftyPulse | NSE Chart Similarity and Taste Engine</title>
     <!--__NIFTY_BOOTSTRAP_PRELOAD__-->
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <style>
+      .np-boot{--nb-bg:#f4f6f9;--nb-s:#fff;--nb-hd:rgba(244,246,249,.9);--nb-bd:rgba(34,50,74,.09);--nb-t:#1c2633;--nb-t2:#3f4f63;--nb-tm:#5c6d82;--nb-sk:#e5ebf3;--nb-em:#141d2b;min-block-size:100dvh;display:flex;flex-direction:column;background:var(--nb-bg);color:var(--nb-t);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
+      :root:has(>head>meta[name="color-scheme"][content="dark"]) .np-boot{color-scheme:dark}
+      :root:has(>head>meta[name="color-scheme"][content="light"]) .np-boot{color-scheme:light}
+      @media(prefers-color-scheme:dark){.np-boot{--nb-bg:#131720;--nb-s:#1a202c;--nb-hd:rgba(19,23,32,.9);--nb-bd:rgba(189,204,226,.11);--nb-t:#e8edf5;--nb-t2:#c0cbd9;--nb-tm:#909fb5;--nb-sk:#232b3b;--nb-em:#1f2b3e}}
+      @supports(color:light-dark(white,black)){.np-boot{--nb-bg:light-dark(#f4f6f9,#131720);--nb-s:light-dark(#fff,#1a202c);--nb-hd:light-dark(rgba(244,246,249,.9),rgba(19,23,32,.9));--nb-bd:light-dark(rgba(34,50,74,.09),rgba(189,204,226,.11));--nb-t:light-dark(#1c2633,#e8edf5);--nb-t2:light-dark(#3f4f63,#c0cbd9);--nb-tm:light-dark(#5c6d82,#909fb5);--nb-sk:light-dark(#e5ebf3,#232b3b);--nb-em:light-dark(#141d2b,#1f2b3e)}}
+      body:has(>#root>.np-boot){margin:0;background:var(--nb-bg,#f4f6f9)}
+      .np-boot-hd{block-size:60px;padding-inline:24px;display:flex;align-items:center;gap:24px;background:var(--nb-hd);border-block-end:1px solid var(--nb-bd);box-sizing:border-box}
+      .np-boot-br{display:inline-flex;align-items:center;gap:10px;font-size:1.125rem;line-height:1;letter-spacing:-.032em}
+      .np-boot-br b{font-weight:700;color:var(--nb-t)}.np-boot-br span{font-weight:500;color:var(--nb-t2)}
+      .np-boot-nv{display:flex;gap:26px;font-size:.875rem;font-weight:500;color:var(--nb-tm)}
+      .np-boot-mn{flex:1;padding:14px 20px;display:grid;grid-template-columns:minmax(0,1fr) 368px;gap:16px;box-sizing:border-box}
+      .np-boot-cd{background:var(--nb-s);border:1px solid var(--nb-bd);border-radius:18px;padding:18px;display:flex;flex-direction:column;gap:14px;min-block-size:440px;box-sizing:border-box}
+      .np-boot-b{block-size:14px;border-radius:8px;background:var(--nb-sk)}
+      .np-boot-c{flex:1;border-radius:12px;background:var(--nb-sk);opacity:.62}
+      @media(max-width:960px){.np-boot-mn{grid-template-columns:1fr;padding:12px 16px}.np-boot-side{display:none}}
+      @media(max-width:780px){.np-boot-hd{block-size:52px;padding-inline:12px}.np-boot-nv{display:none}.np-boot-mn{padding:8px 10px}}
+    </style>
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      rel="preload"
-      as="style"
+      rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
-      onload="this.onload=null;this.rel='stylesheet'"
+      media="print"
+      fetchpriority="low"
+      onload="this.media='all'"
     />
     <noscript>
       <link
@@ -35,7 +53,37 @@
     </noscript>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="np-boot" aria-busy="true" aria-label="Loading NiftyPulse">
+        <header class="np-boot-hd">
+          <span class="np-boot-br">
+            <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <rect x="1" y="1" width="30" height="30" rx="8.5" fill="var(--nb-em)" />
+              <path d="M8.5 22.5V12.2L15.6 20.4L23.5 9.6" stroke="#c7ddf0" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round" />
+              <circle cx="23.5" cy="9.6" r="2.2" fill="#63e0b0" />
+            </svg>
+            <span><b>Nifty</b><span>Pulse</span></span>
+          </span>
+          <span class="np-boot-nv" aria-hidden="true">
+            <span>Home</span>
+            <span>Feed</span>
+            <span>Watchlist</span>
+          </span>
+        </header>
+        <div class="np-boot-mn" aria-hidden="true">
+          <div class="np-boot-cd">
+            <div class="np-boot-b" style="inline-size:32%;block-size:20px"></div>
+            <div class="np-boot-c"></div>
+          </div>
+          <div class="np-boot-cd np-boot-side">
+            <div class="np-boot-b" style="inline-size:48%"></div>
+            <div class="np-boot-b" style="inline-size:90%;block-size:92px"></div>
+            <div class="np-boot-b" style="inline-size:90%;block-size:92px"></div>
+            <div class="np-boot-b" style="inline-size:90%;block-size:92px"></div>
+          </div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

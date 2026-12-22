@@ -31,26 +31,31 @@ import type {
 } from '../types/api';
 import { normalizeIndicator } from '../lib/indicators';
 import {
+  clearStaticCaches,
   extractCandleBars,
+  getCachedBootstrap,
+  getCachedFeedBootstrap,
   getFinancialsBundle,
-  getFinancialsBySymbol,
+  getFinancialsForSymbol,
   getFundamentalsBundle,
   getFundamentalsBySymbol,
   getMetaBySymbol,
+  hasPreloadedBootstrap,
+  hasPreloadedFeedBootstrap,
+  isConstrainedConnection,
   loadBootstrap,
+  loadFeedBootstrap,
   loadMeta,
   loadTimeframeBundle,
+  prefetchFeedBootstrap,
+  prefetchFinancialsForSymbol,
+  prefetchFundamentals,
   prefetchMeta,
   prefetchTimeframeBundle,
   resolveSymbolName,
+  type StaticMetaJson,
   type StaticUniverseMeta,
 } from './loader';
-import {
-  buildChartIndicators,
-  buildChartStats,
-  buildMiniIndicators,
-  roundDec,
-} from './indicators';
 import {
   createStoredLayout,
   deleteStoredFeedback,
@@ -81,6 +86,39 @@ import {
 } from '../firebase/cloudSession';
 
 const SNAPSHOT_BARS = 60;
+const FEED_BOOTSTRAP_MAX_LIMIT = 24;
+
+function roundDec(value: number, digits: number): number {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+function buildQuickIndexStripFromMeta(meta: StaticMetaJson): UniverseResponse {
+  const bySymbol = new Map<string, StaticUniverseMeta>();
+  for (const item of meta.universe) {
+    bySymbol.set(item.symbol, item);
+  }
+  const selected: StaticUniverseMeta[] = [];
+  const seen = new Set<string>();
+  for (const sym of meta.index_strip_symbols ?? []) {
+    const found = bySymbol.get(sym);
+    if (found && !seen.has(sym)) {
+      selected.push(found);
+      seen.add(sym);
+    }
+  }
+  for (const item of meta.universe) {
+    if (!seen.has(item.symbol) && (item.asset_type === 'index' || item.symbol === 'GOLDBEES')) {
+      selected.push(item);
+      seen.add(item.symbol);
+    }
+  }
+  return {
+    items: selected,
+    total: selected.length,
+    sectors: meta.sectors,
+  };
+}
 
 function inferInstrumentType(meta: StaticUniverseMeta): InstrumentType {
   if (meta.asset_type === 'index') return 'index';
@@ -124,29 +162,53 @@ function buildMetadataOnlyFundamental(meta: StaticUniverseMeta): FundamentalReco
 
 export const staticApi = {
   async getHealth(): Promise<HealthResponse> {
-    const bootstrap = await loadBootstrap();
-    if (bootstrap?.health) {
-      return bootstrap.health;
+    if (getCachedBootstrap() || hasPreloadedBootstrap()) {
+      const bootstrap = await loadBootstrap();
+      if (bootstrap?.health) {
+        return bootstrap.health;
+      }
+    }
+    if (getCachedFeedBootstrap() || hasPreloadedFeedBootstrap()) {
+      const feedBootstrap = await loadFeedBootstrap();
+      if (feedBootstrap?.health) {
+        return feedBootstrap.health;
+      }
     }
     const meta = await loadMeta();
     return meta.health;
   },
 
   async getQuickUniverse(): Promise<UniverseResponse> {
-    const bootstrap = await loadBootstrap();
-    if (bootstrap?.index_strip && bootstrap.index_strip.length > 0) {
-      return {
-        items: bootstrap.index_strip,
-        total: bootstrap.index_strip.length,
-        sectors: [],
-      };
+    if (getCachedBootstrap() || hasPreloadedBootstrap()) {
+      const bootstrap = await loadBootstrap();
+      if (bootstrap?.index_strip && bootstrap.index_strip.length > 0) {
+        return {
+          items: bootstrap.index_strip,
+          total: bootstrap.index_strip.length,
+          sectors: [],
+        };
+      }
     }
-    return staticApi.getUniverse({ asset_type: 'index' });
+    if (getCachedFeedBootstrap() || hasPreloadedFeedBootstrap()) {
+      const feedBootstrap = await loadFeedBootstrap();
+      if (feedBootstrap?.index_strip && feedBootstrap.index_strip.length > 0) {
+        return {
+          items: feedBootstrap.index_strip,
+          total: feedBootstrap.index_strip.length,
+          sectors: [],
+        };
+      }
+    }
+    const meta = await loadMeta();
+    return buildQuickIndexStripFromMeta(meta);
   },
 
   prefetchBackgroundData(tf: Timeframe = '1D'): void {
     void prefetchMeta();
-    void prefetchTimeframeBundle(tf);
+    void prefetchFeedBootstrap();
+    if (!isConstrainedConnection()) {
+      void prefetchTimeframeBundle(tf);
+    }
   },
 
   async getUniverse(params?: {
@@ -206,9 +268,10 @@ export const staticApi = {
       }
     }
 
-    const [bundle, metaMap] = await Promise.all([
+    const [bundle, metaMap, { buildChartIndicators, buildChartStats }] = await Promise.all([
       loadTimeframeBundle(timeframe),
       getMetaBySymbol(),
+      import('./indicators'),
     ]);
     const idx = bundle.symbolToIdx.get(canonical);
     if (idx === undefined) {
@@ -272,9 +335,10 @@ export const staticApi = {
 
   async createFeedback(payload: FeedbackCreateRequest): Promise<FeedbackCreateResponse> {
     const canonical = resolveSymbolName(payload.symbol);
-    const [bundle, { computeTasteProfile }] = await Promise.all([
+    const [bundle, { computeTasteProfile }, { buildMiniIndicators }] = await Promise.all([
       loadTimeframeBundle(payload.timeframe),
       import('./recommender'),
+      import('./indicators'),
     ]);
     const idx = bundle.symbolToIdx.get(canonical);
     if (idx === undefined) {
@@ -359,11 +423,34 @@ export const staticApi = {
     limit = 24,
     offset = 0,
   ): Promise<ForYouResponse> {
+    const snapshots = isCloudSessionActive() ? getCachedCloudSnapshots() : loadStoredFeedback();
+    if (
+      timeframe === '1D' &&
+      mode === 'all' &&
+      offset === 0 &&
+      limit <= FEED_BOOTSTRAP_MAX_LIMIT &&
+      snapshots.length === 0
+    ) {
+      const feedBootstrap = await loadFeedBootstrap();
+      const feed = feedBootstrap?.feed;
+      if (feed && feed.timeframe === '1D' && Array.isArray(feed.items) && feed.items.length > 0) {
+        const sliced = feed.items.slice(0, Math.max(1, Math.floor(limit)));
+        const totalEligible = feed.total_eligible ?? feed.items.length;
+        return {
+          ...feed,
+          mode,
+          offset: 0,
+          items: sliced,
+          total_eligible: totalEligible,
+          has_more: sliced.length < totalEligible,
+        };
+      }
+    }
+
     const [bundle, { runStaticForYou }] = await Promise.all([
       loadTimeframeBundle(timeframe),
       import('./recommender'),
     ]);
-    const snapshots = isCloudSessionActive() ? getCachedCloudSnapshots() : loadStoredFeedback();
     return runStaticForYou(bundle, snapshots, mode, limit, offset);
   },
 
@@ -373,11 +460,19 @@ export const staticApi = {
     template?: Partial<ForYouItem> | null,
   ): Promise<ForYouItem | null> {
     const canonical = resolveSymbolName(symbol);
+    const snapshots = isCloudSessionActive() ? getCachedCloudSnapshots() : loadStoredFeedback();
+    if (timeframe === '1D' && !template && snapshots.length === 0) {
+      const cachedFeed = getCachedFeedBootstrap()?.feed;
+      const found = cachedFeed?.items.find((item) => item.symbol === canonical);
+      if (found) {
+        return found;
+      }
+    }
+
     const [bundle, { buildStaticFeedItemForSymbol }] = await Promise.all([
       loadTimeframeBundle(timeframe),
       import('./recommender'),
     ]);
-    const snapshots = isCloudSessionActive() ? getCachedCloudSnapshots() : loadStoredFeedback();
     return buildStaticFeedItemForSymbol(bundle, canonical, snapshots, template);
   },
 
@@ -499,9 +594,19 @@ export const staticApi = {
   },
 
   async getFinancials(symbol: string): Promise<FinancialStatementsRecord | null> {
-    const canonical = resolveSymbolName(symbol);
-    const bySymbol = await getFinancialsBySymbol();
-    return bySymbol.get(canonical) ?? null;
+    return getFinancialsForSymbol(symbol);
+  },
+
+  async getFinancialsForSymbol(symbol: string): Promise<FinancialStatementsRecord | null> {
+    return getFinancialsForSymbol(symbol);
+  },
+
+  prefetchFinancialsForSymbol(symbol: string): void {
+    void prefetchFinancialsForSymbol(symbol);
+  },
+
+  prefetchFundamentals(): void {
+    void prefetchFundamentals();
   },
 
   async refreshBhavcopy(): Promise<RefreshBhavcopyResponse> {
@@ -517,3 +622,19 @@ export const staticApi = {
     };
   },
 };
+
+export function staticGetFinancialsForSymbol(
+  symbol: string,
+): Promise<FinancialStatementsRecord | null> {
+  return getFinancialsForSymbol(symbol);
+}
+
+export function staticPrefetchFinancialsForSymbol(symbol: string): void {
+  void prefetchFinancialsForSymbol(symbol);
+}
+
+export function staticPrefetchFundamentals(): void {
+  void prefetchFundamentals();
+}
+
+export { clearStaticCaches };
