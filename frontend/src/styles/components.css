@@ -2190,21 +2190,14 @@
 
   .feed-snap-scroller.is-fundamental {
     scroll-snap-type: none;
-    background-color: var(--bg-canvas);
-    padding: 10px 10px 24px;
+    scroll-padding-top: 64px;
+    background-color: var(--bg-surface);
+    padding: 0;
   }
 
   .feed-snap-inner {
     block-size: 100%;
     will-change: transform;
-  }
-
-  .feed-snap-inner.is-fundamental {
-    block-size: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    will-change: auto;
   }
 
   .feed-snap-slide {
@@ -2216,22 +2209,6 @@
     flex-direction: column;
     padding: 0;
     background-color: var(--bg-surface);
-  }
-
-  .feed-snap-slide.is-fundamental {
-    block-size: auto;
-    min-block-size: 0;
-    scroll-snap-align: none;
-    scroll-snap-stop: normal;
-    border-radius: var(--radius-xl);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-soft);
-    overflow: visible;
-  }
-
-  .feed-snap-slide.is-fundamental.is-deferred {
-    content-visibility: auto;
-    contain-intrinsic-size: auto none auto 1120px;
   }
 
   /* Full-Bleed TradingView Mobile Feed Chart Stage */
@@ -2426,9 +2403,352 @@
     gap: 10px;
   }
 
-  .feed-card.is-fundamental.is-deferred {
-    content-visibility: auto;
-    contain-intrinsic-size: auto none auto 980px;
+  /* Single-Stock Fundamental Master-Detail Workspace (Desktop >= 1024px & Tablet 769-1023px) */
+  .fund-workspace {
+    display: grid;
+    grid-template-columns: 280px minmax(0, 1fr);
+    gap: 20px;
+    align-items: start;
+    min-inline-size: 0;
+  }
+
+  .fund-stock-rail {
+    position: sticky;
+    inset-block-start: calc(var(--header-height) + 16px);
+    max-block-size: calc(100dvh - var(--header-height) - 32px);
+    display: flex;
+    flex-direction: column;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-xl);
+    box-shadow: var(--shadow-soft);
+    overflow: hidden;
+    min-block-size: 0;
+  }
+
+  .fund-rail-header {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 12px 14px;
+    border-block-end: 1px solid var(--border-hairline);
+    background-color: var(--bg-surface);
+  }
+
+  .fund-rail-title {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .fund-rail-counter {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .fund-rail-list {
+    flex: 1;
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+
+  .fund-rail-items {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .fund-rail-item {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    inline-size: 100%;
+    padding: 10px 14px 10px 12px;
+    text-align: start;
+    border-inline-start: 3px solid transparent;
+    border-block-end: 1px solid var(--border-hairline);
+    transition: background-color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out);
+  }
+
+  .fund-rail-item:hover:not(.is-active) {
+    background-color: var(--bg-subtle);
+  }
+
+  .fund-rail-item.is-active {
+    background-color: var(--accent-primary-bg);
+    border-inline-start-color: var(--accent-primary);
+  }
+
+  .fund-rail-item:focus-visible {
+    outline-offset: -2px;
+  }
+
+  .fund-rail-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+
+  .fund-rail-symbol-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .fund-rail-symbol {
+    font-size: var(--text-body);
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.25;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .fund-rail-item.is-active .fund-rail-symbol {
+    font-weight: 700;
+  }
+
+  .fund-rail-price {
+    flex-shrink: 0;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .fund-rail-item-bottom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+
+  .fund-rail-name {
+    font-size: 0.78125rem;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-inline-size: 0;
+  }
+
+  .fund-rail-right-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .fund-rail-tag {
+    flex-shrink: 0;
+  }
+
+  .fund-rail-tag.is-like {
+    color: var(--bull-text);
+  }
+
+  .fund-rail-tag.is-dislike {
+    color: var(--bear-text);
+  }
+
+  .fund-rail-tag.is-watchlist {
+    color: var(--accent-warm-text);
+  }
+
+  .fund-rail-chg {
+    font-size: 0.78125rem;
+    font-weight: 500;
+  }
+
+  .fund-rail-footer {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 10px 14px;
+    font-size: var(--text-sm);
+  }
+
+  .fund-rail-load-btn {
+    min-block-size: 30px;
+    padding: 0 12px;
+  }
+
+  .feed-card.is-fundamental.is-single-stock {
+    max-inline-size: 940px;
+    inline-size: 100%;
+    padding: 20px 24px;
+    gap: 14px;
+  }
+
+  .feed-card.is-fundamental.is-single-stock:hover {
+    border-color: var(--border-hairline);
+  }
+
+  .fund-detail-header {
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px 16px;
+    padding-block-end: 12px;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+
+  .setup-symbol.is-report {
+    font-size: 1.125rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.25;
+  }
+
+  .fund-detail-header-right {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    margin-inline-start: auto;
+  }
+
+  .fund-detail-price {
+    font-size: 1rem;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .fund-detail-actions .feedback-btn {
+    min-block-size: 32px;
+    padding: 0 11px;
+  }
+
+  .feed-card.is-single-stock .fin-table thead th {
+    padding: 10px 12px;
+  }
+
+  .feed-card.is-single-stock .fin-table tbody th,
+  .feed-card.is-single-stock .fin-table tbody td {
+    padding: 9px 12px;
+  }
+
+  .feed-card.is-single-stock .fin-table thead th:last-child,
+  .feed-card.is-single-stock .fin-table tbody td:last-child {
+    padding-inline-end: 14px;
+  }
+
+  .feed-card.is-single-stock .fin-table thead th.fin-col-label,
+  .feed-card.is-single-stock .fin-table tbody th.fin-row-label {
+    min-inline-size: 164px;
+    padding-inline: 14px 14px;
+  }
+
+  .feed-card.is-single-stock .fin-col-num {
+    min-inline-size: 84px;
+  }
+
+  .fund-stock-pager {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-block-start: 4px;
+    padding-block-start: 14px;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .fund-pager-btn {
+    min-block-size: 36px;
+    padding: 0 12px;
+    max-inline-size: 44%;
+  }
+
+  .fund-pager-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .fund-pager-status {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .fund-stock-pager.is-mobile {
+    padding-block-start: 10px;
+  }
+
+  .fund-stock-pager.is-mobile .fund-pager-btn {
+    min-block-size: 38px;
+    padding: 0 11px;
+  }
+
+  .fund-switch-technical-wrap {
+    display: flex;
+    justify-content: center;
+    padding-block: 4px 2px;
+  }
+
+  .fund-switch-technical-btn {
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--accent-primary);
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    transition: background-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out);
+  }
+
+  .fund-switch-technical-btn:hover {
+    background-color: var(--accent-primary-bg);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  @media (max-width: 1023px) {
+    .fund-workspace {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .fund-stock-rail {
+      display: none;
+    }
+
+    .feed-card.is-fundamental.is-single-stock {
+      max-inline-size: 860px;
+      margin-inline: auto;
+    }
+
+    .fund-detail-sticky-wrap {
+      position: sticky;
+      inset-block-start: var(--header-height);
+      z-index: 6;
+      margin-inline: -24px;
+      padding-inline: 0;
+      background-color: var(--bg-surface);
+      container-type: scroll-state;
+      container-name: fund-tablet-header;
+    }
+
+    .fund-detail-sticky-wrap .fund-detail-header {
+      padding-block: 10px;
+      padding-inline: 24px;
+      transition: box-shadow var(--dur-fast) var(--ease-out);
+    }
+
+    @container fund-tablet-header scroll-state(stuck: top) {
+      .fund-detail-header {
+        box-shadow: var(--shadow-soft);
+      }
+    }
   }
 
   .feed-card-header {
@@ -2671,10 +2991,38 @@
 
   .fin-stmt-header {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px;
     min-inline-size: 0;
+  }
+
+  .fin-stmt-header-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .fin-scroll-cue {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 1.35;
+    color: var(--accent-primary);
+    background-color: var(--accent-primary-bg);
+    border: 1px solid var(--accent-primary-border);
+    white-space: nowrap;
+    transition: background-color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out);
+  }
+
+  .fin-scroll-cue:hover {
+    background-color: var(--bg-hover);
+    border-color: var(--accent-primary);
   }
 
   .fin-stmt-title {
@@ -2799,6 +3147,26 @@
     padding-inline: 12px 10px;
     min-inline-size: 138px;
     box-shadow: 1px 0 0 var(--border-hairline);
+  }
+
+  .fin-table-scroll.can-scroll-left .fin-table thead th.fin-col-label,
+  .fin-table-scroll.can-scroll-left .fin-table tbody th.fin-row-label {
+    box-shadow: 1px 0 0 var(--border-strong), 6px 0 12px -4px rgba(15, 23, 36, 0.14);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    .fin-table-scroll.can-scroll-left .fin-table thead th.fin-col-label,
+    .fin-table-scroll.can-scroll-left .fin-table tbody th.fin-row-label {
+      box-shadow: 1px 0 0 var(--border-strong), 6px 0 14px -3px rgba(0, 0, 0, 0.42);
+    }
+  }
+
+  @supports (color: light-dark(white, black)) {
+    .fin-table-scroll.can-scroll-left .fin-table thead th.fin-col-label,
+    .fin-table-scroll.can-scroll-left .fin-table tbody th.fin-row-label {
+      box-shadow: 1px 0 0 var(--border-strong),
+        6px 0 14px -3px light-dark(rgba(15, 23, 36, 0.14), rgba(0, 0, 0, 0.42));
+    }
   }
 
   .fin-val {
@@ -2943,28 +3311,49 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  /* Mobile Fundamental Natural-Height Card & Docked Actions */
-  .feed-mobile-fund-slide {
-    flex: 0 0 auto;
-    min-block-size: 0;
-    inline-size: 100%;
+  /* Mobile Fundamental Single-Stock View with Sticky Stock Context Header */
+  .feed-mobile-fund-single {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 12px 14px;
+    inline-size: 100%;
+    min-inline-size: 0;
     background-color: var(--bg-surface);
-    border-radius: inherit;
-    overflow: visible;
+  }
+
+  .fund-mobile-sticky-wrap {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 6;
+    background-color: var(--bg-surface);
+    container-type: scroll-state;
+    container-name: fund-mobile-header;
   }
 
   .feed-mobile-fund-header {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding-block-end: 8px;
+    padding: 10px 14px;
+    background-color: var(--bg-surface);
     border-block-end: 1px solid var(--border-hairline);
     flex-shrink: 0;
+    transition: box-shadow var(--dur-fast) var(--ease-out);
+  }
+
+  @container fund-mobile-header scroll-state(stuck: top) {
+    .feed-mobile-fund-header.is-sticky {
+      box-shadow: var(--shadow-soft);
+    }
+  }
+
+  .feed-mobile-fund-content {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px 14px 20px;
+    background-color: var(--bg-surface);
+    min-inline-size: 0;
   }
 
   .feed-mobile-fund-identity {
@@ -4435,9 +4824,9 @@
   }
 
   @media (max-width: 768px) and (max-height: 700px) {
-    .feed-mobile-fund-slide {
-      gap: 6px;
-      padding: 8px 14px;
+    .feed-mobile-fund-content {
+      gap: 8px;
+      padding: 8px 14px 16px;
     }
 
     .fund-body.is-compact {
@@ -4508,7 +4897,12 @@
     .fund-meta-link,
     .feed-mobile-fund-open-btn,
     .fund-sheet-close,
-    .fund-sheet-dialog {
+    .fund-sheet-dialog,
+    .fund-rail-item,
+    .fund-detail-header,
+    .feed-mobile-fund-header,
+    .fund-switch-technical-btn,
+    .fin-scroll-cue {
       transition: none;
     }
 
@@ -4584,7 +4978,10 @@
     .fund-read-more:focus-visible,
     .fund-meta-link:focus-visible,
     .feed-mobile-fund-open-btn:focus-visible,
-    .fund-sheet-close:focus-visible {
+    .fund-sheet-close:focus-visible,
+    .fund-rail-item:focus-visible,
+    .fund-switch-technical-btn:focus-visible,
+    .fin-scroll-cue:focus-visible {
       outline: 2px solid Highlight;
     }
 
@@ -4597,8 +4994,14 @@
     .fund-empty,
     .feed-mobile-fund-header,
     .feed-mobile-fund-footer,
+    .fund-stock-rail,
+    .fund-rail-header,
+    .fund-rail-item,
+    .fund-detail-header,
+    .fund-stock-pager,
     .stock-logo-chip,
     .fin-stmt-badge,
+    .fin-scroll-cue,
     .fin-stmt-empty,
     .fin-table-scroll,
     .fin-table thead th,
@@ -4607,8 +5010,24 @@
       border-color: CanvasText;
     }
 
+    .fund-rail-item.is-active {
+      forced-color-adjust: none;
+      background-color: Highlight;
+      border-inline-start-color: Highlight;
+      color: HighlightText;
+    }
+
+    .fund-rail-item.is-active .fund-rail-symbol,
+    .fund-rail-item.is-active .fund-rail-name,
+    .fund-rail-item.is-active .fund-rail-price,
+    .fund-rail-item.is-active .fund-rail-chg {
+      color: HighlightText;
+    }
+
     .fin-table thead th.fin-col-label,
-    .fin-table tbody th.fin-row-label {
+    .fin-table tbody th.fin-row-label,
+    .fin-table-scroll.can-scroll-left .fin-table thead th.fin-col-label,
+    .fin-table-scroll.can-scroll-left .fin-table tbody th.fin-row-label {
       box-shadow: none;
       border-inline-end: 1px solid CanvasText;
     }
