@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { ArrowUpRight, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
 import { format52wProximity, formatPct, formatPrice, formatTimestamp } from '../lib/format';
@@ -14,6 +14,28 @@ import { MiniCandleChart } from './MiniCandleChart';
 const MINI_CANDLE_BARS = 65;
 const EMPTY_INDICATORS: MiniIndicatorSeries[] = [];
 const WATCHLIST_CANDLES_CACHE = new Map<string, CandleBar[]>();
+let watchlistCandlesCacheEpoch = 0;
+const watchlistCandlesCacheListeners = new Set<() => void>();
+
+function subscribeWatchlistCandlesCache(listener: () => void): () => void {
+  watchlistCandlesCacheListeners.add(listener);
+  return () => {
+    watchlistCandlesCacheListeners.delete(listener);
+  };
+}
+
+function getWatchlistCandlesCacheEpoch(): number {
+  return watchlistCandlesCacheEpoch;
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function clearWatchlistCandlesCache(): void {
+  WATCHLIST_CANDLES_CACHE.clear();
+  watchlistCandlesCacheEpoch += 1;
+  for (const listener of watchlistCandlesCacheListeners) {
+    listener();
+  }
+}
 
 function getCandleCacheKey(symbol: string, timeframe: WatchlistItem['timeframe']): string {
   return `${symbol}:${timeframe}`;
@@ -52,13 +74,23 @@ function WatchlistCard({
   onOpenChart,
 }: WatchlistCardProps) {
   const cacheKey = getCandleCacheKey(item.symbol, item.timeframe);
-  const [loaded, setLoaded] = useState<{ key: string; candles: CandleBar[] } | null>(() => {
+  const cacheEpoch = useSyncExternalStore(
+    subscribeWatchlistCandlesCache,
+    getWatchlistCandlesCacheEpoch,
+    getWatchlistCandlesCacheEpoch,
+  );
+  const [loaded, setLoaded] = useState<{
+    key: string;
+    epoch: number;
+    candles: CandleBar[];
+  } | null>(() => {
     const cached = WATCHLIST_CANDLES_CACHE.get(cacheKey);
-    return cached ? { key: cacheKey, candles: cached } : null;
+    return cached ? { key: cacheKey, epoch: watchlistCandlesCacheEpoch, candles: cached } : null;
   });
 
   const candles =
-    WATCHLIST_CANDLES_CACHE.get(cacheKey) ?? (loaded?.key === cacheKey ? loaded.candles : null);
+    WATCHLIST_CANDLES_CACHE.get(cacheKey) ??
+    (loaded?.key === cacheKey && loaded.epoch === cacheEpoch ? loaded.candles : null);
 
   useEffect(() => {
     if (!isActive || WATCHLIST_CANDLES_CACHE.has(cacheKey)) {
@@ -66,24 +98,25 @@ function WatchlistCard({
     }
 
     const controller = new AbortController();
+    const requestEpoch = cacheEpoch;
 
     api
       .getChart(item.symbol, item.timeframe, [], MINI_CANDLE_BARS, controller.signal)
       .then((res) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || requestEpoch !== watchlistCandlesCacheEpoch) return;
         const bars = res.candles.slice(-MINI_CANDLE_BARS);
         WATCHLIST_CANDLES_CACHE.set(cacheKey, bars);
-        setLoaded({ key: cacheKey, candles: bars });
+        setLoaded({ key: cacheKey, epoch: requestEpoch, candles: bars });
       })
       .catch(() => {
-        if (controller.signal.aborted) return;
-        setLoaded({ key: cacheKey, candles: [] });
+        if (controller.signal.aborted || requestEpoch !== watchlistCandlesCacheEpoch) return;
+        setLoaded({ key: cacheKey, epoch: requestEpoch, candles: [] });
       });
 
     return () => {
       controller.abort();
     };
-  }, [isActive, item.symbol, item.timeframe, cacheKey]);
+  }, [isActive, item.symbol, item.timeframe, cacheKey, cacheEpoch]);
 
   const displayName = liveMeta?.name || item.name || item.symbol;
   const displaySector = liveMeta?.sector || item.sector;

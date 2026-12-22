@@ -334,10 +334,23 @@ jobs:
 
           bhav = data.get("bhavcopy") or {}
           hourly = data.get("hourly") or {}
+          ca_list = data.get("corporate_actions_applied") or []
 
           def clean(val, default=""):
               s = default if val is None else str(val)
               return s.replace("\r", " ").replace("\n", " ").strip()
+
+          if isinstance(ca_list, list) and ca_list:
+              ca_summary = ", ".join(
+                  f"{clean(item.get('symbol'))}@{clean(item.get('ex_date'))}"
+                  for item in ca_list[:10]
+                  if isinstance(item, dict)
+              )
+              if len(ca_list) > 10:
+                  ca_summary += f" (+{len(ca_list) - 10} more)"
+              ca_display = f"{len(ca_list)} ({ca_summary})" if ca_summary else str(len(ca_list))
+          else:
+              ca_display = "0"
 
           outputs = {
               "should_deploy": should_deploy,
@@ -348,6 +361,7 @@ jobs:
               "latest_date": clean(data.get("latest_date"), ""),
               "official_latest_date": clean(data.get("official_bhavcopy_latest_date"), ""),
               "hourly_status": clean(hourly.get("status"), "not_run"),
+              "corporate_actions_applied": ca_display,
           }
 
           with open(github_output, "a", encoding="utf-8") as fh:
@@ -409,6 +423,7 @@ jobs:
           EXPORT_LATEST_DATE: ${{ steps.export.outputs.latest_date }}
           EXPORT_OFFICIAL_DATE: ${{ steps.export.outputs.official_latest_date }}
           EXPORT_HOURLY_STATUS: ${{ steps.export.outputs.hourly_status }}
+          EXPORT_CORPORATE_ACTIONS: ${{ steps.export.outputs.corporate_actions_applied }}
         run: |
           set -euo pipefail
 
@@ -417,6 +432,7 @@ jobs:
             SYNC_SOURCE="sqlite_precheck"
             LATEST_DATE="${PRECHECK_OFFICIAL_DATE:-unknown}"
             OFFICIAL_DATE="${PRECHECK_OFFICIAL_DATE:-none}"
+            CORPORATE_ACTIONS_APPLIED="0"
             DB_CHANGED="false"
             DEPLOY_DECISION="false"
           else
@@ -424,6 +440,7 @@ jobs:
             SYNC_SOURCE="${EXPORT_SYNC_SOURCE:-none}"
             LATEST_DATE="${EXPORT_LATEST_DATE:-unknown}"
             OFFICIAL_DATE="${EXPORT_OFFICIAL_DATE:-none}"
+            CORPORATE_ACTIONS_APPLIED="${EXPORT_CORPORATE_ACTIONS:-0}"
             DB_CHANGED="${EXPORT_DB_CHANGED:-false}"
             DEPLOY_DECISION="${EXPORT_SHOULD_DEPLOY:-false}"
           fi
@@ -440,6 +457,7 @@ jobs:
             echo "| Sync status | \`${SYNC_STATUS}\` |"
             echo "| Sync source | \`${SYNC_SOURCE}\` |"
             echo "| Hourly status | \`${EXPORT_HOURLY_STATUS:-skipped}\` |"
+            echo "| Corporate actions applied | \`${CORPORATE_ACTIONS_APPLIED}\` |"
             echo "| Latest DB date | \`${LATEST_DATE}\` |"
             echo "| Official Bhavcopy date | \`${OFFICIAL_DATE}\` |"
             echo "| DB committed | \`${DB_CHANGED}\` |"

@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 import {
   BaselineSeries,
   CandlestickSeries,
@@ -95,6 +102,28 @@ const MOBILE_HISTORY_BARS = 180;
 const MOBILE_DEFAULT_VISIBLE_BARS = 45;
 const DESKTOP_DEFAULT_VISIBLE_BARS = 65;
 const mobileHistoryCache = new Map<string, CandleBar[]>();
+let mobileHistoryCacheEpoch = 0;
+const mobileHistoryCacheListeners = new Set<() => void>();
+
+function subscribeMobileHistoryCache(listener: () => void): () => void {
+  mobileHistoryCacheListeners.add(listener);
+  return () => {
+    mobileHistoryCacheListeners.delete(listener);
+  };
+}
+
+function getMobileHistoryCacheEpoch(): number {
+  return mobileHistoryCacheEpoch;
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function clearFeedMobileHistoryCache(): void {
+  mobileHistoryCache.clear();
+  mobileHistoryCacheEpoch += 1;
+  for (const listener of mobileHistoryCacheListeners) {
+    listener();
+  }
+}
 
 function toChartTime(t: number | string): Time {
   if (typeof t === 'number') return t as UTCTimestamp;
@@ -340,6 +369,12 @@ export function FeedTradingViewChart({
   const [likePulseVisible, setLikePulseVisible] = useState(false);
   const palette = FEED_TV_PALETTE[theme];
   const isMobileVariant = variant === 'mobile';
+  const mobileCacheEpoch = useSyncExternalStore(
+    subscribeMobileHistoryCache,
+    getMobileHistoryCacheEpoch,
+    getMobileHistoryCacheEpoch,
+  );
+  const effectiveMobileCacheEpoch = isMobileVariant ? mobileCacheEpoch : 0;
 
   const visibleIndicators = useMemo(
     () => activeIndicators.filter((ind) => ind.visible !== false),
@@ -994,14 +1029,16 @@ export function FeedTradingViewChart({
 
     // Seamlessly upgrade mobile chart to full 180-bar historical depth in place (zero flicker)
     const historyController = new AbortController();
+    const historyCacheEpoch = mobileHistoryCacheEpoch;
     if (isMobileVariant && (!cachedHistory || cachedHistory.length < MOBILE_HISTORY_BARS)) {
       void api
         .getChart(symbol, timeframe, [], MOBILE_HISTORY_BARS, historyController.signal)
         .then((res) => {
-          if (historyController.signal.aborted) return;
+          if (historyController.signal.aborted || historyCacheEpoch !== mobileHistoryCacheEpoch) {
+            return;
+          }
           const extended = sortAndDedupeCandles(res.candles);
-          if (extended.length <= currentBarCount) {
-            mobileHistoryCache.set(cacheKey, activeBars);
+          if (extended.length === 0 || extended.length < currentBarCount) {
             return;
           }
           mobileHistoryCache.set(cacheKey, extended);
@@ -1070,7 +1107,15 @@ export function FeedTradingViewChart({
       chart.remove();
       chartRef.current = null;
     };
-  }, [sortedCandles, visibleIndicators, palette, symbol, timeframe, isMobileVariant]);
+  }, [
+    sortedCandles,
+    visibleIndicators,
+    palette,
+    symbol,
+    timeframe,
+    isMobileVariant,
+    effectiveMobileCacheEpoch,
+  ]);
 
   if (!isMobileVariant) {
     return (

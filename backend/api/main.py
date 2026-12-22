@@ -61,13 +61,14 @@ def next_bhavcopy_sync_ist(now: datetime | None = None) -> datetime:
 
 
 def _run_scheduled_bhavcopy_sync(app_runtime: MarketRuntime) -> int:
-    """Run Bhavcopy sync and refresh MarketRuntime caches only if symbols updated."""
+    """Run Bhavcopy sync and refresh MarketRuntime caches if bars or actions updated."""
     from backend.data.bhavcopy import sync_latest_bhavcopy
 
     storage = app_runtime._resolve_storage()
     result = sync_latest_bhavcopy(store=storage)
     updated = int(result.get("updated_symbols", 0)) if isinstance(result, dict) else 0
-    if updated > 0:
+    adjusted = int(result.get("adjusted_symbols", 0)) if isinstance(result, dict) else 0
+    if updated > 0 or adjusted > 0:
         if storage is not None and hasattr(storage, "reload"):
             storage.reload()
         app_runtime.clear_feature_caches()
@@ -79,7 +80,11 @@ def _run_scheduled_bhavcopy_sync(app_runtime: MarketRuntime) -> int:
         )
         app_runtime.bhavcopy_last_sync = synced_at
         app_runtime.db.set_meta("bhavcopy_last_sync", synced_at)
-        logger.info("Scheduled Bhavcopy sync updated %d symbols.", updated)
+        logger.info(
+            "Scheduled Bhavcopy sync updated %d symbols (corporate actions adjusted: %d).",
+            updated,
+            adjusted,
+        )
     else:
         logger.info("Scheduled Bhavcopy sync finished with no new bars.")
     return updated

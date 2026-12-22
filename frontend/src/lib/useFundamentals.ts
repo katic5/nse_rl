@@ -26,6 +26,7 @@ let storeState: FundamentalsStoreState = {
   lastSync: null,
 };
 
+let storeEpoch = 0;
 let inFlightPromise: Promise<void> | null = null;
 const listeners = new Set<() => void>();
 
@@ -33,6 +34,19 @@ function emitChange(): void {
   for (const listener of listeners) {
     listener();
   }
+}
+
+export function clearFundamentalsCache(): void {
+  storeEpoch += 1;
+  inFlightPromise = null;
+  storeState = {
+    bySymbol: {},
+    loaded: false,
+    loading: false,
+    error: null,
+    lastSync: null,
+  };
+  emitChange();
 }
 
 function subscribe(listener: () => void): () => void {
@@ -61,9 +75,11 @@ function fetchFundamentalsOnce(force = false): Promise<void> {
   };
   emitChange();
 
+  const requestEpoch = storeEpoch;
   const request = api
     .getAllFundamentals()
     .then((bundle) => {
+      if (requestEpoch !== storeEpoch) return;
       storeState = {
         bySymbol: bundle.items ?? {},
         loaded: true,
@@ -73,6 +89,7 @@ function fetchFundamentalsOnce(force = false): Promise<void> {
       };
     })
     .catch((err: unknown) => {
+      if (requestEpoch !== storeEpoch) return;
       const message =
         err instanceof Error ? err.message : 'Unable to load fundamental data';
       storeState = {
@@ -85,7 +102,9 @@ function fetchFundamentalsOnce(force = false): Promise<void> {
       if (inFlightPromise === request) {
         inFlightPromise = null;
       }
-      emitChange();
+      if (requestEpoch === storeEpoch) {
+        emitChange();
+      }
     });
 
   inFlightPromise = request;

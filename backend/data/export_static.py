@@ -16,7 +16,11 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .bhavcopy import OFFICIAL_BHAVCOPY_META_KEY, sync_latest_bhavcopy, sync_recent_hourly
+from .bhavcopy import (
+    OFFICIAL_BHAVCOPY_META_KEY,
+    sync_latest_bhavcopy,
+    sync_recent_hourly,
+)
 from .fundamentals import FUNDAMENTALS_SCHEMA_VERSION, sync_fundamentals
 from .indicators import high_52w_metrics, volume_metrics
 from .storage import (
@@ -744,16 +748,34 @@ def export_static_bundle(
                 "message": str(exc),
             }
 
+    bhavcopy_ca = list((bhavcopy_summary or {}).get("corporate_actions_applied") or [])
+    hourly_ca = list((hourly_summary or {}).get("corporate_actions_applied") or [])
+    combined_ca: list[dict[str, Any]] = []
+    seen_ca_keys: set[tuple[str, str]] = set()
+    for rec in (*bhavcopy_ca, *hourly_ca):
+        key = (str(rec.get("symbol", "")), str(rec.get("ex_date", "")))
+        if key not in seen_ca_keys:
+            seen_ca_keys.add(key)
+            combined_ca.append(rec)
+
+    adjusted_symbols_count = max(
+        int((bhavcopy_summary or {}).get("adjusted_symbols", 0)),
+        int((hourly_summary or {}).get("adjusted_symbols", 0)),
+        len({str(r.get("symbol", "")) for r in combined_ca if r.get("symbol")}),
+    )
+
     bhavcopy_updated = (
         int((bhavcopy_summary or {}).get("rows_upserted", 0)) > 0
         or int((bhavcopy_summary or {}).get("updated_symbols", 0)) > 0
+        or int((bhavcopy_summary or {}).get("adjusted_symbols", 0)) > 0
     )
     hourly_updated = (
         int((hourly_summary or {}).get("new_bars", 0)) > 0
         or int((hourly_summary or {}).get("updated_symbols", 0)) > 0
+        or int((hourly_summary or {}).get("adjusted_symbols", 0)) > 0
     )
     fundamentals_updated = int((fundamentals_summary or {}).get("updated_symbols", 0)) > 0
-    db_updated = bhavcopy_updated or hourly_updated or fundamentals_updated
+    db_updated = bhavcopy_updated or hourly_updated or fundamentals_updated or adjusted_symbols_count > 0
 
     health_raw = store.get_health_summary()
     official_bhavcopy_latest = store.get_meta(OFFICIAL_BHAVCOPY_META_KEY)
@@ -768,6 +790,8 @@ def export_static_bundle(
             "latest_date": health_raw["latest_date"],
             "official_bhavcopy_latest_date": official_bhavcopy_latest,
             "updated_symbols": int((bhavcopy_summary or {}).get("updated_symbols", 0)),
+            "adjusted_symbols": adjusted_symbols_count,
+            "corporate_actions_applied": combined_ca,
             "already_up_to_date": bool((bhavcopy_summary or {}).get("already_up_to_date", False)),
             "bhavcopy": bhavcopy_summary,
             "hourly": hourly_summary,
@@ -921,6 +945,8 @@ def export_static_bundle(
         "latest_date": health_payload["latest_date"],
         "official_bhavcopy_latest_date": official_bhavcopy_latest,
         "updated_symbols": int((bhavcopy_summary or {}).get("updated_symbols", 0)),
+        "adjusted_symbols": adjusted_symbols_count,
+        "corporate_actions_applied": combined_ca,
         "already_up_to_date": bool((bhavcopy_summary or {}).get("already_up_to_date", False)),
         "bhavcopy": bhavcopy_summary,
         "hourly": hourly_summary,

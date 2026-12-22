@@ -73,6 +73,7 @@ import {
   type FeedViewMode,
 } from './lib/historyRoute';
 import { shareChartSetup } from './lib/shareChart';
+import { clearFundamentalsCache } from './lib/useFundamentals';
 
 interface ToastMessage {
   id: number;
@@ -185,6 +186,7 @@ export function App() {
     initialRoute.tab === 'watchlist',
   );
   const hasVisitedFeedRef = useRef<boolean>(initialRoute.tab === 'for-you');
+  const hasVisitedWatchlistRef = useRef<boolean>(initialRoute.tab === 'watchlist');
   const fullUniverseLoadedRef = useRef(false);
   const fullUniversePromiseRef = useRef<Promise<void> | null>(null);
   const backgroundPrefetchedRef = useRef(false);
@@ -282,6 +284,7 @@ export function App() {
           setHasVisitedFeed(true);
         }
         if (next.tab === 'watchlist') {
+          hasVisitedWatchlistRef.current = true;
           setHasVisitedWatchlist(true);
         }
       }
@@ -1166,6 +1169,23 @@ export function App() {
     try {
       const res = await api.refreshBhavcopy();
       pushToast(res.message || `Synced ${res.updated_symbols} symbols`, 'success');
+      clearFundamentalsCache();
+      const cacheClears: Promise<void>[] = [];
+      if (hasVisitedFeedRef.current) {
+        cacheClears.push(
+          import('./components/FeedTradingViewChart').then((m) => {
+            m.clearFeedMobileHistoryCache();
+          }),
+        );
+      }
+      if (hasVisitedWatchlistRef.current) {
+        cacheClears.push(
+          import('./components/WatchlistView').then((m) => {
+            m.clearWatchlistCandlesCache();
+          }),
+        );
+      }
+      await Promise.all(cacheClears);
       fullUniverseLoadedRef.current = false;
       fullUniversePromiseRef.current = null;
       await loadInitialMetadata();

@@ -16,7 +16,7 @@ import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
@@ -654,6 +654,7 @@ def _is_record_fresh(
     *,
     now_utc: datetime,
     stale_days: int,
+    latest_action_date: date | None = None,
 ) -> bool:
     if existing is None:
         return False
@@ -669,6 +670,8 @@ def _is_record_fresh(
         if updated_dt.tzinfo is None:
             updated_dt = updated_dt.replace(tzinfo=UTC)
     except ValueError:
+        return False
+    if latest_action_date is not None and updated_dt.astimezone(_IST).date() <= latest_action_date:
         return False
     return (now_utc - updated_dt) < timedelta(days=max(0, stale_days))
 
@@ -1048,9 +1051,16 @@ def sync_fundamentals(
 
     # 3. Equities & REITs: filter fresh rows unless force=True.
     to_fetch = []
+    get_latest_ca = getattr(target_store, "get_latest_corporate_action_date", None)
     for info in equity_targets:
         existing = existing_map.get(info.symbol)
-        if not force and _is_record_fresh(existing, now_utc=now_utc, stale_days=stale_days):
+        latest_ca_date = get_latest_ca(info.symbol) if callable(get_latest_ca) else None
+        if not force and _is_record_fresh(
+            existing,
+            now_utc=now_utc,
+            stale_days=stale_days,
+            latest_action_date=latest_ca_date,
+        ):
             skipped_fresh_count += 1
             continue
         to_fetch.append(info)

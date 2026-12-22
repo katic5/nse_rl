@@ -14,6 +14,11 @@ import requests
 import yfinance as yf
 
 from .bhavcopy import NSE_HEADERS, NSEBhavcopyFetcher, sync_latest_bhavcopy
+from .corporate_actions import (
+    CorporateAction,
+    detect_yahoo_year_boundary_cliffs,
+    fetch_yfinance_splits,
+)
 from .storage import (
     EXTRA_UNIVERSE_DEFINITIONS,
     INDEX_DEFINITIONS,
@@ -267,6 +272,22 @@ def ingest_all(
     daily_stats = target_store.save_daily_dataset(daily_data)
     logger.info("Saved 1D Parquet: %s", daily_stats)
 
+    # 2b. Repair Yahoo Finance calendar-year boundary split/bonus cliffs (e.g. TRENT/CONCOR)
+    boundary_actions = _detect_ingest_year_boundary_cliffs(
+        stock_daily=stock_daily,
+        ticker_by_sym={item["symbol"]: item["yf_ticker"] for item in all_equities},
+    )
+    boundary_res: dict[str, Any] = {"applied": [], "skipped": [], "adjusted_symbols": []}
+    if boundary_actions:
+        boundary_res = target_store.apply_corporate_actions(
+            boundary_actions, recheck_recorded=True
+        )
+        logger.info(
+            "Repaired %d Yahoo year-boundary corporate action cliff(s): %s",
+            len(boundary_res.get("applied", [])),
+            ", ".join(boundary_res.get("adjusted_symbols", [])),
+        )
+
     # 3. Overlay latest official NSE CM Bhavcopy + NSE indices snapshot
     bhav_result = sync_latest_bhavcopy(store=target_store, max_lookback_days=7)
     logger.info("Bhavcopy sync: %s", bhav_result)
@@ -292,8 +313,42 @@ def ingest_all(
         "daily": daily_stats,
         "hourly": hourly_stats,
         "bhavcopy": bhav_result,
+        "year_boundary_repairs": boundary_res,
         "health": health,
     }
+
+
+def _detect_ingest_year_boundary_cliffs(
+    stock_daily: dict[str, pd.DataFrame],
+    ticker_by_sym: dict[str, str],
+) -> list[CorporateAction]:
+    """Identify and verify Yahoo Finance Jan-1 calendar-year boundary split/bonus cliffs."""
+    actions: list[CorporateAction] = []
+    for sym, df in stock_daily.items():
+        if df is None or len(df) < 2:
+            continue
+        ts = pd.to_datetime(df["timestamp"]).dt.normalize()
+        years = ts.dt.year.to_numpy()
+        opens = df["open"].to_numpy(dtype=float)
+        closes = df["close"].to_numpy(dtype=float)
+        has_boundary_gap = False
+        for i in range(1, len(df)):
+            if years[i] > years[i - 1] and closes[i - 1] > 0.0:
+                o2pc = opens[i] / closes[i - 1]
+                if o2pc <= 0.93 or o2pc >= 1.08:
+                    has_boundary_gap = True
+                    break
+        if not has_boundary_gap:
+            continue
+
+        yf_ticker = ticker_by_sym.get(sym) or f"{sym}.NS"
+        splits = fetch_yfinance_splits(yf_ticker)
+        if not splits:
+            continue
+        hits = detect_yahoo_year_boundary_cliffs(sym, df, splits)
+        if hits:
+            actions.extend(hits)
+    return actions
 
 
 def ingest_strip_symbols(

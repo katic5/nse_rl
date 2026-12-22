@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import sqlite3
 import threading
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
+from .corporate_actions import CorporateAction
 from .fundamentals import (
     FUNDAMENTALS_LAST_SYNC_META_KEY,
     FundamentalRecord,
@@ -35,6 +38,7 @@ from .universe import (
 
 __all__ = [
     "BENCHMARK_FALLBACK_INDICES",
+    "CORPORATE_ACTIONS_COLUMNS",
     "DEFAULT_DB_DIR",
     "DEFAULT_SYMBOL",
     "EXTRA_UNIVERSE_DEFINITIONS",
@@ -84,7 +88,25 @@ FUNDAMENTALS_COLUMNS: tuple[str, ...] = (
     "source",
     "updated_at",
 )
+CORPORATE_ACTIONS_COLUMNS: tuple[str, ...] = (
+    "symbol",
+    "ex_date",
+    "cutoff_date",
+    "action_type",
+    "price_factor",
+    "volume_factor",
+    "raw_ratio",
+    "prev_close_before",
+    "ex_open_after",
+    "source",
+    "applied_1d",
+    "applied_1h",
+    "applied_fundamentals",
+    "applied_at",
+    "notes",
+)
 
+_IST = ZoneInfo("Asia/Kolkata")
 DEFAULT_DB_DIR = Path(__file__).resolve().parent.parent / "db"
 
 
@@ -294,6 +316,7 @@ class MarketDataStore:
         self._lock = threading.RLock()
         self._universe: dict[str, SymbolInfo] = {}
         self._fundamentals: dict[str, dict[str, Any]] = {}
+        self._corporate_actions: dict[tuple[str, str], dict[str, Any]] = {}
         self._ohlcv_1d: dict[str, pd.DataFrame] = {}
         self._ohlcv_1w: dict[str, pd.DataFrame] = {}
         self._ohlcv_1h: dict[str, pd.DataFrame] = {}
@@ -345,6 +368,24 @@ class MarketDataStore:
                     ref_price REAL,
                     source TEXT NOT NULL DEFAULT 'metadata_only',
                     updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS corporate_actions (
+                    symbol TEXT NOT NULL,
+                    ex_date TEXT NOT NULL,
+                    cutoff_date TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    price_factor REAL NOT NULL,
+                    volume_factor REAL NOT NULL,
+                    raw_ratio REAL,
+                    prev_close_before REAL,
+                    ex_open_after REAL,
+                    source TEXT NOT NULL,
+                    applied_1d INTEGER NOT NULL DEFAULT 0,
+                    applied_1h INTEGER NOT NULL DEFAULT 0,
+                    applied_fundamentals INTEGER NOT NULL DEFAULT 0,
+                    applied_at TEXT NOT NULL,
+                    notes TEXT DEFAULT '',
+                    PRIMARY KEY (symbol, ex_date)
                 );
                 """
             )
@@ -402,6 +443,7 @@ class MarketDataStore:
                 self._meta_kv = {str(r["key"]): str(r["value"]) for r in meta_rows}
 
             self._load_fundamentals()
+            self._load_corporate_actions()
             self._ohlcv_1d = self._load_parquet_by_symbol(self.ohlcv_1d_path)
             self._ohlcv_1h = self._load_parquet_by_symbol(self.ohlcv_1h_path)
             self._ohlcv_1w = {}
@@ -932,6 +974,509 @@ class MarketDataStore:
                 "symbols_updated": updated_symbols,
                 "latest_date": latest,
                 "synced_at": synced_at,
+            }
+
+    def _load_corporate_actions(self) -> None:
+        cols = ", ".join(CORPORATE_ACTIONS_COLUMNS)
+        with self._connect_meta() as conn:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='corporate_actions'"
+            ).fetchone()
+            if not has_tbl:
+                self._corporate_actions = {}
+                return
+            rows = conn.execute(f"SELECT {cols} FROM corporate_actions").fetchall()
+        loaded: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in rows:
+            sym = normalize_symbol(str(row["symbol"]))
+            ex_date_str = str(row["ex_date"]).strip()[:10]
+            item = {col: row[col] for col in CORPORATE_ACTIONS_COLUMNS}
+            item["symbol"] = sym
+            item["ex_date"] = ex_date_str
+            loaded[(sym, ex_date_str)] = item
+        self._corporate_actions = loaded
+
+    def get_corporate_actions(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        """Return persisted corporate actions sorted chronologically by `(ex_date, symbol)`."""
+        with self._lock:
+            if symbol is not None:
+                canonical = normalize_symbol(symbol)
+                items = [
+                    dict(row)
+                    for (sym, _ex), row in self._corporate_actions.items()
+                    if sym == canonical
+                ]
+            else:
+                items = [dict(row) for row in self._corporate_actions.values()]
+        items.sort(key=lambda r: (str(r["ex_date"]), str(r["symbol"])))
+        return items
+
+    def has_corporate_action(self, symbol: str, ex_date: str | date) -> bool:
+        """Return True if `(symbol, ex_date)` is already recorded in `corporate_actions`."""
+        canonical = normalize_symbol(symbol)
+        ex_str = ex_date.isoformat() if isinstance(ex_date, date) else str(ex_date).strip()[:10]
+        with self._lock:
+            return (canonical, ex_str) in self._corporate_actions
+
+    def get_latest_corporate_action_date(self, symbol: str) -> date | None:
+        """Return the latest recorded corporate-action `ex_date` for `symbol`, if any."""
+        canonical = normalize_symbol(symbol)
+        latest: date | None = None
+        with self._lock:
+            for sym, ex_str in self._corporate_actions:
+                if sym != canonical:
+                    continue
+                try:
+                    parsed = date.fromisoformat(ex_str[:10])
+                except ValueError:
+                    continue
+                if latest is None or parsed > latest:
+                    latest = parsed
+        return latest
+
+    @staticmethod
+    def _coerce_corporate_action(item: CorporateAction | Mapping[str, Any]) -> CorporateAction:
+        if isinstance(item, Mapping):
+            raw: Mapping[str, Any] = item
+        elif isinstance(item, CorporateAction) or (
+            hasattr(item, "symbol")
+            and hasattr(item, "ex_date")
+            and hasattr(item, "price_factor")
+        ):
+            raw = {
+                "symbol": item.symbol,
+                "ex_date": item.ex_date,
+                "cutoff_date": getattr(item, "effective_cutoff_date", None)
+                or getattr(item, "cutoff_date", None),
+                "action_type": getattr(item, "action_type", "split_or_bonus"),
+                "price_factor": item.price_factor,
+                "volume_factor": getattr(item, "volume_factor", 1.0 / float(item.price_factor)),
+                "raw_ratio": getattr(item, "raw_ratio", None),
+                "prev_close_before": getattr(item, "prev_close_before", None),
+                "ex_open_after": getattr(item, "ex_open_after", None),
+                "bhavcopy_prev_close": getattr(item, "bhavcopy_prev_close", None),
+                "source": getattr(item, "source", "nse_corp_action"),
+                "new_isin": getattr(item, "new_isin", None),
+                "notes": getattr(item, "notes", ""),
+            }
+        else:
+            raise TypeError(f"Unsupported corporate action type: {type(item)!r}")
+
+        sym = normalize_symbol(str(raw["symbol"]))
+        ex_raw = raw["ex_date"]
+        ex_str = ex_raw.isoformat() if isinstance(ex_raw, date) else str(ex_raw).strip()[:10]
+        cut_raw = raw.get("cutoff_date") or ex_str
+        cut_str = cut_raw.isoformat() if isinstance(cut_raw, date) else str(cut_raw).strip()[:10]
+        pf = float(raw["price_factor"])
+        vf = float(raw.get("volume_factor", 1.0 / pf))
+        return CorporateAction(
+            symbol=sym,
+            ex_date=ex_str,
+            cutoff_date=cut_str,
+            action_type=str(raw.get("action_type") or "split_or_bonus").strip().lower(),
+            price_factor=pf,
+            volume_factor=vf,
+            raw_ratio=(
+                float(raw["raw_ratio"]) if raw.get("raw_ratio") is not None else None
+            ),
+            prev_close_before=(
+                float(raw["prev_close_before"])
+                if raw.get("prev_close_before") is not None
+                else None
+            ),
+            ex_open_after=(
+                float(raw["ex_open_after"])
+                if raw.get("ex_open_after") is not None
+                else None
+            ),
+            bhavcopy_prev_close=(
+                float(raw["bhavcopy_prev_close"])
+                if raw.get("bhavcopy_prev_close") is not None
+                else None
+            ),
+            source=str(raw.get("source") or "nse_corp_action").strip(),
+            new_isin=(str(raw["new_isin"]).strip().upper() if raw.get("new_isin") else None),
+            notes=str(raw.get("notes") or "").strip(),
+        )
+
+    @staticmethod
+    def _parse_updated_ist_date(raw_ts: Any) -> date | None:
+        if not raw_ts:
+            return None
+        text = str(raw_ts).strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = f"{text[:-1]}+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            try:
+                return date.fromisoformat(text[:10])
+            except ValueError:
+                return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(_IST).date()
+
+    def apply_corporate_actions(
+        self,
+        actions: Iterable[CorporateAction | Mapping[str, Any]],
+        *,
+        force: bool = False,
+        recheck_recorded: bool = False,
+    ) -> dict[str, Any]:
+        """Idempotently apply backward corporate-action adjustments across 1D, 1H, 1W, and fundamentals.
+
+        Guards against double-adjustment via BOTH the `corporate_actions(symbol, ex_date)` SQLite
+        primary key AND log-space continuity/scale verification on 1D, 1H, and `fundamentals.ref_price`.
+        When `recheck_recorded=True` (for example after full re-ingest overwrites `ohlcv_1d.parquet`),
+        previously recorded `(symbol, ex_date)` rows are re-evaluated through the continuity guards
+        instead of blindly skipping or blindly scaling.
+        """
+        coerced = [self._coerce_corporate_action(a) for a in actions]
+        if not coerced:
+            return {"applied": [], "skipped": [], "adjusted_symbols": []}
+
+        coerced.sort(key=lambda a: (a.effective_cutoff_date, a.ex_date, a.symbol))
+        applied_at = _utc_now_iso_z()
+
+        with self._lock:
+            dirty_1d = False
+            dirty_1h = False
+            dirty_fundamentals = False
+            dirty_symbols = False
+
+            ledger_rows_to_write: list[dict[str, Any]] = []
+            fund_updates: list[tuple[float, float | None, str]] = []
+            isin_updates: list[tuple[str, str]] = []
+            applied_summaries: list[dict[str, Any]] = []
+            skipped_summaries: list[dict[str, Any]] = []
+            adjusted_symbols: set[str] = set()
+
+            for act in coerced:
+                sym = act.symbol
+                ex_str = act.ex_date
+                cut_str = act.effective_cutoff_date
+                pf = act.price_factor
+                vf = act.volume_factor
+
+                if (
+                    not math.isfinite(pf)
+                    or not math.isfinite(vf)
+                    or pf <= 0.0
+                    or vf <= 0.0
+                    or abs(pf - 1.0) <= 1e-6
+                ):
+                    skipped_summaries.append(
+                        {"symbol": sym, "ex_date": ex_str, "reason": "invalid_factor"}
+                    )
+                    continue
+
+                if not force and not recheck_recorded and (sym, ex_str) in self._corporate_actions:
+                    skipped_summaries.append(
+                        {"symbol": sym, "ex_date": ex_str, "reason": "already_recorded"}
+                    )
+                    continue
+
+                cutoff_ts = pd.Timestamp(cut_str)
+                note_parts = [act.notes] if act.notes else []
+
+                df_1d = self._ohlcv_1d.get(sym)
+                has_1d = df_1d is not None and not df_1d.empty
+                pre_mask_1d = (df_1d["timestamp"] < cutoff_ts) if has_1d else pd.Series(dtype=bool)
+                post_mask_1d = (
+                    (df_1d["timestamp"] >= cutoff_ts) if has_1d else pd.Series(dtype=bool)
+                )
+
+                prev_close_before = (
+                    float(df_1d.loc[pre_mask_1d, "close"].iloc[-1])
+                    if (has_1d and bool(pre_mask_1d.any()))
+                    else act.prev_close_before
+                )
+                ex_open_after = (
+                    float(df_1d.loc[post_mask_1d, "open"].iloc[0])
+                    if (has_1d and bool(post_mask_1d.any()))
+                    else act.ex_open_after
+                )
+
+                # Defer unapplied actions whose post-cutoff trading bar has not arrived yet
+                # (for example, a stock suspended/untraded on ex-date) unless forced.
+                if not force and not bool(post_mask_1d.any()) and ex_open_after is None:
+                    skipped_summaries.append(
+                        {"symbol": sym, "ex_date": ex_str, "reason": "post_cutoff_bar_missing"}
+                    )
+                    continue
+
+                raw_ratio = (
+                    round(ex_open_after / prev_close_before, 6)
+                    if (
+                        prev_close_before is not None
+                        and ex_open_after is not None
+                        and prev_close_before > 0.0
+                        and ex_open_after > 0.0
+                    )
+                    else act.raw_ratio
+                )
+
+                # 1. Scale-guarded 1D adjustment
+                applied_1d = 0
+                if has_1d and bool(pre_mask_1d.any()):
+                    should_scale_1d = force
+                    if not should_scale_1d:
+                        bhav_prev = act.bhavcopy_prev_close
+                        if (
+                            cut_str == ex_str
+                            and bhav_prev is not None
+                            and math.isfinite(bhav_prev)
+                            and bhav_prev > 0.0
+                            and prev_close_before is not None
+                            and prev_close_before > 0.0
+                        ):
+                            # Official NSE Bhavcopy `PrvsClsgPric` on ex-date is the unadjusted
+                            # prior-session close; comparing `prev_close_before` against it is
+                            # completely immune to ex-date morning open gaps (critical for small
+                            # bonuses like 1:10 / 1:7 / 1:5).
+                            dist_stored_is_unadj = abs(math.log(prev_close_before / bhav_prev))
+                            dist_stored_is_adj = abs(
+                                math.log(prev_close_before / (bhav_prev * pf))
+                            )
+                            should_scale_1d = dist_stored_is_unadj < dist_stored_is_adj
+                        elif (
+                            prev_close_before is not None
+                            and ex_open_after is not None
+                            and prev_close_before > 0.0
+                            and ex_open_after > 0.0
+                        ):
+                            dist_adj = abs(math.log(ex_open_after / (prev_close_before * pf)))
+                            dist_unadj = abs(math.log(ex_open_after / prev_close_before))
+                            should_scale_1d = dist_adj < dist_unadj
+                        else:
+                            should_scale_1d = False
+
+                    if should_scale_1d:
+                        df_copy = df_1d.copy()
+                        for col in ("open", "high", "low", "close"):
+                            df_copy.loc[pre_mask_1d, col] = df_copy.loc[pre_mask_1d, col] * pf
+                        df_copy.loc[pre_mask_1d, "volume"] = df_copy.loc[pre_mask_1d, "volume"] * vf
+                        self._ohlcv_1d[sym] = df_copy
+                        self._ohlcv_1w.pop(sym, None)
+                        dirty_1d = True
+                        applied_1d = 1
+                        adjusted_symbols.add(sym)
+                    else:
+                        note_parts.append("already_adjusted")
+
+                # 2. Scale-guarded 1H adjustment (compare pre-cutoff 1H close against post-adjusted 1D)
+                applied_1h = 0
+                df_1h = self._ohlcv_1h.get(sym)
+                if df_1h is not None and not df_1h.empty:
+                    pre_mask_1h = df_1h["timestamp"] < cutoff_ts
+                    if bool(pre_mask_1h.any()):
+                        should_scale_1h = force
+                        if not should_scale_1h:
+                            last_1h_ts = pd.Timestamp(df_1h.loc[pre_mask_1h, "timestamp"].iloc[-1])
+                            last_1h_close = float(df_1h.loc[pre_mask_1h, "close"].iloc[-1])
+                            post_1d_ref: float | None = None
+                            cur_1d = self._ohlcv_1d.get(sym)
+                            if cur_1d is not None and not cur_1d.empty:
+                                cur_1d_days = cur_1d["timestamp"].dt.normalize()
+                                same_day = cur_1d[cur_1d_days == last_1h_ts.normalize()]
+                                if not same_day.empty:
+                                    post_1d_ref = float(same_day["close"].iloc[-1])
+                                else:
+                                    prior_1d = cur_1d[cur_1d["timestamp"] < cutoff_ts]
+                                    if not prior_1d.empty:
+                                        post_1d_ref = float(prior_1d["close"].iloc[-1])
+
+                            if post_1d_ref is not None and post_1d_ref > 0.0 and last_1h_close > 0.0:
+                                expected_unadj = post_1d_ref / pf
+                                dist_unadj_1h = abs(math.log(last_1h_close / expected_unadj))
+                                dist_post_1h = abs(math.log(last_1h_close / post_1d_ref))
+                                should_scale_1h = dist_unadj_1h < dist_post_1h
+                            else:
+                                # Fallback to 1H continuity across cutoff_ts if 1D is unavailable
+                                post_mask_1h = df_1h["timestamp"] >= cutoff_ts
+                                if bool(post_mask_1h.any()) and last_1h_close > 0.0:
+                                    first_post_1h_open = float(
+                                        df_1h.loc[post_mask_1h, "open"].iloc[0]
+                                    )
+                                    if first_post_1h_open > 0.0:
+                                        should_scale_1h = abs(
+                                            math.log(first_post_1h_open / (last_1h_close * pf))
+                                        ) < abs(math.log(first_post_1h_open / last_1h_close))
+
+                        if should_scale_1h:
+                            h_copy = df_1h.copy()
+                            for col in ("open", "high", "low", "close"):
+                                h_copy.loc[pre_mask_1h, col] = h_copy.loc[pre_mask_1h, col] * pf
+                            h_copy.loc[pre_mask_1h, "volume"] = (
+                                h_copy.loc[pre_mask_1h, "volume"] * vf
+                            )
+                            self._ohlcv_1h[sym] = h_copy
+                            dirty_1h = True
+                            applied_1h = 1
+                            adjusted_symbols.add(sym)
+                        else:
+                            note_parts.append("1h_already_adjusted")
+
+                # 3. Scale-guarded fundamentals adjustment (ref_price & eps_ttm only if pre-action)
+                applied_fundamentals = 0
+                fund_row = self._fundamentals.get(sym)
+                if fund_row is not None:
+                    raw_ref = fund_row.get("ref_price")
+                    updated_ist = self._parse_updated_ist_date(fund_row.get("updated_at"))
+                    try:
+                        ex_dt_obj = date.fromisoformat(ex_str)
+                    except ValueError:
+                        ex_dt_obj = None
+                    if (
+                        raw_ref is not None
+                        and float(raw_ref) > 0.0
+                        and updated_ist is not None
+                        and ex_dt_obj is not None
+                        and updated_ist <= ex_dt_obj
+                    ):
+                        ref_p = float(raw_ref)
+                        # Compare ref_price against post-adjusted vs unadjusted 1D close
+                        # near `updated_ist` (falling back to `< ex_date`, then `< cutoff_date`)
+                        # so Jan-1 cutoff repairs still compare against the relevant date.
+                        post_ref_1d: float | None = None
+                        cur_1d = self._ohlcv_1d.get(sym)
+                        if cur_1d is not None and not cur_1d.empty:
+                            at_updated = cur_1d[cur_1d["timestamp"] <= pd.Timestamp(updated_ist)]
+                            if not at_updated.empty:
+                                post_ref_1d = float(at_updated["close"].iloc[-1])
+                            else:
+                                pre_ex_cur = cur_1d[cur_1d["timestamp"] < pd.Timestamp(ex_str)]
+                                if not pre_ex_cur.empty:
+                                    post_ref_1d = float(pre_ex_cur["close"].iloc[-1])
+                                else:
+                                    pre_cur = cur_1d[cur_1d["timestamp"] < cutoff_ts]
+                                    if not pre_cur.empty:
+                                        post_ref_1d = float(pre_cur["close"].iloc[-1])
+                        if post_ref_1d is not None and post_ref_1d > 0.0:
+                            unadj_ref_1d = post_ref_1d / pf
+                            if abs(math.log(ref_p / unadj_ref_1d)) < abs(
+                                math.log(ref_p / post_ref_1d)
+                            ):
+                                new_ref = round(ref_p * pf, 4)
+                                raw_eps = fund_row.get("eps_ttm")
+                                new_eps = (
+                                    round(float(raw_eps) * pf, 2)
+                                    if raw_eps is not None
+                                    else None
+                                )
+                                fund_row["ref_price"] = new_ref
+                                fund_row["eps_ttm"] = new_eps
+                                fund_updates.append((new_ref, new_eps, sym))
+                                dirty_fundamentals = True
+                                applied_fundamentals = 1
+                                adjusted_symbols.add(sym)
+
+                # 4. Update symbols.isin if an updated ISIN was supplied (e.g., face-value split)
+                if act.new_isin:
+                    sym_info = self._universe.get(sym)
+                    if sym_info is not None and sym_info.isin != act.new_isin:
+                        isin_updates.append((act.new_isin, sym))
+                        dirty_symbols = True
+
+                ledger_row: dict[str, Any] = {
+                    "symbol": sym,
+                    "ex_date": ex_str,
+                    "cutoff_date": cut_str,
+                    "action_type": act.action_type,
+                    "price_factor": pf,
+                    "volume_factor": vf,
+                    "raw_ratio": raw_ratio,
+                    "prev_close_before": prev_close_before,
+                    "ex_open_after": ex_open_after,
+                    "source": act.source,
+                    "applied_1d": applied_1d,
+                    "applied_1h": applied_1h,
+                    "applied_fundamentals": applied_fundamentals,
+                    "applied_at": applied_at,
+                    "notes": "; ".join(p for p in note_parts if p),
+                }
+                ledger_rows_to_write.append(ledger_row)
+                self._corporate_actions[(sym, ex_str)] = dict(ledger_row)
+                applied_summaries.append(dict(ledger_row))
+
+            # Persist modified parquets atomically once per batch
+            if dirty_1d:
+                frames_1d: list[pd.DataFrame] = []
+                for sym, df in self._ohlcv_1d.items():
+                    if df.empty:
+                        continue
+                    part = df.copy()
+                    part.insert(0, "symbol", sym)
+                    frames_1d.append(part)
+                combined_1d = (
+                    pd.concat(frames_1d, ignore_index=True)
+                    if frames_1d
+                    else pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
+                )
+                _write_parquet_atomic(combined_1d, self.ohlcv_1d_path)
+
+            if dirty_1h:
+                self._persist_hourly_parquet()
+
+            if ledger_rows_to_write or fund_updates or isin_updates:
+                with self._connect_meta() as conn:
+                    if ledger_rows_to_write:
+                        conn.executemany(
+                            """
+                            INSERT INTO corporate_actions (
+                                symbol, ex_date, cutoff_date, action_type,
+                                price_factor, volume_factor, raw_ratio,
+                                prev_close_before, ex_open_after, source,
+                                applied_1d, applied_1h, applied_fundamentals,
+                                applied_at, notes
+                            )
+                            VALUES (
+                                :symbol, :ex_date, :cutoff_date, :action_type,
+                                :price_factor, :volume_factor, :raw_ratio,
+                                :prev_close_before, :ex_open_after, :source,
+                                :applied_1d, :applied_1h, :applied_fundamentals,
+                                :applied_at, :notes
+                            )
+                            ON CONFLICT(symbol, ex_date) DO UPDATE SET
+                                cutoff_date = excluded.cutoff_date,
+                                action_type = excluded.action_type,
+                                price_factor = excluded.price_factor,
+                                volume_factor = excluded.volume_factor,
+                                raw_ratio = excluded.raw_ratio,
+                                prev_close_before = excluded.prev_close_before,
+                                ex_open_after = excluded.ex_open_after,
+                                source = excluded.source,
+                                applied_1d = excluded.applied_1d,
+                                applied_1h = excluded.applied_1h,
+                                applied_fundamentals = excluded.applied_fundamentals,
+                                applied_at = excluded.applied_at,
+                                notes = excluded.notes
+                            """,
+                            ledger_rows_to_write,
+                        )
+                    if fund_updates:
+                        conn.executemany(
+                            "UPDATE fundamentals SET ref_price = ?, eps_ttm = ? WHERE symbol = ?",
+                            fund_updates,
+                        )
+                    if isin_updates:
+                        conn.executemany(
+                            "UPDATE symbols SET isin = ? WHERE symbol = ?",
+                            isin_updates,
+                        )
+
+            if dirty_1d or dirty_symbols:
+                self._load_universe_and_stats()
+            if dirty_fundamentals:
+                self._load_fundamentals()
+
+            return {
+                "applied": applied_summaries,
+                "skipped": skipped_summaries,
+                "adjusted_symbols": sorted(adjusted_symbols),
             }
 
     def _compute_latest_date(self) -> str | None:

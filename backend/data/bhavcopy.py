@@ -5,11 +5,12 @@ from __future__ import annotations
 import io
 import json
 import logging
+import math
 import random
 import time
 import zipfile
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -19,6 +20,12 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 
+from .corporate_actions import (
+    CorporateAction,
+    detect_actions_from_yfinance_overlap,
+    detect_fallback_actions_from_daily_gap,
+    parse_nse_corporate_actions_payload,
+)
 from .storage import (
     INDEX_SYMBOLS,
     OHLCV_COLUMNS,
@@ -55,6 +62,10 @@ ZIP_MAGIC = b"PK\x03\x04"
 NSE_HOME_URL = "https://www.nseindia.com/"
 NSE_HOLIDAY_API_URL = "https://www.nseindia.com/api/holiday-master?type=trading"
 NSE_HOLIDAY_REFERER = "https://www.nseindia.com/resources/exchange-communication-holidays"
+NSE_CORPORATE_ACTIONS_URL = "https://www.nseindia.com/api/corporates-corporateActions"
+NSE_CORPORATE_ACTIONS_REFERER = (
+    "https://www.nseindia.com/companies-listing/corporate-filings-actions"
+)
 NSE_ALL_INDICES_URL = "https://www.nseindia.com/api/allIndices"
 NSE_INDEX_HISTORY_URL = "https://www.nseindia.com/api/historicalOR/indicesHistory"
 NSE_UDIFF_URL_TEMPLATE = (
@@ -96,6 +107,16 @@ NSE_HOLIDAY_HEADERS: dict[str, str] = {
     "Referer": NSE_HOLIDAY_REFERER,
     "X-Requested-With": "XMLHttpRequest",
 }
+
+NSE_CORPORATE_ACTIONS_HEADERS: dict[str, str] = {
+    "User-Agent": NSE_HEADERS["User-Agent"],
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": NSE_CORPORATE_ACTIONS_REFERER,
+    "X-Requested-With": "XMLHttpRequest",
+}
+
+CORPORATE_ACTION_LOOKBACK_DAYS = 14
 
 NSE_INDEX_NAME_MAP: dict[str, str] = {
     "NIFTY 50": "NIFTY 50",
@@ -378,14 +399,22 @@ def validate_bhavcopy_zip_bytes(
 def parse_bhavcopy_bytes(
     raw_bytes: bytes,
     symbols_filter: set[str] | None = None,
+    *,
+    include_metadata: bool = False,
 ) -> pd.DataFrame:
     """Parse NSE CM Bhavcopy ZIP or CSV bytes (UDiFF or legacy format).
 
     Returns a clean DataFrame with columns:
-    `["symbol", "timestamp", "open", "high", "low", "close", "volume"]`.
+    `["symbol", "timestamp", "open", "high", "low", "close", "volume"]`
+    (plus `"isin"` and `"prev_close"` when `include_metadata=True`).
     """
+    out_cols = (
+        ["symbol", *OHLCV_COLUMNS, "isin", "prev_close"]
+        if include_metadata
+        else ["symbol", *OHLCV_COLUMNS]
+    )
     if not raw_bytes:
-        return pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
+        return pd.DataFrame(columns=out_cols)
 
     csv_bytes = raw_bytes
     if raw_bytes[:2] == b"PK":
@@ -406,7 +435,7 @@ def parse_bhavcopy_bytes(
                 and info.file_size > 0
             ]
             if not csv_infos:
-                return pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
+                return pd.DataFrame(columns=out_cols)
             selected = sorted(csv_infos, key=lambda info: Path(info.filename).name.lower())[0]
             csv_bytes = zf.read(selected.filename)
 
@@ -414,9 +443,9 @@ def parse_bhavcopy_bytes(
     df.columns = [str(c).strip() for c in df.columns]
 
     if "TckrSymb" in df.columns and "ClsPric" in df.columns:
-        parsed = _parse_udiff_df(df)
+        parsed = _parse_udiff_df(df, include_metadata=include_metadata)
     elif "SYMBOL" in df.columns and "CLOSE" in df.columns:
-        parsed = _parse_legacy_df(df)
+        parsed = _parse_legacy_df(df, include_metadata=include_metadata)
     else:
         raise ValueError(f"Unrecognized Bhavcopy CSV columns: {list(df.columns)[:12]}")
 
@@ -427,7 +456,7 @@ def parse_bhavcopy_bytes(
     return parsed.reset_index(drop=True)
 
 
-def _parse_udiff_df(df: pd.DataFrame) -> pd.DataFrame:
+def _parse_udiff_df(df: pd.DataFrame, *, include_metadata: bool = False) -> pd.DataFrame:
     work = df.copy()
     if "SctySrs" in work.columns:
         work["SctySrs"] = work["SctySrs"].astype(str).str.strip().str.upper()
@@ -443,16 +472,30 @@ def _parse_udiff_df(df: pd.DataFrame) -> pd.DataFrame:
     work["low"] = pd.to_numeric(work["LwPric"], errors="coerce")
     work["close"] = pd.to_numeric(work["ClsPric"], errors="coerce")
     work["volume"] = pd.to_numeric(work.get("TtlTradgVol", 0.0), errors="coerce").fillna(0.0)
+    if include_metadata:
+        if "ISIN" in work.columns:
+            work["isin"] = work["ISIN"].fillna("").astype(str).str.strip().str.upper()
+        else:
+            work["isin"] = ""
+        if "PrvsClsgPric" in work.columns:
+            work["prev_close"] = pd.to_numeric(work["PrvsClsgPric"], errors="coerce")
+        else:
+            work["prev_close"] = float("nan")
 
     work = work.dropna(subset=["symbol", "timestamp", "open", "high", "low", "close"])
     work = work[(work["open"] > 0) & (work["high"] > 0) & (work["low"] > 0) & (work["close"] > 0)]
     work = work.sort_values(["symbol", "timestamp", "_prio"]).drop_duplicates(
         subset=["symbol", "timestamp"], keep="first"
     )
-    return work[["symbol", *OHLCV_COLUMNS]].reset_index(drop=True)
+    cols = (
+        ["symbol", *OHLCV_COLUMNS, "isin", "prev_close"]
+        if include_metadata
+        else ["symbol", *OHLCV_COLUMNS]
+    )
+    return work[cols].reset_index(drop=True)
 
 
-def _parse_legacy_df(df: pd.DataFrame) -> pd.DataFrame:
+def _parse_legacy_df(df: pd.DataFrame, *, include_metadata: bool = False) -> pd.DataFrame:
     work = df.copy()
     if "SERIES" in work.columns:
         work["SERIES"] = work["SERIES"].astype(str).str.strip().str.upper()
@@ -468,13 +511,27 @@ def _parse_legacy_df(df: pd.DataFrame) -> pd.DataFrame:
     work["low"] = pd.to_numeric(work["LOW"], errors="coerce")
     work["close"] = pd.to_numeric(work["CLOSE"], errors="coerce")
     work["volume"] = pd.to_numeric(work.get("TOTTRDQTY", 0.0), errors="coerce").fillna(0.0)
+    if include_metadata:
+        if "ISIN" in work.columns:
+            work["isin"] = work["ISIN"].fillna("").astype(str).str.strip().str.upper()
+        else:
+            work["isin"] = ""
+        if "PREVCLOSE" in work.columns:
+            work["prev_close"] = pd.to_numeric(work["PREVCLOSE"], errors="coerce")
+        else:
+            work["prev_close"] = float("nan")
 
     work = work.dropna(subset=["symbol", "timestamp", "open", "high", "low", "close"])
     work = work[(work["open"] > 0) & (work["high"] > 0) & (work["low"] > 0) & (work["close"] > 0)]
     work = work.sort_values(["symbol", "timestamp", "_prio"]).drop_duplicates(
         subset=["symbol", "timestamp"], keep="first"
     )
-    return work[["symbol", *OHLCV_COLUMNS]].reset_index(drop=True)
+    cols = (
+        ["symbol", *OHLCV_COLUMNS, "isin", "prev_close"]
+        if include_metadata
+        else ["symbol", *OHLCV_COLUMNS]
+    )
+    return work[cols].reset_index(drop=True)
 
 
 class NSEBhavcopyFetcher:
@@ -494,6 +551,7 @@ class NSEBhavcopyFetcher:
         self._primed = False
         self._cm_holidays_cache: dict[date, str] | None = None
         self._cm_holidays_fetched = False
+        self._corporate_actions_cache: dict[tuple[date, date], list[dict[str, Any]]] = {}
         self.last_fetch_status: str = "ok"
         self.last_fetch_detail: str = ""
         self.last_retry_after: float | None = None
@@ -685,6 +743,107 @@ class NSEBhavcopyFetcher:
         self._cm_holidays_cache = holidays
         return holidays
 
+    def fetch_corporate_actions(
+        self,
+        from_date: date,
+        to_date: date,
+        *,
+        use_cache: bool = True,
+        chunk_days: int = 360,
+    ) -> list[dict[str, Any]] | None:
+        """Fetch official NSE equity corporate actions JSON over `[from_date, to_date]`.
+
+        Chunks multi-year date spans automatically and degrades gracefully to `None` on
+        HTTP 403/WAF, timeout, or invalid JSON so callers can fall back cleanly.
+        """
+        if from_date > to_date:
+            return []
+        cache_key = (from_date, to_date)
+        if use_cache and cache_key in self._corporate_actions_cache:
+            return list(self._corporate_actions_cache[cache_key])
+
+        self._prime_session()
+        collected: list[dict[str, Any]] = []
+        cursor = from_date
+        step = max(1, int(chunk_days))
+
+        while cursor <= to_date:
+            chunk_end = min(cursor + timedelta(days=step), to_date)
+            params = {
+                "index": "equities",
+                "from_date": cursor.strftime("%d-%m-%Y"),
+                "to_date": chunk_end.strftime("%d-%m-%Y"),
+            }
+            resp = self._request_get(
+                NSE_CORPORATE_ACTIONS_URL,
+                extra_headers=NSE_CORPORATE_ACTIONS_HEADERS,
+                params=params,
+            )
+            if resp.status_code in (401, 403) or (
+                resp.status_code == 200
+                and ("text/html" in resp.content_type.lower() or "xhtml" in resp.content_type.lower())
+            ):
+                logger.warning(
+                    "NSE corporate-actions API returned status=%d (%s) for %s..%s; "
+                    "resetting session and retrying once.",
+                    resp.status_code,
+                    resp.content_type or "no content-type",
+                    cursor.isoformat(),
+                    chunk_end.isoformat(),
+                )
+                self.reset_session()
+                self._prime_session()
+                resp = self._request_get(
+                    NSE_CORPORATE_ACTIONS_URL,
+                    extra_headers=NSE_CORPORATE_ACTIONS_HEADERS,
+                    params=params,
+                )
+
+            if resp.status_code != 200 or not resp.content:
+                logger.warning(
+                    "NSE corporate-actions API unavailable for %s..%s (status=%d, error=%s); "
+                    "degrading gracefully.",
+                    cursor.isoformat(),
+                    chunk_end.isoformat(),
+                    resp.status_code,
+                    resp.error,
+                )
+                return None
+
+            ct_lower = resp.content_type.lower()
+            if "text/html" in ct_lower or "xhtml" in ct_lower:
+                logger.warning(
+                    "NSE corporate-actions API returned HTML (%s); degrading gracefully.",
+                    resp.content_type,
+                )
+                self.reset_session()
+                return None
+
+            try:
+                payload = json.loads(resp.content.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError as exc:
+                logger.warning(
+                    "NSE corporate-actions API returned invalid JSON (%s); degrading gracefully.",
+                    exc,
+                )
+                return None
+
+            if not isinstance(payload, list):
+                logger.warning(
+                    "NSE corporate-actions API payload was %s instead of list; degrading gracefully.",
+                    type(payload).__name__,
+                )
+                return None
+
+            for entry in payload:
+                if isinstance(entry, dict):
+                    collected.append(entry)
+
+            cursor = chunk_end + timedelta(days=1)
+
+        self._corporate_actions_cache[cache_key] = list(collected)
+        return collected
+
     def fetch_date(
         self,
         target_date: date,
@@ -692,6 +851,7 @@ class NSEBhavcopyFetcher:
         *,
         allow_weekend: bool = False,
         retry_on_403: bool = True,
+        include_metadata: bool = False,
     ) -> pd.DataFrame:
         """Fetch and parse NSE CM Bhavcopy for a single date.
 
@@ -701,10 +861,15 @@ class NSEBhavcopyFetcher:
         `"ok"`, `"not_ready"`, `"forbidden"`, `"invalid_payload"`, `"transient"`, `"weekend"`.
         """
         self.last_retry_after = None
+        empty_cols = (
+            ["symbol", *OHLCV_COLUMNS, "isin", "prev_close"]
+            if include_metadata
+            else ["symbol", *OHLCV_COLUMNS]
+        )
         if target_date.weekday() >= 5 and not allow_weekend:
             self.last_fetch_status = "weekend"
             self.last_fetch_detail = f"{target_date.isoformat()} is a weekend"
-            return pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
+            return pd.DataFrame(columns=empty_cols)
 
         self._prime_session()
         urls = build_archive_urls(target_date)
@@ -728,7 +893,11 @@ class NSEBhavcopyFetcher:
                         logger.warning("%s", detail)
                         continue
                     try:
-                        parsed = parse_bhavcopy_bytes(resp.content, symbols_filter=symbols_filter)
+                        parsed = parse_bhavcopy_bytes(
+                            resp.content,
+                            symbols_filter=symbols_filter,
+                            include_metadata=include_metadata,
+                        )
                         if not parsed.empty:
                             return parsed, "ok", f"downloaded from {url}", None
                         saw_invalid = True
@@ -768,7 +937,7 @@ class NSEBhavcopyFetcher:
                     details.append(f"{url} returned HTTP {status}")
 
             combined = "; ".join(details) or "all archive hosts failed"
-            empty = pd.DataFrame(columns=["symbol", *OHLCV_COLUMNS])
+            empty = pd.DataFrame(columns=empty_cols)
             if saw_not_ready:
                 return empty, "not_ready", combined, retry_after
             if saw_forbidden:
@@ -979,6 +1148,7 @@ def _fetch_date_with_polling(
     allow_weekend: bool,
     wait_seconds: int,
     poll_interval_seconds: int,
+    include_metadata: bool = False,
 ) -> tuple[pd.DataFrame, str, str]:
     """Fetch a trading day's official NSE Bhavcopy with bounded polling and backoff."""
     is_real_fetcher = isinstance(fetcher, NSEBhavcopyFetcher)
@@ -1001,6 +1171,7 @@ def _fetch_date_with_polling(
                 symbols_filter=symbols_filter,
                 allow_weekend=allow_weekend,
                 retry_on_403=(bounded_wait == 0),
+                include_metadata=include_metadata,
             )
             raw_status = getattr(fetcher, "last_fetch_status", None)
             last_status = raw_status if isinstance(raw_status, str) else "not_ready"
@@ -1145,6 +1316,8 @@ def _fetch_recent_equities_yfinance(
     period: str = "10d",
     batch_size: int = 50,
     pause_seconds: float = 0.2,
+    store: MarketDataStore | None = None,
+    detected_actions_out: list[CorporateAction] | None = None,
 ) -> pd.DataFrame:
     """Batched yfinance fallback for equities when NSE CM Bhavcopy is unreachable."""
     try:
@@ -1156,6 +1329,7 @@ def _fetch_recent_equities_yfinance(
         (item.symbol, item.yf_ticker or f"{item.symbol}.NS")
         for item in stock_infos
     ]
+    ticker_by_sym = dict(pairs)
     parts: list[pd.DataFrame] = []
     total = len(pairs)
 
@@ -1179,6 +1353,20 @@ def _fetch_recent_equities_yfinance(
             extracted = {}
 
         for sym, cleaned in extracted.items():
+            if store is not None and detected_actions_out is not None and not cleaned.empty:
+                stored_df = store.get_ohlcv(sym, "1D", fetch_if_missing=False)
+                if not stored_df.empty:
+                    overlap_acts = detect_actions_from_yfinance_overlap(
+                        symbol=sym,
+                        yf_ticker=ticker_by_sym.get(sym, f"{sym}.NS"),
+                        incoming_df=cleaned,
+                        stored_df=stored_df,
+                        store=store,
+                        is_hourly=False,
+                    )
+                    if overlap_acts:
+                        detected_actions_out.extend(overlap_acts)
+
             filtered = _filter_yfinance_daily_bars(
                 sym=sym,
                 df=cleaned,
@@ -1357,6 +1545,8 @@ def sync_latest_bhavcopy(
                 "already_up_to_date": True,
                 "updated_symbols": 0,
                 "rows_upserted": 0,
+                "adjusted_symbols": 0,
+                "corporate_actions_applied": [],
                 "latest_date": latest_str,
                 "official_bhavcopy_latest_date": target_store.get_meta(OFFICIAL_BHAVCOPY_META_KEY),
                 "bhavcopy_date": None,
@@ -1440,6 +1630,8 @@ def sync_latest_bhavcopy(
                         "already_up_to_date": True,
                         "updated_symbols": 0,
                         "rows_upserted": 0,
+                        "adjusted_symbols": 0,
+                        "corporate_actions_applied": [],
                         "latest_date": latest_str,
                         "official_bhavcopy_latest_date": target_store.get_meta(
                             OFFICIAL_BHAVCOPY_META_KEY
@@ -1451,6 +1643,8 @@ def sync_latest_bhavcopy(
                     }
 
         frames_to_upsert: list[pd.DataFrame] = []
+        pre_upsert_actions: list[CorporateAction] = []
+        detected_actions: list[CorporateAction] = []
         official_equity_keys: set[tuple[str, date]] = set()
         official_index_keys: set[tuple[str, date]] = set()
         nse_bhav_dates: list[date] = []
@@ -1472,6 +1666,7 @@ def sync_latest_bhavcopy(
                 allow_weekend=(target_date is not None or force),
                 wait_seconds=wait_seconds if should_poll else 0,
                 poll_interval_seconds=poll_interval_seconds,
+                include_metadata=True,
             )
             last_nse_status = day_status
             last_nse_detail = day_detail
@@ -1485,8 +1680,88 @@ def sync_latest_bhavcopy(
 
         if bhav_frames:
             bhav_combined = pd.concat(bhav_frames, ignore_index=True)
-            frames_to_upsert.append(bhav_combined)
+            frames_to_upsert.append(bhav_combined[["symbol", *OHLCV_COLUMNS]])
             equity_source = "nse_bhavcopy"
+
+            # 1b. Primary corporate-action trigger: official NSE Corporate Actions API
+            # over a rolling 14-day lookback window through max(nse_bhav_dates).
+            ca_from = min(nse_bhav_dates) - timedelta(days=CORPORATE_ACTION_LOOKBACK_DAYS)
+            ca_to = max(nse_bhav_dates)
+            raw_ca: Any = None
+            if isinstance(active_fetcher, NSEBhavcopyFetcher) or hasattr(
+                active_fetcher, "fetch_corporate_actions"
+            ):
+                try:
+                    raw_ca = active_fetcher.fetch_corporate_actions(ca_from, ca_to)
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                    logger.warning("NSE corporate-actions fetch failed (%s); continuing.", exc)
+                    raw_ca = None
+
+            nse_ca_keys: set[tuple[str, str]] = set()
+            if isinstance(raw_ca, list):
+                nse_ca_actions = parse_nse_corporate_actions_payload(
+                    raw_ca,
+                    symbols_filter=stock_symbols or None,
+                    from_date=ca_from,
+                    to_date=ca_to,
+                )
+                # Enrich `new_isin` (on/after ex_date) and `bhavcopy_prev_close` (exact ex_date)
+                # strictly from authoritative incoming Bhavcopy rows, never NSE CA's stale `isin`.
+                bhav_isin_by_sym: dict[str, list[tuple[date, str]]] = {}
+                bhav_prev_close_by_key: dict[tuple[str, date], float] = {}
+                has_isin = "isin" in bhav_combined.columns
+                has_prev = "prev_close" in bhav_combined.columns
+                if has_isin or has_prev:
+                    for row in bhav_combined.itertuples(index=False):
+                        row_sym = str(row.symbol)
+                        row_dt = pd.Timestamp(row.timestamp).date()
+                        if has_isin:
+                            row_isin = str(getattr(row, "isin", "") or "").strip().upper()
+                            if row_isin:
+                                bhav_isin_by_sym.setdefault(row_sym, []).append(
+                                    (row_dt, row_isin)
+                                )
+                        if has_prev:
+                            raw_pc = getattr(row, "prev_close", None)
+                            if raw_pc is not None:
+                                try:
+                                    pc_val = float(raw_pc)
+                                except (TypeError, ValueError):
+                                    pc_val = float("nan")
+                                if math.isfinite(pc_val) and pc_val > 0.0:
+                                    bhav_prev_close_by_key[(row_sym, row_dt)] = pc_val
+                for act in nse_ca_actions:
+                    ex_dt_obj = date.fromisoformat(act.ex_date)
+                    post_isins = [
+                        (d, isin_val)
+                        for d, isin_val in bhav_isin_by_sym.get(act.symbol, [])
+                        if d >= ex_dt_obj
+                    ]
+                    new_isin_val = None
+                    if post_isins:
+                        post_isins.sort(key=lambda pair: pair[0])
+                        new_isin_val = post_isins[-1][1]
+                    bhav_prev_c = bhav_prev_close_by_key.get((act.symbol, ex_dt_obj))
+                    if new_isin_val is not None or bhav_prev_c is not None:
+                        act = replace(
+                            act,
+                            new_isin=new_isin_val,
+                            bhavcopy_prev_close=bhav_prev_c,
+                        )
+                    detected_actions.append(act)
+                    nse_ca_keys.add((act.symbol, act.ex_date))
+
+            # 1c. Secondary fallback (runs even when `--no-yfinance-fallback` is passed for OHLCV
+            # substitution on primary CI slots): catch ISIN changes or sustained open+close gaps
+            # missed by NSE CA (e.g. HTTP 403), confirmed via yfinance `.splits`. Makes zero
+            # network calls on normal days with no gap/ISIN change.
+            gap_actions = detect_fallback_actions_from_daily_gap(
+                bhav_combined,
+                target_store,
+                symbols_with_nse_ca=nse_ca_keys,
+            )
+            if gap_actions:
+                detected_actions.extend(gap_actions)
         elif stock_missing_days and stock_infos:
             if not allow_yfinance_fallback:
                 logger.info(
@@ -1505,6 +1780,8 @@ def sync_latest_bhavcopy(
                     "already_up_to_date": False,
                     "updated_symbols": 0,
                     "rows_upserted": 0,
+                    "adjusted_symbols": 0,
+                    "corporate_actions_applied": [],
                     "latest_date": latest_str,
                     "official_bhavcopy_latest_date": target_store.get_meta(
                         OFFICIAL_BHAVCOPY_META_KEY
@@ -1537,6 +1814,8 @@ def sync_latest_bhavcopy(
                     force=force,
                     period="10d",
                     batch_size=50,
+                    store=target_store,
+                    detected_actions_out=pre_upsert_actions,
                 )
                 if not yf_eq_df.empty:
                     frames_to_upsert.append(yf_eq_df)
@@ -1642,6 +1921,8 @@ def sync_latest_bhavcopy(
                 "already_up_to_date": True,
                 "updated_symbols": 0,
                 "rows_upserted": 0,
+                "adjusted_symbols": 0,
+                "corporate_actions_applied": [],
                 "latest_date": latest_str,
                 "official_bhavcopy_latest_date": target_store.get_meta(
                     OFFICIAL_BHAVCOPY_META_KEY
@@ -1661,7 +1942,48 @@ def sync_latest_bhavcopy(
         combined = combined.drop_duplicates(subset=["symbol", "timestamp"], keep="first")
 
         synced_dates = sorted({pd.Timestamp(ts).date() for ts in combined["timestamp"]})
+
+        applied_ca_records: list[dict[str, Any]] = []
+        adjusted_syms_set: set[str] = set()
+
+        # Apply yfinance_overlap actions BEFORE upsert_daily_bars so that `force=True` on
+        # yfinance_fallback (which overwrites the last 10d with already-adjusted Yahoo bars)
+        # adjusts full stored history (< ex_date) first and never leaves a 10d-boundary cliff.
+        if pre_upsert_actions:
+            pre_ca_res = target_store.apply_corporate_actions(pre_upsert_actions)
+            adjusted_syms_set.update(pre_ca_res.get("adjusted_symbols", []))
+            for rec in pre_ca_res.get("applied", []):
+                if (
+                    rec.get("applied_1d")
+                    or rec.get("applied_1h")
+                    or rec.get("applied_fundamentals")
+                ):
+                    applied_ca_records.append(rec)
+
         result = target_store.upsert_daily_bars(combined, source="bhavcopy")
+
+        if detected_actions:
+            ca_res = target_store.apply_corporate_actions(detected_actions)
+            adjusted_syms_set.update(ca_res.get("adjusted_symbols", []))
+            for rec in ca_res.get("applied", []):
+                if (
+                    rec.get("applied_1d")
+                    or rec.get("applied_1h")
+                    or rec.get("applied_fundamentals")
+                ):
+                    applied_ca_records.append(rec)
+
+        adjusted_syms = sorted(adjusted_syms_set)
+        if applied_ca_records:
+            logger.info(
+                "Applied %d corporate action(s) across %d symbol(s): %s",
+                len(applied_ca_records),
+                len(adjusted_syms),
+                ", ".join(
+                    f"{r['symbol']}@{r['ex_date']}({r['action_type']} x{r['price_factor']:.4g})"
+                    for r in applied_ca_records
+                ),
+            )
 
         bhav_date_str = max(nse_bhav_dates).isoformat() if nse_bhav_dates else None
         if equity_source == "nse_bhavcopy" and nse_bhav_dates:
@@ -1698,12 +2020,17 @@ def sync_latest_bhavcopy(
                 "no new equity Bhavcopy rows were available."
             )
 
+        if applied_ca_records:
+            msg = f"{msg} Adjusted {len(applied_ca_records)} corporate action(s)."
+
         return {
             "status": status,
             "source": resolved_source,
             "already_up_to_date": False,
             "updated_symbols": int(result["symbols_updated"]),
             "rows_upserted": int(result["rows_upserted"]),
+            "adjusted_symbols": len(adjusted_syms),
+            "corporate_actions_applied": applied_ca_records,
             "latest_date": result["latest_date"],
             "official_bhavcopy_latest_date": target_store.get_meta(OFFICIAL_BHAVCOPY_META_KEY),
             "bhavcopy_date": bhav_date_str,
@@ -1733,6 +2060,8 @@ def sync_recent_hourly(
             "status": "skipped_market_hours",
             "updated_symbols": 0,
             "new_bars": 0,
+            "adjusted_symbols": 0,
+            "corporate_actions_applied": [],
             "elapsed_seconds": 0.0,
             "message": "Skipped 1H refresh during live NSE market hours (09:15-15:35 IST).",
         }
@@ -1746,6 +2075,8 @@ def sync_recent_hourly(
             "status": "error",
             "updated_symbols": 0,
             "new_bars": 0,
+            "adjusted_symbols": 0,
+            "corporate_actions_applied": [],
             "elapsed_seconds": 0.0,
             "message": f"yfinance unavailable: {exc}",
         }
@@ -1755,9 +2086,12 @@ def sync_recent_hourly(
         (item.symbol, item.yf_ticker or f"{item.symbol}.NS")
         for item in universe
     ]
+    ticker_by_sym = dict(pairs)
     existing_hourly = dict(target_store.get_all_ohlcv("1H", min_bars=1))
     updated_symbols = 0
     total_new_bars = 0
+    hourly_adjusted_syms: set[str] = set()
+    hourly_applied_actions: list[dict[str, Any]] = []
 
     for start in range(0, len(pairs), batch_size):
         chunk = pairs[start : start + batch_size]
@@ -1783,6 +2117,29 @@ def sync_recent_hourly(
                 continue
             prev = existing_hourly.get(sym)
             if prev is not None and not prev.empty:
+                overlap_actions = detect_actions_from_yfinance_overlap(
+                    symbol=sym,
+                    yf_ticker=ticker_by_sym.get(sym, f"{sym}.NS"),
+                    incoming_df=incoming,
+                    stored_df=prev,
+                    store=target_store,
+                    is_hourly=True,
+                )
+                if overlap_actions:
+                    ca_res = target_store.apply_corporate_actions(overlap_actions)
+                    hourly_adjusted_syms.update(ca_res.get("adjusted_symbols", []))
+                    for rec in ca_res.get("applied", []):
+                        if (
+                            rec.get("applied_1d")
+                            or rec.get("applied_1h")
+                            or rec.get("applied_fundamentals")
+                        ):
+                            hourly_applied_actions.append(rec)
+                    refreshed_prev = target_store.get_ohlcv(sym, "1H", fetch_if_missing=False)
+                    if not refreshed_prev.empty:
+                        prev = refreshed_prev
+                        existing_hourly[sym] = prev
+
                 prev_last_ts = pd.Timestamp(prev["timestamp"].iloc[-1])
                 newer = incoming[incoming["timestamp"] > prev_last_ts]
                 if newer.empty:
@@ -1809,6 +2166,11 @@ def sync_recent_hourly(
     if total_new_bars > 0:
         target_store.save_hourly_dataset(existing_hourly)
         msg = f"Refreshed 1H bars for {updated_symbols} symbols ({total_new_bars} new bars)."
+    elif hourly_adjusted_syms:
+        msg = (
+            f"Adjusted 1H bars for {len(hourly_adjusted_syms)} symbol(s) after corporate actions "
+            "(0 new bars)."
+        )
     else:
         msg = "1H cache is already up to date (0 new bars)."
 
@@ -1816,6 +2178,8 @@ def sync_recent_hourly(
         "status": "ok",
         "updated_symbols": updated_symbols,
         "new_bars": total_new_bars,
+        "adjusted_symbols": len(hourly_adjusted_syms),
+        "corporate_actions_applied": hourly_applied_actions,
         "elapsed_seconds": round(time.perf_counter() - t0, 2),
         "message": msg,
     }
