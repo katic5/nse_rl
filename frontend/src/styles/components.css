@@ -78,11 +78,9 @@
     stroke-width: 1;
   }
 
-  @media (prefers-color-scheme: dark) {
-    .brand-emblem-bg {
-      fill: #1f2b3e;
-      stroke: rgba(189, 204, 226, 0.2);
-    }
+  :where(:root[data-theme='dark']) .brand-emblem-bg {
+    fill: #1f2b3e;
+    stroke: rgba(189, 204, 226, 0.2);
   }
 
   @supports (color: light-dark(white, black)) {
@@ -455,60 +453,58 @@
     color: #b45309;
   }
 
-  @media (prefers-color-scheme: dark) {
-    .feedback-btn.like:hover:not(:disabled) {
-      background-color: rgba(16, 185, 129, 0.12);
-      border-color: rgba(52, 211, 153, 0.34);
-      color: #34d399;
-    }
+  :where(:root[data-theme='dark']) .feedback-btn.like:hover:not(:disabled) {
+    background-color: rgba(16, 185, 129, 0.12);
+    border-color: rgba(52, 211, 153, 0.34);
+    color: #34d399;
+  }
 
-    .feedback-btn.like[aria-pressed='true'] {
-      background-color: rgba(16, 185, 129, 0.2);
-      border-color: rgba(52, 211, 153, 0.42);
-      color: #34d399;
-    }
+  :where(:root[data-theme='dark']) .feedback-btn.like[aria-pressed='true'] {
+    background-color: rgba(16, 185, 129, 0.2);
+    border-color: rgba(52, 211, 153, 0.42);
+    color: #34d399;
+  }
 
-    .feedback-btn.like[aria-pressed='true']:hover:not(:disabled) {
-      background-color: rgba(16, 185, 129, 0.28);
-      border-color: rgba(52, 211, 153, 0.56);
-      color: #34d399;
-    }
+  :where(:root[data-theme='dark']) .feedback-btn.like[aria-pressed='true']:hover:not(:disabled) {
+    background-color: rgba(16, 185, 129, 0.28);
+    border-color: rgba(52, 211, 153, 0.56);
+    color: #34d399;
+  }
 
-    .feedback-btn.dislike:hover:not(:disabled) {
-      background-color: rgba(244, 63, 94, 0.12);
-      border-color: rgba(251, 113, 133, 0.34);
-      color: #fb7185;
-    }
+  :where(:root[data-theme='dark']) .feedback-btn.dislike:hover:not(:disabled) {
+    background-color: rgba(244, 63, 94, 0.12);
+    border-color: rgba(251, 113, 133, 0.34);
+    color: #fb7185;
+  }
 
-    .feedback-btn.dislike[aria-pressed='true'] {
-      background-color: rgba(244, 63, 94, 0.2);
-      border-color: rgba(251, 113, 133, 0.42);
-      color: #fb7185;
-    }
+  :where(:root[data-theme='dark']) .feedback-btn.dislike[aria-pressed='true'] {
+    background-color: rgba(244, 63, 94, 0.2);
+    border-color: rgba(251, 113, 133, 0.42);
+    color: #fb7185;
+  }
 
-    .feedback-btn.dislike[aria-pressed='true']:hover:not(:disabled) {
-      background-color: rgba(244, 63, 94, 0.28);
-      border-color: rgba(251, 113, 133, 0.56);
-      color: #fb7185;
-    }
+  :where(:root[data-theme='dark']) .feedback-btn.dislike[aria-pressed='true']:hover:not(:disabled) {
+    background-color: rgba(244, 63, 94, 0.28);
+    border-color: rgba(251, 113, 133, 0.56);
+    color: #fb7185;
+  }
 
-    .watchlist-btn:hover:not(:disabled) {
-      background-color: rgba(245, 158, 11, 0.12);
-      border-color: rgba(251, 191, 36, 0.34);
-      color: #fbbf24;
-    }
+  :where(:root[data-theme='dark']) .watchlist-btn:hover:not(:disabled) {
+    background-color: rgba(245, 158, 11, 0.12);
+    border-color: rgba(251, 191, 36, 0.34);
+    color: #fbbf24;
+  }
 
-    .watchlist-btn[aria-pressed='true'] {
-      background-color: rgba(245, 158, 11, 0.2);
-      border-color: rgba(251, 191, 36, 0.42);
-      color: #fbbf24;
-    }
+  :where(:root[data-theme='dark']) .watchlist-btn[aria-pressed='true'] {
+    background-color: rgba(245, 158, 11, 0.2);
+    border-color: rgba(251, 191, 36, 0.42);
+    color: #fbbf24;
+  }
 
-    .watchlist-btn[aria-pressed='true']:hover:not(:disabled) {
-      background-color: rgba(245, 158, 11, 0.28);
-      border-color: rgba(251, 191, 36, 0.56);
-      color: #fbbf24;
-    }
+  :where(:root[data-theme='dark']) .watchlist-btn[aria-pressed='true']:hover:not(:disabled) {
+    background-color: rgba(245, 158, 11, 0.28);
+    border-color: rgba(251, 191, 36, 0.56);
+    color: #fbbf24;
   }
 
   @supports (color: light-dark(white, black)) {
@@ -1140,46 +1136,44 @@
     box-shadow: inset 0 0 0 1px rgba(217, 119, 6, 0.34);
   }
 
-  @media (prefers-color-scheme: dark) {
-    .chart-canvas-actions {
-      background-color: rgba(17, 23, 34, 0.72);
-      border-color: rgba(255, 255, 255, 0.11);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34),
-        inset 0 1px 0 rgba(255, 255, 255, 0.06);
-    }
+  :where(:root[data-theme='dark']) .chart-canvas-actions {
+    background-color: rgba(17, 23, 34, 0.72);
+    border-color: rgba(255, 255, 255, 0.11);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34),
+      inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
 
-    .canvas-actions-divider {
-      background-color: rgba(255, 255, 255, 0.12);
-    }
+  :where(:root[data-theme='dark']) .canvas-actions-divider {
+    background-color: rgba(255, 255, 255, 0.12);
+  }
 
-    .canvas-action-btn {
-      color: #b8c5d9;
-    }
+  :where(:root[data-theme='dark']) .canvas-action-btn {
+    color: #b8c5d9;
+  }
 
-    @media (hover: hover) and (pointer: fine) {
-      .canvas-action-btn:hover:not(:disabled):not([aria-pressed='true']) {
-        background-color: rgba(255, 255, 255, 0.09);
-        color: #f8fafc;
-      }
+  @media (hover: hover) and (pointer: fine) {
+    :where(:root[data-theme='dark']) .canvas-action-btn:hover:not(:disabled):not([aria-pressed='true']) {
+      background-color: rgba(255, 255, 255, 0.09);
+      color: #f8fafc;
     }
+  }
 
-    .canvas-action-btn.is-like[aria-pressed='true'] {
-      background-color: rgba(16, 185, 129, 0.22);
-      color: #34d399;
-      box-shadow: inset 0 0 0 1px rgba(52, 211, 153, 0.36);
-    }
+  :where(:root[data-theme='dark']) .canvas-action-btn.is-like[aria-pressed='true'] {
+    background-color: rgba(16, 185, 129, 0.22);
+    color: #34d399;
+    box-shadow: inset 0 0 0 1px rgba(52, 211, 153, 0.36);
+  }
 
-    .canvas-action-btn.is-dislike[aria-pressed='true'] {
-      background-color: rgba(244, 63, 94, 0.22);
-      color: #fb7185;
-      box-shadow: inset 0 0 0 1px rgba(251, 113, 133, 0.36);
-    }
+  :where(:root[data-theme='dark']) .canvas-action-btn.is-dislike[aria-pressed='true'] {
+    background-color: rgba(244, 63, 94, 0.22);
+    color: #fb7185;
+    box-shadow: inset 0 0 0 1px rgba(251, 113, 133, 0.36);
+  }
 
-    .canvas-action-btn.is-watchlist[aria-pressed='true'] {
-      background-color: rgba(245, 158, 11, 0.22);
-      color: #fbbf24;
-      box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.36);
-    }
+  :where(:root[data-theme='dark']) .canvas-action-btn.is-watchlist[aria-pressed='true'] {
+    background-color: rgba(245, 158, 11, 0.22);
+    color: #fbbf24;
+    box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.36);
   }
 
   :where(.mobile-tv-stage[data-theme='dark']) .chart-canvas-actions {

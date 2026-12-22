@@ -128,9 +128,7 @@ export function FundamentalFeedWorkspace({
       low52w={detailMeta?.low_52w ?? null}
       near52wHighPct={detailItem?.near_52w_high_pct ?? null}
       record={detailItem ? fundamentalsBySymbol[detailItem.symbol] : null}
-      statements={detailItem ? financialsBySymbol[detailItem.symbol] : null}
       loading={fundamentalsLoading}
-      statementsLoading={financialsLoading}
       onOpenChart={
         detailItem
           ? () => {

@@ -2,15 +2,12 @@
 
 @layer theme {
   :root {
-    color-scheme: light dark;
+    color-scheme: light;
 
-    /* Map <meta name="color-scheme"> override back to CSS color-scheme */
+    /* Explicit opt-in dark mode (light mode is always the default) */
+    &[data-theme='dark'],
     &:has(> head > meta[name='color-scheme'][content='dark']) {
       color-scheme: dark;
-    }
-
-    &:has(> head > meta[name='color-scheme'][content='light']) {
-      color-scheme: light;
     }
 
     /* Raw palette pairs: Calm Light (cool mist stone) & Calm Dark (twilight slate) */
@@ -163,7 +160,8 @@
     --shadow-soft: 0 4px 18px rgba(22, 36, 56, 0.06);
     --shadow-popover: 0 14px 36px rgba(22, 36, 56, 0.14);
 
-    @media (prefers-color-scheme: dark) {
+    &[data-theme='dark'],
+    &:has(> head > meta[name='color-scheme'][content='dark']) {
       --bg-canvas: var(--canvas-dark);
       --bg-surface: var(--surface-dark);
       --bg-subtle: var(--subtle-dark);
@@ -203,7 +201,7 @@
       --shadow-popover: 0 18px 46px rgba(7, 10, 16, 0.44);
     }
 
-    /* Native light-dark() responds automatically to <meta name="color-scheme"> override */
+    /* Native light-dark() responds to :root color-scheme (light default, dark on [data-theme='dark']) */
     @supports (color: light-dark(white, black)) {
       --bg-canvas: light-dark(var(--canvas-light), var(--canvas-dark));
       --bg-surface: light-dark(var(--surface-light), var(--surface-dark));
@@ -240,16 +238,6 @@
       --accent-warm-border: light-dark(var(--accent-warm-border-light), var(--accent-warm-border-dark));
       --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
       --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
-    }
-
-    &:has(> head > meta[name='color-scheme'][content='light']) {
-      --shadow-soft: 0 4px 18px rgba(22, 36, 56, 0.06);
-      --shadow-popover: 0 14px 36px rgba(22, 36, 56, 0.14);
-    }
-
-    &:has(> head > meta[name='color-scheme'][content='dark']) {
-      --shadow-soft: 0 6px 24px rgba(7, 10, 16, 0.24);
-      --shadow-popover: 0 18px 46px rgba(7, 10, 16, 0.44);
     }
 
     accent-color: var(--accent-primary);

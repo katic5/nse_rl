@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useId, useRef, type ReactNode } from 'react';
-import { ArrowUpRight, X } from 'lucide-react';
-import type { FinancialStatementsRecord, FundamentalRecord } from '../types/api';
+import { ArrowUpRight, Globe, X } from 'lucide-react';
+import type { FundamentalRecord } from '../types/api';
 import {
   format52wProximity,
   formatAsOfDate,
@@ -8,16 +8,7 @@ import {
   formatPct,
   formatPrice,
 } from '../lib/format';
-import {
-  buildEquityMetrics,
-  buildIndexMetrics,
-  buildSubindustryTags,
-  hasAnyEquityMetric,
-  hasAnyIndexMetric,
-  safeWebsiteUrl,
-  type MetricCell,
-} from '../lib/fundamentalMetrics';
-import { FinancialStatementsSection } from './FinancialStatementsSection';
+import { buildSubindustryTags, safeWebsiteUrl } from '../lib/fundamentalMetrics';
 import { StockLogo } from './StockLogo';
 
 export interface FundamentalSheetDialogProps {
@@ -32,13 +23,17 @@ export interface FundamentalSheetDialogProps {
   low52w?: number | null;
   near52wHighPct?: number | null;
   record: FundamentalRecord | null | undefined;
-  statements?: FinancialStatementsRecord | null | undefined;
   loading?: boolean;
-  statementsLoading?: boolean;
   onOpenChart?: () => void;
 }
 
-const SKELETON_CELL_INDICES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] as const;
+function formatWebsiteHost(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./i, '');
+  } catch {
+    return url;
+  }
+}
 
 export function FundamentalSheetDialog({
   open,
@@ -52,9 +47,7 @@ export function FundamentalSheetDialog({
   low52w,
   near52wHighPct,
   record,
-  statements,
   loading = false,
-  statementsLoading = false,
   onOpenChart,
 }: FundamentalSheetDialogProps) {
   const titleId = useId();
@@ -116,8 +109,8 @@ export function FundamentalSheetDialog({
   const subindustryTags = buildSubindustryTags(sector, record);
   const summary = record?.summary?.trim() || null;
   const websiteUrl = safeWebsiteUrl(record?.website);
+  const websiteHost = websiteUrl ? formatWebsiteHost(websiteUrl) : null;
   const headquarters = record?.headquarters?.trim() || null;
-  const resolvedStatements = statements ?? record?.statements ?? null;
 
   const hasPrice =
     lastClose !== null && lastClose !== undefined && Number.isFinite(lastClose);
@@ -146,23 +139,6 @@ export function FundamentalSheetDialog({
   if (headquarters) {
     metaItems.push({ key: 'hq', node: <span>{headquarters}</span> });
   }
-  if (websiteUrl) {
-    metaItems.push({
-      key: 'website',
-      node: (
-        <a
-          href={websiteUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="fund-meta-link"
-          aria-label={`Website for ${name || symbol}`}
-        >
-          <span>Website</span>
-          <ArrowUpRight size={13} aria-hidden="true" />
-        </a>
-      ),
-    });
-  }
   if (asOfText) {
     metaItems.push({
       key: 'as-of',
@@ -170,94 +146,93 @@ export function FundamentalSheetDialog({
     });
   }
 
-  const renderMetricGrid = (cells: MetricCell[], isIndexGrid = false) => (
-    <div className="fund-metrics-frame">
-      <dl className={`fund-metrics-grid${isIndexGrid ? ' is-index' : ''}`}>
-        {cells.map((cell) => {
-          const isMissing = cell.formatted === '—' || cell.formatted === '--';
-          return (
-            <div key={cell.key} className="fund-metric-cell">
-              <dt className="fund-metric-label">{cell.label}</dt>
-              <dd
-                className={`fund-metric-val num${isMissing ? ' is-missing' : ''}`}
-                aria-label={isMissing ? 'Not available' : undefined}
-              >
-                {isMissing ? '—' : cell.formatted}
-              </dd>
-            </div>
-          );
-        })}
-      </dl>
-    </div>
-  );
+  const renderWebsiteAndMeta = () => {
+    if (!websiteUrl && metaItems.length === 0 && !showRangeBlock) return null;
 
-  const renderCompanyMetaAndRange = () => (
-    <>
-      {metaItems.length > 0 && (
-        <div className="fund-meta-row fund-sheet-meta-row">
-          {metaItems.map((entry, idx) => (
-            <Fragment key={entry.key}>
-              {idx > 0 && (
-                <span className="fund-meta-sep" aria-hidden="true">
-                  ·
-                </span>
-              )}
-              {entry.node}
-            </Fragment>
-          ))}
-        </div>
-      )}
+    return (
+      <div className="fund-sheet-info-block">
+        {websiteUrl && websiteHost && (
+          <a
+            href={websiteUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="fund-sheet-website-card"
+            aria-label={`Visit official website for ${name || symbol} (${websiteHost}) in a new tab`}
+          >
+            <span className="fund-sheet-website-icon" aria-hidden="true">
+              <Globe size={16} />
+            </span>
+            <span className="fund-sheet-website-copy">
+              <span className="fund-sheet-website-eyebrow">Official website</span>
+              <span className="fund-sheet-website-host">{websiteHost}</span>
+            </span>
+            <ArrowUpRight size={15} className="fund-sheet-website-arrow" aria-hidden="true" />
+          </a>
+        )}
 
-      {showRangeBlock && (
-        <dl className="fund-sheet-range-row">
-          {has52wLow && (
-            <div className="fund-metric-cell">
-              <dt className="fund-metric-label">52W low</dt>
-              <dd className="fund-metric-val num">
-                {formatInrCurrency(low52w)}
-              </dd>
-            </div>
-          )}
-          {has52wHigh && (
-            <div className="fund-metric-cell">
-              <dt className="fund-metric-label">52W high</dt>
-              <dd className="fund-metric-val num">
-                {formatInrCurrency(high52w)}
-              </dd>
-            </div>
-          )}
-          {proximityText && (
-            <div className="fund-metric-cell is-proximity">
-              <dt className="fund-metric-label">Distance from 52W high</dt>
-              <dd className="fund-metric-val num">{proximityText}</dd>
-            </div>
-          )}
-        </dl>
-      )}
-    </>
-  );
+        {metaItems.length > 0 && (
+          <div className="fund-meta-row fund-sheet-meta-row">
+            {metaItems.map((entry, idx) => (
+              <Fragment key={entry.key}>
+                {idx > 0 && (
+                  <span className="fund-meta-sep" aria-hidden="true">
+                    ·
+                  </span>
+                )}
+                {entry.node}
+              </Fragment>
+            ))}
+          </div>
+        )}
+
+        {showRangeBlock && (
+          <dl className="fund-sheet-range-row">
+            {has52wLow && (
+              <div className="fund-metric-cell">
+                <dt className="fund-metric-label">52W low</dt>
+                <dd className="fund-metric-val num">
+                  {formatInrCurrency(low52w)}
+                </dd>
+              </div>
+            )}
+            {has52wHigh && (
+              <div className="fund-metric-cell">
+                <dt className="fund-metric-label">52W high</dt>
+                <dd className="fund-metric-val num">
+                  {formatInrCurrency(high52w)}
+                </dd>
+              </div>
+            )}
+            {proximityText && (
+              <div className="fund-metric-cell is-proximity">
+                <dt className="fund-metric-label">Distance from 52W high</dt>
+                <dd className="fund-metric-val num">{proximityText}</dd>
+              </div>
+            )}
+          </dl>
+        )}
+      </div>
+    );
+  };
 
   const renderBodyContent = () => {
     if (loading && !record) {
       return (
         <div
-          className="fund-skeleton"
+          className="fund-sheet-skeleton"
           role="progressbar"
-          aria-label="Loading fundamentals"
+          aria-label="Loading company overview"
         >
           <div className="fund-skeleton-lines" aria-hidden="true">
             <div className="skeleton-bar" style={{ inlineSize: '94%' }} />
-            <div className="skeleton-bar" style={{ inlineSize: '86%' }} />
-            <div className="skeleton-bar" style={{ inlineSize: '64%' }} />
+            <div className="skeleton-bar" style={{ inlineSize: '88%' }} />
+            <div className="skeleton-bar" style={{ inlineSize: '70%' }} />
           </div>
-          <div className="fund-skeleton-grid" aria-hidden="true">
-            {SKELETON_CELL_INDICES.map((idx) => (
-              <div key={idx} className="fund-metric-cell">
-                <div className="skeleton-bar" style={{ inlineSize: '58%' }} />
-                <div className="skeleton-bar" style={{ inlineSize: '74%' }} />
-              </div>
-            ))}
-          </div>
+          <div
+            className="skeleton-bar"
+            style={{ inlineSize: '100%', blockSize: '46px' }}
+            aria-hidden="true"
+          />
         </div>
       );
     }
@@ -269,49 +244,34 @@ export function FundamentalSheetDialog({
             <p className="fund-empty-title">
               {name || symbol} · {record.sector || sector || 'ETF'}
             </p>
-            <p>Exchange-traded fund. Corporate financial ratios do not apply.</p>
+            <p>Exchange-traded fund. Corporate overview does not apply.</p>
           </div>
-          {renderCompanyMetaAndRange()}
+          {renderWebsiteAndMeta()}
         </>
       );
     }
 
     if (record?.instrument_type === 'index') {
-      if (record.source === 'nse_index_archive' && hasAnyIndexMetric(record)) {
-        return (
-          <>
-            {renderCompanyMetaAndRange()}
-            <div className="fund-sheet-section">
-              <h2 className="fund-sheet-section-title">Index valuation</h2>
-              {renderMetricGrid(buildIndexMetrics(record), true)}
-            </div>
-          </>
-        );
-      }
       return (
         <>
           <div className="fund-empty">
             <p className="fund-empty-title">{name || symbol}</p>
-            <p>Benchmark index. Company fundamentals apply to individual NSE equities.</p>
+            <p>Benchmark index. Company profiles apply to individual NSE equities.</p>
           </div>
-          {renderCompanyMetaAndRange()}
+          {renderWebsiteAndMeta()}
         </>
       );
     }
 
-    if (
-      !record ||
-      (record.source === 'metadata_only' &&
-        !summary &&
-        !hasAnyEquityMetric(record) &&
-        !resolvedStatements)
-    ) {
+    const hasNoCompanyInfo = !record || (!summary && !websiteUrl && !headquarters);
+
+    if (hasNoCompanyInfo) {
       return (
         <>
           <div className="fund-empty">
-            <p>Fundamental snapshot unavailable for this stock.</p>
+            <p>Company overview unavailable for this stock.</p>
           </div>
-          {renderCompanyMetaAndRange()}
+          {renderWebsiteAndMeta()}
         </>
       );
     }
@@ -319,39 +279,13 @@ export function FundamentalSheetDialog({
     return (
       <>
         {summary && (
-          <section className="fund-about-box" aria-label="About Company">
-            <h2 className="fund-compartment-eyebrow">About Company</h2>
+          <section className="fund-about-box" aria-label="Company Overview">
+            <h2 className="fund-compartment-eyebrow">Company Overview</h2>
             <p className="fund-about-text">{summary}</p>
           </section>
         )}
 
-        {renderCompanyMetaAndRange()}
-
-        <section className="fund-section-compartment is-snapshot">
-          <div className="fund-section-head">
-            <h2 className="fund-section-heading">Financial Snapshot</h2>
-          </div>
-          {renderMetricGrid(buildEquityMetrics(record))}
-        </section>
-
-        <section className="fund-section-compartment is-statements">
-          <div className="fund-section-head">
-            <h2 className="fund-section-heading">Financial Statements</h2>
-            {resolvedStatements && (
-              <span className="fund-section-sub">
-                {resolvedStatements.basis === 'standalone' ? 'Standalone' : 'Consolidated'} ·{' '}
-                {resolvedStatements.unit || '₹ Cr'}
-              </span>
-            )}
-          </div>
-          <FinancialStatementsSection
-            symbol={symbol}
-            statements={resolvedStatements}
-            loading={statementsLoading}
-            variant="dialog"
-            headingLevel="h3"
-          />
-        </section>
+        {renderWebsiteAndMeta()}
       </>
     );
   };
@@ -372,7 +306,7 @@ export function FundamentalSheetDialog({
       <div className="fund-sheet-header">
         <div className="fund-sheet-title-block">
           <h1 id={titleId} className="fund-sheet-title fund-sheet-title-row">
-            <span>{symbol || 'Fundamentals'}</span>
+            <span>{symbol || 'Company Overview'}</span>
             {symbol && record?.instrument_type !== 'index' && (
               <StockLogo symbol={symbol} size="md" eager />
             )}
@@ -397,7 +331,10 @@ export function FundamentalSheetDialog({
             </div>
           )}
           {subindustryTags.length > 0 && (
-            <div className="fund-tags-row is-sheet-header" aria-label="Sector and industry classification">
+            <div
+              className="fund-tags-row is-sheet-header"
+              aria-label="Sector and industry classification"
+            >
               {subindustryTags.map((tag) => (
                 <span key={tag} className="fund-tag-chip">
                   {tag}
@@ -411,7 +348,7 @@ export function FundamentalSheetDialog({
           ref={closeBtnRef}
           type="button"
           className="btn-subtle fund-sheet-close"
-          aria-label={`Close ${symbol || 'company'} fundamentals`}
+          aria-label={`Close ${symbol || 'company'} overview`}
           autoFocus
           onClick={() => dialogRef.current?.close()}
         >

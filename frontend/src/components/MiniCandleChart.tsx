@@ -69,7 +69,7 @@ export function MiniCandleChart({
   symbol,
   candles,
   indicators = [],
-  theme = 'dark',
+  theme = 'light',
   height = 96,
   fillContainer = false,
   showPriceGuides = false,

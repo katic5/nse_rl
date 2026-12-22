@@ -143,7 +143,7 @@ export async function requestPasswordReset(email: string): Promise<void> {
 
 export function createPhoneRecaptcha(
   container: HTMLElement,
-  theme: 'light' | 'dark' = 'dark',
+  theme: 'light' | 'dark' = 'light',
   onExpired?: () => void,
 ): RecaptchaVerifier {
   const auth = requireAuth();
